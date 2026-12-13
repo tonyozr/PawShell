@@ -23,6 +23,25 @@ cargo run              # debug build of `pawshell`
 cargo run --release
 ```
 
+## Install
+
+The same command everywhere (`cargo xtask`, the Rust way of `make install`):
+
+```sh
+cargo xtask install      # release build, installed and set up as a session
+cargo xtask uninstall    # back to the system's own shell
+```
+
+With make, the same as shortcuts: `make` / `make run` (debug), `make release`,
+`make install`, `make uninstall`, `make check` (format, clippy, tests).
+
+- **Windows**: into `%LOCALAPPDATA%\Programs\PawShell` (no admin needed),
+  then the session chooser becomes this user's shell from the next sign-in
+  (`--no-session`: files only). Run it from inside PawShell too: the running
+  copy is moved aside; restart PawShell from the paw menu.
+- **Linux/BSD**: runs `packaging/install.sh` (see below; `PREFIX` and
+  `--no-session` apply).
+
 ### Linux (X11)
 
 PawShell runs as an X11 session next to a window manager (Openbox by
@@ -34,7 +53,7 @@ sudo dnf install gcc gcc-c++ libxcb-devel libxkbcommon-devel libxkbcommon-x11-de
   fontconfig-devel freetype-devel wayland-devel vulkan-loader-devel alsa-lib-devel \
   openssl-devel xorg-x11-server-Xorg openbox picom
 sudo dnf install xss-lock xsecurelock   # optional: lock on suspend and idle
-packaging/install.sh                    # release build, installed in /usr/local
+cargo xtask install                     # = packaging/install.sh: release build in /usr/local
 ```
 
 Then sign out and pick **PawShell** in the login screen's session list (GDM:
@@ -159,15 +178,16 @@ Not every feature exists on every platform yet: see *Platform support* in
 | `paw-ui`     | shared GPUI bits: embedded assets (paw animation), icon conversion        |
 | `paw-shell`  | the GPUI app: desktop + menu bar (GPUI-drawn menus), dock                 |
 | `paw-session`| `pawsession`: session chooser started instead of Explorer, see docs/SESSION.md |
+| `xtask`      | `cargo xtask install` / `uninstall`: the project's tasks                    |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it fits together
 and what comes next.
 
 ## Session chooser
 
-`cargo build --workspace`, then `target\debug\pawsession.exe --install` makes the chooser
-(PawShell / Explorer / Sign Out) your shell from the next sign-in; `--uninstall` undoes it,
-`--preview` just shows it. Details and recovery: [docs/SESSION.md](docs/SESSION.md).
+`cargo xtask install` makes the chooser (PawShell / Explorer / Sign Out)
+your shell from the next sign-in; `cargo xtask uninstall` undoes it.
+`pawsession --preview` just shows it. Details and recovery: [docs/SESSION.md](docs/SESSION.md).
 
 ## License
 
