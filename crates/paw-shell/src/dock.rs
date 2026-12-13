@@ -33,7 +33,7 @@ use crate::menu::{self, Placement};
 use crate::motion::{Feel, Springs};
 use crate::platform::{self, NativeHandle};
 use crate::state::{DockItem, ShellState};
-use crate::theme::{FONT, Theme};
+use crate::theme::{Theme, ui_font};
 
 /// Inside the pill, left and right of the icons.
 const PAD_X: f32 = 8.;
@@ -171,7 +171,12 @@ struct Art {
     small: Option<f32>,
 }
 
-type ShapeKey = Option<(i32, i32, i32, i32, i32)>;
+/// Where the dock takes clicks (`None`: all of it) and what shows of it
+/// without a compositor (X11), as rounded rectangles in physical px.
+type ShapeKey = (
+    Option<(i32, i32, i32, i32, i32)>,
+    Option<(i32, i32, i32, i32, i32)>,
+);
 
 pub struct DockView {
     state: Entity<ShellState>,
@@ -350,10 +355,20 @@ impl DockView {
         self.shape = Some(shape);
         let handle = self.handle;
         cx.spawn(async move |_, _| {
-            if moved {
-                platform::set_frame(handle, frame.0, frame.1, frame.2, frame.3, 0);
+            // X11 cuts the window to the new shape before it grows, so the
+            // larger window never shows undrawn parts; Windows' region is
+            // relative to the new client area.
+            if cfg!(windows) {
+                if moved {
+                    platform::set_frame(handle, frame.0, frame.1, frame.2, frame.3, 0);
+                }
+                platform::set_shape(handle, shape.0, shape.1);
+            } else {
+                platform::set_shape(handle, shape.0, shape.1);
+                if moved {
+                    platform::set_frame(handle, frame.0, frame.1, frame.2, frame.3, 0);
+                }
             }
-            platform::set_shape(handle, shape);
         })
         .detach();
     }
@@ -599,8 +614,15 @@ impl DockView {
 
     /// Above the middle of a slot (screen coordinates): where its menus
     /// open.
-    fn anchor_of(&self, key: &SharedString, window: &Window) -> gpui::Point<gpui::Pixels> {
-        let origin = window.bounds().origin;
+    /// Where the dock is on the screen: where `place` put it. Not the
+    /// window's bounds: on X11 the window manager frames the dock, and its
+    /// position then comes relative to the frame.
+    fn screen_origin(&self) -> gpui::Point<gpui::Pixels> {
+        point(px(self.origin.0), px(self.origin.1))
+    }
+
+    fn anchor_of(&self, key: &SharedString) -> gpui::Point<gpui::Pixels> {
+        let origin = self.screen_origin();
         let x = self
             .placed
             .iter()
@@ -783,10 +805,9 @@ impl DockView {
         &mut self,
         item: DockItem,
         event: &MouseDownEvent,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let origin = window.bounds().origin;
+        let origin = self.screen_origin();
         let anchor = point(
             origin.x + event.position.x,
             origin.y + px(self.pill.y) - px(6.),
@@ -1112,9 +1133,9 @@ impl DockView {
                 )
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        this.show_context_menu(menu_item.clone(), event, window, cx)
+                        this.show_context_menu(menu_item.clone(), event, cx)
                     }),
                 )
                 .into_any_element()
@@ -1130,15 +1151,15 @@ impl DockView {
                         this.press_down(down.clone(), (f32::from(p.x), f32::from(p.y)), cx)
                     }),
                 )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let anchor = this.anchor_of(&click_key, window);
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let anchor = this.anchor_of(&click_key);
                     this.show_stack(path.clone(), name.clone(), anchor, cx)
                 }))
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        let anchor = this.anchor_of(&menu_key, window);
+                        let anchor = this.anchor_of(&menu_key);
                         this.show_folder_menu(menu_path.clone(), menu_name.clone(), anchor, cx)
                     }),
                 )
@@ -1156,9 +1177,9 @@ impl DockView {
                 .on_click(|_, _, _| platform::open_trash())
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        let anchor = this.anchor_of(&menu_key, window);
+                        let anchor = this.anchor_of(&menu_key);
                         this.show_trash_menu(anchor, cx)
                     }),
                 )
@@ -1338,7 +1359,7 @@ impl Render for DockView {
         let has_separator = pinned > 0 && pinned < items.len();
         let apps_after = items
             .iter()
-            .position(|item| item.app.0.ends_with("\\explorer.exe"));
+            .position(|item| platform::is_file_manager(&item.app));
         let apps = || Slot {
             key: APPS.into(),
             kind: Kind::Apps,
@@ -1576,24 +1597,23 @@ impl Render for DockView {
             || self.ui.get(&"tip") > 0.01;
         // Away for a full-screen app: nothing left to draw or click.
         let hidden = self.fullscreen && self.ui.get(&"hide") > 0.995;
-        let shape = if hidden {
-            Some(Some((0, 0, 1, 1, 0)))
+        let pill_shape = if hidden {
+            (0, 0, 1, 1, 0)
         } else {
-            (!active).then_some(None)
+            let s = scale_factor;
+            (
+                (pill.x * s).floor() as i32,
+                (pill.y * s).floor() as i32,
+                (pill.w * s).ceil() as i32,
+                (pill.h * s).ceil() as i32,
+                ((r - 6.).max(0.) * s).round() as i32,
+            )
         };
-        let shape = shape.map(|s| {
-            s.unwrap_or_else(|| {
-                let s = scale_factor;
-                (
-                    (pill.x * s).floor() as i32,
-                    (pill.y * s).floor() as i32,
-                    (pill.w * s).ceil() as i32,
-                    (pill.h * s).ceil() as i32,
-                    ((r - 6.).max(0.) * s).round() as i32,
-                )
-            })
-        });
-        self.place(win_w, win_h, shape, window, cx);
+        let input = (hidden || !active).then_some(pill_shape);
+        // Only X11 has use for the visible shape: no need to reshape the
+        // window for every frame of an animation elsewhere.
+        let visible = (!cfg!(windows)).then_some(pill_shape);
+        self.place(win_w, win_h, (input, visible), window, cx);
         // Slid down out of the window (and faded a little) when away.
         let hide = self.ui.get(&"hide").max(0.);
         let drop_by = hide * (pill_h + 4.);
@@ -1825,7 +1845,7 @@ impl Render for DockView {
             .id("dock")
             .relative()
             .size_full()
-            .font_family(FONT)
+            .font_family(ui_font())
             .child(
                 div()
                     .absolute()
@@ -1893,12 +1913,12 @@ impl Render for DockView {
             }))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
                     menu::close_all(cx);
                     let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
                     let pill = this.pill;
                     if x >= pill.x && x <= pill.x + pill.w && y >= pill.y {
-                        let origin = window.bounds().origin;
+                        let origin = this.screen_origin();
                         let anchor =
                             point(origin.x + event.position.x, origin.y + px(pill.y) - px(6.));
                         this.show_dock_menu(anchor, cx);

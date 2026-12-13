@@ -13,6 +13,7 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::rust_connection::RustConnection;
 
+use crate::appmenu::{AppMenus, GtkMenuHints, MenuHints};
 use crate::atoms::Atoms;
 
 /// Window types that never get a dock entry.
@@ -32,8 +33,27 @@ fn is_ignored_type(atoms: &Atoms, ty: u32) -> bool {
     .contains(&ty)
 }
 
+/// Finds the installed app a window belongs to, from its class and
+/// program: the platform's list of apps knows its name ("Files" for the
+/// class `org.gnome.Nautilus`) and the class that stands for it, so that
+/// windows and pins of one app agree (Firefox's windows say `firefox`, its
+/// desktop entry is `org.mozilla.firefox`).
+pub type AppNamer = Box<dyn Fn(&str, Option<&std::path::Path>) -> Option<NamedApp> + Send + Sync>;
+
+#[derive(Clone, Debug)]
+pub struct NamedApp {
+    pub name: String,
+    /// The class standing for the app ([`AppId::x11_class`]).
+    pub class: String,
+}
+
 struct Shared {
     conn: RustConnection,
+    /// Reads apps' global menus, where the platform can.
+    menus: Option<Arc<dyn AppMenus>>,
+    namer: Option<AppNamer>,
+    /// The namer's answers, by class: windows retitle often.
+    names: std::sync::Mutex<HashMap<String, Option<NamedApp>>>,
     root: Window,
     atoms: Atoms,
     /// An EWMH window manager is running.
@@ -49,7 +69,12 @@ pub struct X11Backend {
 }
 
 /// Connects to `display` (or `$DISPLAY`) and starts the event thread.
-pub fn start(display: Option<&str>, events: EventSender) -> anyhow::Result<X11Backend> {
+pub fn start(
+    display: Option<&str>,
+    events: EventSender,
+    namer: Option<AppNamer>,
+    menus: Option<Arc<dyn AppMenus>>,
+) -> anyhow::Result<X11Backend> {
     let (conn, screen) = RustConnection::connect(display)?;
     let root = conn.setup().roots[screen].root;
     let atoms = Atoms::new(&conn)?.reply()?;
@@ -74,6 +99,9 @@ pub fn start(display: Option<&str>, events: EventSender) -> anyhow::Result<X11Ba
 
     let shared = Arc::new(Shared {
         conn,
+        menus,
+        namer,
+        names: Default::default(),
         root,
         atoms,
         ewmh,
@@ -82,6 +110,16 @@ pub fn start(display: Option<&str>, events: EventSender) -> anyhow::Result<X11Ba
     let backend = X11Backend {
         shared: shared.clone(),
     };
+    // A window's menu registered or changed: the shell reads it again.
+    if let Some(menus) = &shared.menus {
+        let s = shared.clone();
+        let events = events.clone();
+        menus.watch(Box::new(move |xid| {
+            if let Some(info) = describe(&s, xid) {
+                let _ = events.try_send(ShellEvent::WindowUpserted(info));
+            }
+        }));
+    }
     std::thread::Builder::new()
         .name("paw-x11-events".into())
         .spawn(move || {
@@ -143,8 +181,19 @@ impl Tracker {
                         AtomEnum::WM_CLASS.into(),
                         a._NET_WM_WINDOW_TYPE,
                     ];
+                    let menu = [
+                        a._KDE_NET_WM_APPMENU_SERVICE_NAME,
+                        a._KDE_NET_WM_APPMENU_OBJECT_PATH,
+                        a._GTK_UNIQUE_BUS_NAME,
+                        a._GTK_MENUBAR_OBJECT_PATH,
+                    ];
                     if relevant.contains(&e.atom) {
                         self.refresh_window(e.window);
+                    } else if menu.contains(&e.atom)
+                        && let Some(info) = self.windows.get(&e.window)
+                    {
+                        // Same window, new menu: the shell reads it again.
+                        self.send(ShellEvent::WindowUpserted(info.clone()));
                     }
                 }
                 Event::MapNotify(_) | Event::UnmapNotify(_) | Event::DestroyNotify(_)
@@ -257,6 +306,11 @@ impl Tracker {
                 .map(|r| r.focus)
         };
         let active = active.filter(|w| self.windows.contains_key(w));
+        // Our own menus and panels take the keyboard (window managers then
+        // report no active window): the app stays the active one meanwhile.
+        if active.is_none() && self.active.is_some() && self.focus_is_ours() {
+            return;
+        }
         if active != self.active {
             self.active = active;
             self.send(ShellEvent::ActiveChanged {
@@ -264,6 +318,32 @@ impl Tracker {
                 window: active.map(window_id),
             });
         }
+    }
+}
+
+impl Tracker {
+    /// Whether the keyboard is in a window of this process (a pop-up of the
+    /// shell that runs this backend).
+    fn focus_is_ours(&self) -> bool {
+        let s = &self.shared;
+        let Some(focus) = s
+            .conn
+            .get_input_focus()
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.focus)
+            .filter(|&w| w > 1 && w != s.root)
+        else {
+            return false;
+        };
+        get_u32s(
+            &s.conn,
+            focus,
+            s.atoms._NET_WM_PID,
+            AtomEnum::CARDINAL.into(),
+        )
+        .first()
+            == Some(&std::process::id())
     }
 }
 
@@ -316,18 +396,27 @@ fn describe(s: &Shared, w: Window) -> Option<WindowInfo> {
     let minimized =
         states.contains(&a._NET_WM_STATE_HIDDEN) || wm_state.first() == Some(&3 /* Iconic */);
 
-    let app_name = if class.is_empty() {
-        title.clone()
-    } else {
-        class.clone()
+    let exe_path = exe_of(s, w);
+    let named = s.namer.as_ref().and_then(|namer| {
+        s.names
+            .lock()
+            .unwrap()
+            .entry(class.clone())
+            .or_insert_with(|| namer(&class, exe_path.as_deref()))
+            .clone()
+    });
+    let own = if class.is_empty() { &title } else { &class };
+    let (app, app_name) = match named {
+        Some(named) => (AppId::x11_class(&named.class), named.name),
+        None => (AppId::x11_class(own), own.clone()),
     };
     Some(WindowInfo {
         id: window_id(w),
-        app: AppId::x11_class(if class.is_empty() { &title } else { &class }),
+        app,
         app_name,
         title,
         minimized,
-        exe_path: exe_of(s, w),
+        exe_path,
     })
 }
 
@@ -362,6 +451,33 @@ fn get_atoms(conn: &RustConnection, w: Window, prop: u32, ty: u32) -> Vec<u32> {
     get_u32s(conn, w, prop, ty)
 }
 
+/// A UTF-8 (or Latin-1) string property; `None` when unset or empty.
+fn get_string(s: &Shared, w: Window, prop: u32) -> Option<String> {
+    let bytes = get_bytes(&s.conn, w, prop, AtomEnum::ANY.into());
+    let text = String::from_utf8_lossy(&bytes)
+        .trim_end_matches('\0')
+        .to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Where the window's properties say its menus are.
+fn menu_hints(s: &Shared, w: Window) -> MenuHints {
+    let a = &s.atoms;
+    let dbusmenu = get_string(s, w, a._KDE_NET_WM_APPMENU_SERVICE_NAME).zip(get_string(
+        s,
+        w,
+        a._KDE_NET_WM_APPMENU_OBJECT_PATH,
+    ));
+    let gtk = get_string(s, w, a._GTK_UNIQUE_BUS_NAME).map(|bus_name| GtkMenuHints {
+        bus_name,
+        menubar_path: get_string(s, w, a._GTK_MENUBAR_OBJECT_PATH),
+        app_menu_path: get_string(s, w, a._GTK_APP_MENU_OBJECT_PATH),
+        application_path: get_string(s, w, a._GTK_APPLICATION_OBJECT_PATH),
+        window_path: get_string(s, w, a._GTK_WINDOW_OBJECT_PATH),
+    });
+    MenuHints { dbusmenu, gtk }
+}
+
 impl X11Backend {
     fn client_message(&self, window: Window, message_type: u32, data: [u32; 5]) {
         let s = &self.shared;
@@ -379,6 +495,49 @@ impl X11Backend {
 impl WindowBackend for X11Backend {
     fn kind(&self) -> BackendKind {
         BackendKind::X11
+    }
+
+    fn menu_titles(&self, window: WindowId) -> Vec<String> {
+        let s = &self.shared;
+        let Some(menus) = &s.menus else {
+            return Vec::new();
+        };
+        let w = window.raw as Window;
+        menus.titles(w, &menu_hints(s, w))
+    }
+
+    fn menu_items(&self, window: WindowId, index: usize) -> paw_core::MenuOpen {
+        let s = &self.shared;
+        let Some(menus) = &s.menus else {
+            return paw_core::MenuOpen::Nothing;
+        };
+        let w = window.raw as Window;
+        menus.items(w, &menu_hints(s, w), index)
+    }
+
+    fn invoke_menu(&self, window: WindowId, command: u64) {
+        if let Some(menus) = &self.shared.menus {
+            menus.invoke(window.raw as Window, command);
+        }
+    }
+
+    fn menu_all(&self, window: WindowId) -> Vec<paw_core::MenuItem> {
+        let s = &self.shared;
+        let Some(menus) = &s.menus else {
+            return Vec::new();
+        };
+        let w = window.raw as Window;
+        menus.all(w, &menu_hints(s, w))
+    }
+
+    fn menu_search(&self, window: WindowId) -> Vec<paw_core::MenuSearchEntry> {
+        let mut entries = Vec::new();
+        paw_core::menu::collect_search_entries(
+            &self.menu_all(window),
+            &mut Vec::new(),
+            &mut entries,
+        );
+        entries
     }
 
     fn activate(&self, window: WindowId) {
@@ -426,6 +585,46 @@ impl WindowBackend for X11Backend {
             let _ = s.conn.kill_client(w);
         }
         let _ = s.conn.flush();
+    }
+
+    fn force_quit(&self, window: WindowId) {
+        let s = &self.shared;
+        let Some(&pid) = get_u32s(
+            &s.conn,
+            window.raw as Window,
+            s.atoms._NET_WM_PID,
+            AtomEnum::CARDINAL.into(),
+        )
+        .first() else {
+            // No process to end: cut the client off the server instead.
+            let _ = s.conn.kill_client(window.raw as Window);
+            let _ = s.conn.flush();
+            return;
+        };
+        if pid == std::process::id() || pid == 0 {
+            return;
+        }
+        #[cfg(unix)]
+        // SAFETY: plain syscall; the pid comes from the window's own claim.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+
+    fn zoom(&self, window: WindowId) {
+        let a = &self.shared.atoms;
+        // _NET_WM_STATE_TOGGLE = 2; source indication 2 (pager).
+        self.client_message(
+            window.raw as Window,
+            a._NET_WM_STATE,
+            [
+                2,
+                a._NET_WM_STATE_MAXIMIZED_VERT,
+                a._NET_WM_STATE_MAXIMIZED_HORZ,
+                2,
+                0,
+            ],
+        );
     }
 
     fn window_icon(&self, window: WindowId, size: u32) -> Option<IconData> {

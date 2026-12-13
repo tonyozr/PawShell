@@ -11,4 +11,7 @@ repository.workspace = true
 paw-core.workspace = true
 anyhow.workspace = true
 log.workspace = true
-x11rb = { workspace = true, features = ["shape"] }
+x11rb = { workspace = true, features = ["shape", "xinput", "xkb"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

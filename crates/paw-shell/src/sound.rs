@@ -12,7 +12,7 @@ use gpui::{
 use paw_core::AudioState;
 
 use crate::platform::{self, AudioChange, ShellRole};
-use crate::theme::FONT;
+use crate::theme::ui_font;
 
 const WIDTH: f32 = 300.;
 const PAD: f32 = 14.;
@@ -258,7 +258,7 @@ impl Render for SoundPanel {
             .size_full()
             .relative()
             .overflow_hidden()
-            .font_family(FONT)
+            .font_family(ui_font())
             .text_size(px(13.))
             .text_color(c.text)
             .child(crate::frost::see_through_layer(

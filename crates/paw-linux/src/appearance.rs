@@ -1,0 +1,297 @@
+//! Dark or light, the accent colour and the desktop background, as the
+//! GNOME settings keep them (`org.gnome.desktop.interface`,
+//! `org.gnome.desktop.background`). GTK and libadwaita apps follow these
+//! wherever they run, and so does the XDG portal's GNOME/GTK backend, so
+//! the shell follows them too; GNOME Settings changes them.
+
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use paw_core::appearance::DEFAULT_ACCENT;
+use paw_core::{Appearance, Wallpaper, WallpaperFit};
+
+const INTERFACE: &str = "org.gnome.desktop.interface";
+const BACKGROUND: &str = "org.gnome.desktop.background";
+
+fn get(schema: &str, key: &str) -> Option<String> {
+    let value = crate::output("gsettings", &["get", schema, key])?;
+    // Strings come quoted: 'prefer-dark'.
+    Some(value.trim_matches('\'').to_string())
+}
+
+/// The family of the desktop's interface font: GNOME's `font-name`
+/// ("Adwaita Sans 11", the size dropped), else fontconfig's sans-serif.
+pub fn ui_font() -> Option<String> {
+    get(INTERFACE, "font-name")
+        .and_then(|name| family_of(&name))
+        .or_else(|| crate::output("fc-match", &["-f", "%{family[0]}", "sans-serif"]))
+        .filter(|family| !family.is_empty())
+}
+
+/// "Adwaita Sans 11" → "Adwaita Sans" (a Pango font description: family,
+/// then style words and size, which GPUI takes separately).
+fn family_of(description: &str) -> Option<String> {
+    let family = description
+        .trim()
+        .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+        .trim_end()
+        .trim_end_matches(',');
+    (!family.is_empty()).then(|| family.to_string())
+}
+
+pub fn current() -> Appearance {
+    let dark = get(INTERFACE, "color-scheme").map(|s| s == "prefer-dark");
+    // GNOME's accent names and the colours libadwaita gives them.
+    let accent = match get(INTERFACE, "accent-color").as_deref() {
+        Some("blue") => 0x3584e4,
+        Some("teal") => 0x2190a4,
+        Some("green") => 0x3a944a,
+        Some("yellow") => 0xc88800,
+        Some("orange") => 0xed5b00,
+        Some("red") => 0xe62d42,
+        Some("pink") => 0xd56199,
+        Some("purple") => 0x9141ac,
+        Some("slate") => 0x6f8396,
+        _ => DEFAULT_ACCENT,
+    };
+    let high_contrast =
+        get("org.gnome.desktop.a11y.interface", "high-contrast").is_some_and(|v| v == "true");
+    Appearance {
+        dark,
+        accent,
+        transparency: true,
+        high_contrast,
+    }
+}
+
+/// The background GNOME's settings name: the dark picture when the dark
+/// style is on.
+pub fn wallpaper() -> Wallpaper {
+    let color = get(BACKGROUND, "primary-color")
+        .and_then(|c| u32::from_str_radix(c.trim_start_matches('#').get(..6)?, 16).ok())
+        .unwrap_or(0x2d3440);
+    let options = get(BACKGROUND, "picture-options").unwrap_or_default();
+    let fit = match options.as_str() {
+        "wallpaper" => WallpaperFit::Tile,
+        "centered" => WallpaperFit::Center,
+        "scaled" => WallpaperFit::Fit,
+        "stretched" => WallpaperFit::Stretch,
+        "spanned" => WallpaperFit::Span,
+        _ => WallpaperFit::Fill,
+    };
+    let dark = get(INTERFACE, "color-scheme").is_some_and(|s| s == "prefer-dark");
+    let uri = [dark.then_some("picture-uri-dark"), Some("picture-uri")]
+        .into_iter()
+        .flatten()
+        .filter_map(|key| get(BACKGROUND, key))
+        .find(|u| !u.is_empty());
+    let image = (options != "none")
+        .then_some(uri)
+        .flatten()
+        .and_then(|uri| file_of_uri(&uri))
+        .and_then(|path| displayable(&path, dark));
+    Wallpaper { image, fit, color }
+}
+
+fn file_of_uri(uri: &str) -> Option<PathBuf> {
+    let path = uri.strip_prefix("file://").unwrap_or(uri);
+    // Percent-decoding: spaces and non-ASCII names.
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(byte) = path
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let path = PathBuf::from(String::from_utf8_lossy(&out).into_owned());
+    path.is_absolute().then_some(path)
+}
+
+/// A picture the desktop can decode: PNG, JPEG, WebP and BMP as they are;
+/// GNOME's timed backgrounds (XML) by their first picture; JPEG XL and SVG
+/// (what GNOME and Fedora ship) converted once to a PNG in the cache, as
+/// Windows keeps a transcoded copy of its wallpaper.
+fn displayable(path: &Path, dark: bool) -> Option<PathBuf> {
+    let ext = path.extension()?.to_str()?.to_lowercase();
+    match ext.as_str() {
+        "xml" => {
+            let text = std::fs::read_to_string(path).ok()?;
+            let picture = first_picture_in_xml(&text, dark)?;
+            displayable(&picture, dark)
+        }
+        "jxl" | "svg" => transcoded(path, &ext),
+        _ => path.is_file().then(|| path.to_path_buf()),
+    }
+}
+
+/// The picture of a GNOME background XML: a `<file>` (static or the first
+/// of a slideshow), or the light/dark variant of a pair.
+fn first_picture_in_xml(text: &str, dark: bool) -> Option<PathBuf> {
+    let tagged = |tag: &str| {
+        let open = format!("<{tag}>");
+        let start = text.find(&open)? + open.len();
+        let end = start + text[start..].find('<')?;
+        Some(PathBuf::from(text[start..end].trim()))
+    };
+    if dark {
+        tagged("filename-dark")
+            .or_else(|| tagged("file"))
+            .or_else(|| tagged("filename"))
+    } else {
+        tagged("file").or_else(|| tagged("filename"))
+    }
+}
+
+fn transcoded(path: &Path, ext: &str) -> Option<PathBuf> {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    let stamp = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let mut hash = 0xcbf29ce484222325u64;
+    for b in path.as_os_str().as_encoded_bytes() {
+        hash = (hash ^ *b as u64).wrapping_mul(0x100000001b3);
+    }
+    let dir = dirs::cache_dir()?.join("PawShell");
+    let out = dir.join(format!("wallpaper-{hash:016x}-{stamp}.png"));
+    if out.is_file() {
+        return Some(out);
+    }
+    let image = match ext {
+        "jxl" => decode_jxl(path),
+        _ => crate::icons::render_svg(path, 3840, 2160).map(|icon| {
+            let mut rgba = icon.bgra;
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            image::DynamicImage::ImageRgba8(
+                image::RgbaImage::from_raw(icon.width, icon.height, rgba).expect("sized"),
+            )
+        }),
+    };
+    let Some(image) = image else {
+        log::warn!("cannot decode the background {}", path.display());
+        return None;
+    };
+    std::fs::create_dir_all(&dir).ok()?;
+    // Older conversions of the same picture go.
+    if let Ok(read) = std::fs::read_dir(&dir) {
+        let prefix = format!("wallpaper-{hash:016x}-");
+        for e in read.flatten() {
+            if e.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let tmp = out.with_extension("tmp.png");
+    image
+        .save(&tmp)
+        .inspect_err(|err| log::warn!("{}: {err}", tmp.display()))
+        .ok()?;
+    std::fs::rename(&tmp, &out).ok()?;
+    Some(out)
+}
+
+fn decode_jxl(path: &Path) -> Option<image::DynamicImage> {
+    use jxl_oxide::{EnumColourEncoding, JxlImage, RenderingIntent};
+    let mut jxl = JxlImage::builder()
+        .open(path)
+        .inspect_err(|err| log::warn!("{}: {err}", path.display()))
+        .ok()?;
+    jxl.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Relative));
+    let render = jxl
+        .render_frame(0)
+        .inspect_err(|err| log::warn!("{}: {err}", path.display()))
+        .ok()?;
+    let mut stream = render.stream_no_alpha();
+    let (w, h, channels) = (stream.width(), stream.height(), stream.channels());
+    let mut buf = vec![0u8; (w * h * channels) as usize];
+    stream.write_to_buffer(&mut buf);
+    match channels {
+        1 => image::GrayImage::from_raw(w, h, buf).map(image::DynamicImage::ImageLuma8),
+        3 => image::RgbImage::from_raw(w, h, buf).map(image::DynamicImage::ImageRgb8),
+        _ => None,
+    }
+}
+
+/// Calls `changed` (on a thread of its own) whenever the look or the
+/// background settings change.
+pub fn watch(changed: impl Fn() + Send + Sync + 'static) {
+    let changed = std::sync::Arc::new(changed);
+    for schema in [INTERFACE, BACKGROUND] {
+        let mut command = Command::new("gsettings");
+        command
+            .args(["monitor", schema])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // SAFETY: prctl is async-signal-safe; it ends the monitor with us.
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+        let Ok(mut child) = command.spawn() else {
+            log::info!("gsettings not available: appearance changes are not followed");
+            return;
+        };
+        let Some(stdout) = child.stdout.take() else {
+            continue;
+        };
+        let changed = changed.clone();
+        let _ = std::thread::Builder::new()
+            .name("paw-gsettings".into())
+            .spawn(move || {
+                use std::io::BufRead;
+                for line in std::io::BufReader::new(stdout).lines() {
+                    if line.is_err() {
+                        break;
+                    }
+                    changed();
+                }
+                let _ = child.wait();
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn font_family_without_size() {
+        assert_eq!(
+            super::family_of("Adwaita Sans 11").as_deref(),
+            Some("Adwaita Sans")
+        );
+        assert_eq!(
+            super::family_of("Cantarell 10.5").as_deref(),
+            Some("Cantarell")
+        );
+        assert_eq!(super::family_of("Inter").as_deref(), Some("Inter"));
+    }
+    use super::*;
+
+    #[test]
+    fn uris_and_xml() {
+        assert_eq!(
+            file_of_uri("file:///usr/share/a%20b/%D0%BA.png"),
+            Some(PathBuf::from("/usr/share/a b/к.png"))
+        );
+        let xml = "<background><static><file>/a/day.jxl</file></static></background>";
+        assert_eq!(
+            first_picture_in_xml(xml, false),
+            Some(PathBuf::from("/a/day.jxl"))
+        );
+    }
+}

@@ -8,8 +8,10 @@
 //! The crate is pure Rust and connects over TCP or Unix sockets, so the same
 //! code serves FreeBSD/Linux desktops and X11 apps shown on a Windows host.
 
+pub mod appmenu;
 mod atoms;
 mod backend;
+pub mod input;
 pub mod roles;
 
-pub use backend::{X11Backend, start};
+pub use backend::{AppNamer, NamedApp, X11Backend, start};

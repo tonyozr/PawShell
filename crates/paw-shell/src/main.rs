@@ -31,7 +31,11 @@ use crate::platform::ShellRole;
 use crate::state::{Backends, ShellState};
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    // Libraries' chatter (SVG fonts, D-Bus handshakes) stays out by default.
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
+        "info,usvg=error,tiny_skia=error,zbus=warn,tracing=warn,wgpu_hal=error",
+    ))
+    .init();
     paw_ui::crash::install("pawshell");
 
     // One desktop per session. "Restart PawShell" without a supervisor
@@ -71,7 +75,12 @@ fn main() {
     // X11 first: when it is up, the Win32 backend hides the X server's own
     // mirror windows so X11 apps are not listed twice.
     if config.x11_wanted() {
-        match paw_x11::start(config.x11.display.as_deref(), events_tx.clone()) {
+        match paw_x11::start(
+            config.x11.display.as_deref(),
+            events_tx.clone(),
+            platform::app_namer(),
+            platform::app_menus(),
+        ) {
             Ok(backend) => backends.x11 = Some(Arc::new(backend)),
             Err(err) => log::warn!("X11 backend unavailable: {err:#}"),
         }

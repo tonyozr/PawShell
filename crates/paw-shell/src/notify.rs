@@ -16,7 +16,7 @@ use gpui::{
 use paw_core::{Notification, NotificationTarget};
 
 use crate::platform::{self, ShellRole};
-use crate::theme::FONT;
+use crate::theme::ui_font;
 
 const WIDTH: f32 = 360.;
 const HEIGHT: f32 = 76.;
@@ -302,7 +302,7 @@ impl Render for Banner {
             .size_full()
             .relative()
             .overflow_hidden()
-            .font_family(FONT)
+            .font_family(ui_font())
             .text_color(c.text)
             .child(crate::frost::see_through_layer(
                 window,

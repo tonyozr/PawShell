@@ -23,7 +23,73 @@ cargo run              # debug build of `pawshell`
 cargo run --release
 ```
 
-On Windows, while Explorer is running, PawShell starts in **companion mode**:
+### Linux (X11)
+
+PawShell runs as an X11 session next to a window manager (Openbox by
+default) and takes its look, background, icons and apps from the
+freedesktop/GNOME settings. Fedora:
+
+```sh
+sudo dnf install gcc gcc-c++ libxcb-devel libxkbcommon-devel libxkbcommon-x11-devel \
+  fontconfig-devel freetype-devel wayland-devel vulkan-loader-devel alsa-lib-devel \
+  openssl-devel xorg-x11-server-Xorg openbox picom
+sudo dnf install xss-lock xsecurelock   # optional: lock on suspend and idle
+packaging/install.sh                    # release build, installed in /usr/local
+```
+
+Then sign out and pick **PawShell** in the login screen's session list (GDM:
+the gear button). `packaging/install.sh --uninstall` removes it.
+
+What the session starts around the shell is in `packaging/pawshell-session`:
+
+- **Openbox** with its own configuration and a theme in the colours of
+  GNOME's Adwaita, following light/dark mode. The configuration is copied
+  to `~/.config/PawShell/openbox/rc.xml` on first start; edit it there.
+- **picom**: rounded window corners, shadows, and see-through dock, menus
+  and panels. Without it, everything still works but windows are square
+  and nothing is see-through. Its settings: `packaging/picom.conf`; copy it
+  to `~/.config/PawShell/picom.conf` to change them.
+- The GNOME settings daemon for GTK's look (`gsd-xsettings`), a polkit
+  agent, the keyboard layouts from GNOME's settings (Super+Space switches),
+  and `xss-lock` if installed.
+- The session's systemd target, `pawshell-session.target`: user services
+  of a graphical session start with it, among them the desktop portal,
+  through which apps learn about dark mode (`pawshell-portals.conf` picks
+  its GTK backend).
+
+The session calls itself `PawShell:GNOME` (`XDG_CURRENT_DESKTOP`): it runs
+on GNOME's settings and services, so GNOME's default apps and GNOME
+Settings apply in it.
+
+Settings for the session go in `~/.config/PawShell/session.env`, one
+`NAME=value` per line:
+
+| Setting | Effect |
+|---|---|
+| `PAWSHELL_WM=xfwm4` | Another window manager instead of Openbox. |
+| `QT_QPA_PLATFORMTHEME=kde` | Qt apps with KDE's platform theme (needs `plasma-integration`) instead of the portal's. |
+| `PAWSHELL_COMPOSITOR=off` | No compositor (square windows), e.g. if picom misbehaves with your graphics driver. |
+
+In a virtual machine, turn on 3D acceleration for the display if you can:
+everything is drawn on the CPU otherwise, slowly.
+
+To try it without signing out, nested in a window (a debug build is much
+slower than the installed release build):
+
+```sh
+cargo build --release -p paw-shell
+Xephyr :5 -screen 1440x900 &
+DISPLAY=:5 GDK_BACKEND=x11 PATH=$PWD/target/release:$PATH \
+  env -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS PAWSHELL_COMPOSITOR=off \
+  packaging/pawshell-session
+```
+
+In Xephyr picom does not show windows opened after it starts, so the
+command above leaves it off.
+
+### Windows
+
+While Explorer is running, PawShell starts in **companion mode**:
 it puts its desktop just above Explorer's and adds the menu bar and dock.
 Without Explorer it switches to **shell mode** (registers as the shell
 window, hides minimized-window icons, gives windows the whole screen).
@@ -89,6 +155,7 @@ Not every feature exists on every platform yet: see *Platform support* in
 | `paw-core`   | platform-independent model: windows, apps, events, backend trait, config  |
 | `paw-win32`  | Win32 backend: WinEvent hooks, icons, global menu, shell roles, shell mode |
 | `paw-x11`    | X11/EWMH backend, pure Rust; works on Unix and against X servers on Windows |
+| `paw-linux`  | freedesktop services: desktop entries, icon themes, notifications, sound, appearance, session |
 | `paw-ui`     | shared GPUI bits: embedded assets (paw animation), icon conversion        |
 | `paw-shell`  | the GPUI app: desktop + menu bar (GPUI-drawn menus), dock                 |
 | `paw-session`| `pawsession`: session chooser started instead of Explorer, see docs/SESSION.md |

@@ -20,6 +20,7 @@ pub enum ShellRole {
 /// Native handle of one of our own GPUI windows.
 #[derive(Clone, Copy, Debug)]
 pub enum NativeHandle {
+    #[cfg_attr(not(windows), allow(dead_code))]
     Win32(isize),
     X11(u32),
     Unknown,
@@ -58,8 +59,10 @@ pub fn apply_role(handle: NativeHandle, role: ShellRole) {
                 let role = match role {
                     ShellRole::Desktop => paw_x11::roles::ShellRole::Desktop,
                     ShellRole::Dock => paw_x11::roles::ShellRole::Dock,
-                    // GPUI pop-ups are already override-redirect on X11.
-                    ShellRole::Menu | ShellRole::Banner => return,
+                    // GPUI pop-ups are already override-redirect on X11;
+                    // menus and panels take the keyboard, banners never.
+                    ShellRole::Menu => return client.take_focus(xid),
+                    ShellRole::Banner => return,
                 };
                 if let Err(err) = client.apply(xid, role) {
                     log::warn!("X11: cannot apply {role:?} role: {err:#}");
@@ -89,13 +92,26 @@ pub fn set_frame(handle: NativeHandle, x: i32, y: i32, w: i32, h: i32, radius: i
 }
 
 /// Limits where a shell window is hit and drawn: a rounded rectangle in
-/// its client area (physical px), or all of it for `None`.
-pub fn set_shape(handle: NativeHandle, shape: Option<(i32, i32, i32, i32, i32)>) {
+/// its client area (physical px), or all of it for `None`. `visible` is
+/// what shows of it on X11 without a compositor (transparent pixels come
+/// out black there): the dock's pill, even while all of it takes clicks.
+pub fn set_shape(
+    handle: NativeHandle,
+    shape: Option<(i32, i32, i32, i32, i32)>,
+    visible: Option<(i32, i32, i32, i32, i32)>,
+) {
     match handle {
         #[cfg(windows)]
         NativeHandle::Win32(hwnd) => paw_win32::shell_role::set_client_shape(hwnd, shape),
+        NativeHandle::X11(xid) => {
+            if let Some(client) = x11_roles()
+                && let Err(err) = client.set_shape(xid, shape, visible)
+            {
+                log::warn!("X11: cannot shape the window: {err:#}");
+            }
+        }
         _ => {
-            let _ = shape;
+            let _ = (shape, visible);
         }
     }
 }
@@ -121,8 +137,57 @@ pub struct PinMatch {
     pub exe_name: Option<String>,
 }
 
+/// Whether `app` is the system's file manager, which the dock puts first,
+/// before the Apps button (the Finder's place): Explorer on Windows, the
+/// default app for folders (`inode/directory`) on Linux.
+pub fn is_file_manager(app: &AppId) -> bool {
+    #[cfg(windows)]
+    {
+        app.0.ends_with("\\explorer.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        static FILE_MANAGER: std::sync::OnceLock<Option<AppId>> = std::sync::OnceLock::new();
+        FILE_MANAGER
+            .get_or_init(|| {
+                paw_linux::apps::default_for("inode/directory")
+                    .map(|entry| AppId::x11_class(&entry.window_class()))
+            })
+            .as_ref()
+            == Some(app)
+    }
+}
+
+/// The desktop entry of an X11 app (by the class its id stands for, or
+/// the program), to start it as its entry says: with the entry's command,
+/// not the program found running (Fedora's Firefox runs through a script).
+pub fn x11_app_entry(app: &AppId, exe: Option<&Path>) -> Option<PathBuf> {
+    #[cfg(not(windows))]
+    {
+        let class = app.0.strip_prefix("x11:")?;
+        paw_linux::apps::for_window(class, exe).map(|entry| entry.path)
+    }
+    #[cfg(windows)]
+    {
+        let _ = (app, exe);
+        None
+    }
+}
+
 pub fn pin_match(pin: &PinnedApp) -> PinMatch {
     if let Some(id) = &pin.app_id {
+        // Pinned from a window: the app its class stands for, as the
+        // window's own id is found (pins made before that kept the class).
+        #[cfg(not(windows))]
+        if let Some(class) = id.strip_prefix("x11:")
+            && let Some(entry) =
+                paw_linux::apps::for_window(class, executable_path(&pin.command).as_deref())
+        {
+            return PinMatch {
+                app: AppId::x11_class(&entry.window_class()),
+                exe_name: None,
+            };
+        }
         return PinMatch {
             app: AppId(id.clone()),
             exe_name: None,
@@ -146,6 +211,13 @@ pub fn pin_match(pin: &PinnedApp) -> PinMatch {
     }
     #[cfg(not(windows))]
     {
+        // A desktop entry (or the program of one): its windows' class.
+        if let Some(entry) = paw_linux::apps::for_command(&pin.command) {
+            return PinMatch {
+                app: AppId::x11_class(&entry.window_class()),
+                exe_name: entry.program().map(|p| p.to_lowercase()),
+            };
+        }
         let name = Path::new(&pin.command)
             .file_name()
             .map(|n| n.to_string_lossy().to_lowercase())
@@ -166,6 +238,7 @@ pub fn is_shell_target(command: &str) -> bool {
 
 pub fn launch(command: &str, args: &[String]) {
     let command = command.to_string();
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut args = args.to_vec();
     // `explorer.exe` with no arguments, while Explorer is not the shell,
     // starts the whole Explorer shell (startup programs included) or the
@@ -188,11 +261,15 @@ pub fn launch(command: &str, args: &[String]) {
             #[cfg(windows)]
             let result = paw_win32::system::launch(&command, &args);
             #[cfg(not(windows))]
-            let result = std::process::Command::new(&command)
-                .args(&args)
-                .spawn()
-                .map(|_| ())
-                .map_err(anyhow::Error::from);
+            let result = match command
+                .ends_with(".desktop")
+                .then(|| paw_linux::apps::for_command(&command))
+                .flatten()
+            {
+                Some(entry) => paw_linux::apps::launch(&entry, &args),
+                None => paw_linux::spawn(std::process::Command::new(&command).args(&args))
+                    .map_err(anyhow::Error::from),
+            };
             if let Err(err) = result {
                 log::error!("cannot start {command}: {err:#}");
             }
@@ -207,7 +284,12 @@ pub fn open_path(path: &Path) {
     #[cfg(windows)]
     launch(&path.to_string_lossy(), &[]);
     #[cfg(not(windows))]
-    launch("xdg-open", &[path.to_string_lossy().into_owned()]);
+    if path.extension().is_some_and(|e| e == "desktop") {
+        // An app: started, not opened in a text editor.
+        launch(&path.to_string_lossy(), &[]);
+    } else {
+        launch("xdg-open", &[path.to_string_lossy().into_owned()]);
+    }
 }
 
 /// Icon for an executable or file that is not running (pinned apps).
@@ -218,8 +300,81 @@ pub fn file_icon(path: &Path, size: u32) -> Option<IconData> {
     }
     #[cfg(not(windows))]
     {
-        // TODO: freedesktop icon theme lookup via .desktop files.
-        let _ = (path, size);
+        use std::os::unix::fs::PermissionsExt;
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let meta = std::fs::metadata(path).ok();
+        // An app: its desktop entry's icon.
+        let program = meta
+            .as_ref()
+            .is_some_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+        if ext == "desktop" || program {
+            let icon = paw_linux::apps::for_command(&path.to_string_lossy())?.icon?;
+            return paw_linux::icons::load(&[&icon], size);
+        }
+        // A small picture (an icon given in the config, an image in a
+        // folder's list) shows itself; other files their type's icon.
+        let small = meta.as_ref().is_some_and(|m| m.len() < 512 * 1024);
+        if small
+            && matches!(ext.as_str(), "png" | "svg" | "jpg" | "jpeg" | "webp")
+            && let Some(icon) = paw_linux::icons::render(path, size)
+        {
+            return Some(icon);
+        }
+        paw_linux::icons::for_file(path, size)
+    }
+}
+
+/// The installed app's own icon for a window, where the platform keeps a
+/// list of apps with icons (freedesktop desktop entries). Windows: the
+/// window's icon is that already.
+pub fn app_icon(info: &paw_core::WindowInfo, size: u32) -> Option<IconData> {
+    #[cfg(not(windows))]
+    {
+        let class = info.app.0.strip_prefix("x11:").unwrap_or(&info.app.0);
+        let entry = paw_linux::apps::for_window(class, info.exe_path.as_deref())?;
+        paw_linux::icons::load(&[entry.icon.as_deref()?], size)
+    }
+    #[cfg(windows)]
+    {
+        let _ = (info, size);
+        None
+    }
+}
+
+/// Reads the global menus of X11 apps (Linux: over D-Bus).
+pub fn app_menus() -> Option<std::sync::Arc<dyn paw_x11::appmenu::AppMenus>> {
+    #[cfg(not(windows))]
+    {
+        paw_linux::appmenu::start().map(|m| m as std::sync::Arc<dyn paw_x11::appmenu::AppMenus>)
+    }
+    #[cfg(windows)]
+    {
+        None
+    }
+}
+
+/// Names X11 windows' apps as the platform knows them (freedesktop: the
+/// desktop entry's `Name`).
+pub fn app_namer() -> Option<paw_x11::AppNamer> {
+    #[cfg(not(windows))]
+    {
+        Some(Box::new(|class, exe| {
+            let entry = paw_linux::apps::for_window(class, exe)?;
+            Some(paw_x11::NamedApp {
+                name: if entry.name.is_empty() {
+                    class.to_string()
+                } else {
+                    entry.name.clone()
+                },
+                class: entry.window_class(),
+            })
+        }))
+    }
+    #[cfg(windows)]
+    {
         None
     }
 }
@@ -253,10 +408,7 @@ pub fn system_wallpaper(monitor: Option<&str>) -> paw_core::Wallpaper {
     #[cfg(not(windows))]
     {
         let _ = monitor;
-        paw_core::Wallpaper {
-            color: desktop_color(),
-            ..Default::default()
-        }
+        paw_linux::appearance::wallpaper()
     }
 }
 
@@ -270,6 +422,20 @@ pub fn monitor_of(window: NativeHandle) -> Option<String> {
     None
 }
 
+/// The family of the platform's interface font, when GPUI's own
+/// `.SystemUIFont` would not find it: on Linux GPUI takes it for IBM Plex
+/// Sans, which Zed ships and the system usually lacks.
+pub fn ui_font_family() -> Option<String> {
+    #[cfg(windows)]
+    {
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        paw_linux::appearance::ui_font()
+    }
+}
+
 /// The platform's look: light or dark, accent colour...
 pub fn system_appearance() -> paw_core::Appearance {
     #[cfg(windows)]
@@ -278,9 +444,7 @@ pub fn system_appearance() -> paw_core::Appearance {
     }
     #[cfg(not(windows))]
     {
-        // freedesktop (XDG portal `org.freedesktop.appearance`) and macOS:
-        // see `paw_core::appearance`; not read yet.
-        paw_core::Appearance::default()
+        paw_linux::appearance::current()
     }
 }
 
@@ -292,34 +456,30 @@ pub fn watch_appearance(events: paw_core::EventSender) {
         let _ = events.try_send(paw_core::ShellEvent::AppearanceChanged);
     });
     #[cfg(not(windows))]
-    let _ = events;
-}
-
-/// Fallback desktop colour, 0xRRGGBB.
-#[cfg(not(windows))]
-fn desktop_color() -> u32 {
-    0x2d3440
+    paw_linux::appearance::watch(move || {
+        let _ = events.try_send(paw_core::ShellEvent::AppearanceChanged);
+    });
 }
 
 /// Keeps watching while alive; see [`watch_foreign_clicks`].
 pub struct ClickWatch {
     #[cfg(windows)]
     _inner: paw_win32::click_watch::ClickWatch,
+    #[cfg(not(windows))]
+    _inner: paw_x11::input::ClickWatch,
 }
 
 /// Calls `callback` whenever a mouse button goes down over another
 /// application's window, so menus can close on a click outside.
 /// `callback` runs inside a system hook: it must only signal, not work.
-pub fn watch_foreign_clicks(callback: impl Fn() + 'static) -> Option<ClickWatch> {
+pub fn watch_foreign_clicks(callback: impl Fn() + Send + 'static) -> Option<ClickWatch> {
     #[cfg(windows)]
     {
         paw_win32::click_watch::watch_foreign_clicks(callback).map(|w| ClickWatch { _inner: w })
     }
     #[cfg(not(windows))]
     {
-        // TODO: X11 pointer grab while a menu is open.
-        let _ = callback;
-        None
+        paw_x11::input::watch_foreign_clicks(callback).map(|w| ClickWatch { _inner: w })
     }
 }
 
@@ -380,13 +540,17 @@ pub fn keyboard_layout() -> Option<String> {
     }
     #[cfg(not(windows))]
     {
-        None
+        x11_roles()?.keyboard_layout()
     }
 }
 
 pub fn next_keyboard_layout() {
     #[cfg(windows)]
     paw_win32::system::next_keyboard_layout();
+    #[cfg(not(windows))]
+    if let Some(client) = x11_roles() {
+        client.next_keyboard_layout();
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -412,7 +576,18 @@ pub fn power(action: Power) {
         }
     }
     #[cfg(not(windows))]
-    log::warn!("{action:?}: not implemented on this platform yet");
+    run_detached("paw-power", move || {
+        use paw_linux::session;
+        let result = match action {
+            Power::Lock => session::lock(),
+            Power::SignOut => session::sign_out(),
+            Power::Restart => session::restart(),
+            Power::ShutDown => session::shut_down(),
+        };
+        if let Err(err) = result {
+            log::error!("{action:?} failed: {err:#}");
+        }
+    });
 }
 
 pub fn launchable_apps() -> Vec<paw_core::AppEntry> {
@@ -422,7 +597,7 @@ pub fn launchable_apps() -> Vec<paw_core::AppEntry> {
     }
     #[cfg(not(windows))]
     {
-        Vec::new()
+        paw_linux::apps::launchable()
     }
 }
 
@@ -434,15 +609,16 @@ pub struct KeyWatch {
 
 /// Calls `callback` when the launcher key (the Windows key, tapped alone)
 /// is pressed. Runs inside a system hook: it must only signal.
-pub fn watch_launcher_key(callback: impl Fn() + 'static) -> Option<KeyWatch> {
+pub fn watch_launcher_key(callback: impl Fn() + Send + 'static) -> Option<KeyWatch> {
     #[cfg(windows)]
     {
         paw_win32::win_key::watch(callback).map(|w| KeyWatch { _inner: w })
     }
     #[cfg(not(windows))]
     {
-        let _ = callback;
-        None
+        // Ctrl+Shift+Esc too, as Explorer does on Windows (there a hook of
+        // its own, see `paw_win32::win_key`).
+        paw_x11::input::watch_keys(callback, open_task_manager).then_some(KeyWatch {})
     }
 }
 
@@ -455,7 +631,7 @@ pub fn audio_state() -> Option<paw_core::AudioState> {
     }
     #[cfg(not(windows))]
     {
-        None
+        paw_linux::audio::state()
     }
 }
 
@@ -513,13 +689,26 @@ fn apply_audio(change: AudioChange) {
         }
     }
     #[cfg(not(windows))]
-    let _ = change;
+    {
+        let result = match change {
+            AudioChange::Volume(v) => paw_linux::audio::set_volume(v),
+            AudioChange::Muted(m) => paw_linux::audio::set_muted(m),
+            AudioChange::Output(id) => paw_linux::audio::set_default_output(&id),
+        };
+        if let Err(err) = result {
+            log::warn!("changing sound output: {err}");
+        }
+    }
 }
 
 /// Opens the system's sound settings.
 pub fn open_sound_settings() {
     #[cfg(windows)]
     launch("ms-settings:sound", &[]);
+    #[cfg(not(windows))]
+    if !unix_settings(Some("sound")) && paw_linux::on_path("pavucontrol") {
+        launch("pavucontrol", &[]);
+    }
 }
 
 /// Opens the system's desktop background settings.
@@ -535,7 +724,7 @@ pub fn open_background_settings() {
         }
     });
     #[cfg(not(windows))]
-    open_system_settings();
+    unix_settings(Some("background"));
 }
 
 /// Opens the system settings. On Windows the Settings app is a UWP app,
@@ -551,6 +740,36 @@ pub fn open_system_settings() {
             }
         }
     });
+    #[cfg(not(windows))]
+    unix_settings(None);
+}
+
+/// Opens the first settings app found, at `panel` where it has one.
+/// GNOME Settings runs in the session, which says it is GNOME-compatible
+/// (`XDG_CURRENT_DESKTOP=PawShell:GNOME`). Returns whether one was found.
+#[cfg(not(windows))]
+fn unix_settings(panel: Option<&str>) -> bool {
+    if paw_linux::on_path("gnome-control-center") {
+        let mut command = std::process::Command::new("gnome-control-center");
+        command.args(panel);
+        if let Err(err) = paw_linux::spawn(&mut command) {
+            log::error!("gnome-control-center: {err}");
+        }
+        return true;
+    }
+    for app in [
+        "systemsettings",
+        "xfce4-settings-manager",
+        "mate-control-center",
+        "lxqt-config",
+    ] {
+        if paw_linux::on_path(app) {
+            launch(app, &[]);
+            return true;
+        }
+    }
+    log::warn!("no settings app found");
+    false
 }
 
 /// The screen rectangle (physical px: x, y, width, height) a full-screen
@@ -624,7 +843,7 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     }
     #[cfg(not(windows))]
     {
-        None
+        x11_roles()?.cursor_position()
     }
 }
 
@@ -636,8 +855,13 @@ pub fn trash_full() -> Option<bool> {
     }
     #[cfg(not(windows))]
     {
+        // No Trash folder yet: nothing was ever thrown away.
         let files = dirs::data_dir()?.join("Trash/files");
-        Some(std::fs::read_dir(files).ok()?.next().is_some())
+        match std::fs::read_dir(files) {
+            Ok(mut read) => Some(read.next().is_some()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+        }
     }
 }
 
@@ -649,8 +873,12 @@ pub fn trash_icon(full: bool, size: u32) -> Option<IconData> {
     }
     #[cfg(not(windows))]
     {
-        let _ = (full, size);
-        None
+        let names: &[&str] = if full {
+            &["user-trash-full", "user-trash"]
+        } else {
+            &["user-trash"]
+        };
+        paw_linux::icons::load(names, size)
     }
 }
 
@@ -686,7 +914,7 @@ pub fn pick_folder(cx: &mut gpui::App, chosen: impl FnOnce(PathBuf, &mut gpui::A
             #[cfg(windows)]
             let path = paw_win32::trash::pick_folder("Add a Folder to the Dock");
             #[cfg(not(windows))]
-            let path: Option<PathBuf> = None;
+            let path = pick_folder_unix("Add a Folder to the Dock");
             let _ = tx.send(path);
         });
     if spawned.is_err() {
@@ -698,6 +926,34 @@ pub fn pick_folder(cx: &mut gpui::App, chosen: impl FnOnce(PathBuf, &mut gpui::A
         }
     })
     .detach();
+}
+
+/// The folder dialog of the desktop's toolkit: zenity (GTK) or kdialog.
+#[cfg(not(windows))]
+fn pick_folder_unix(title: &str) -> Option<PathBuf> {
+    let home = dirs::home_dir().unwrap_or_default();
+    let home = home.to_string_lossy();
+    let (program, args): (&str, Vec<&str>) = if paw_linux::on_path("zenity") {
+        (
+            "zenity",
+            vec!["--file-selection", "--directory", "--title", title],
+        )
+    } else if paw_linux::on_path("kdialog") {
+        (
+            "kdialog",
+            vec!["--getexistingdirectory", &home, "--title", title],
+        )
+    } else {
+        log::warn!("no folder dialog (zenity, kdialog) installed");
+        return None;
+    };
+    let out = std::process::Command::new(program)
+        .args(args)
+        .current_dir(&*home)
+        .output()
+        .ok()?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !path.is_empty()).then(|| PathBuf::from(path))
 }
 
 /// What is in a folder, newest first (by when it arrived there), hidden
@@ -781,7 +1037,7 @@ pub fn watch_system_notifications(events: paw_core::EventSender) {
     #[cfg(windows)]
     paw_win32::toasts::start(events);
     #[cfg(not(windows))]
-    let _ = events;
+    paw_linux::notify::start(events);
 }
 
 /// A click on a notification banner.
@@ -806,7 +1062,7 @@ pub fn controls_state() -> paw_core::ControlsState {
     }
     #[cfg(not(windows))]
     {
-        paw_core::ControlsState::default()
+        paw_linux::controls::state()
     }
 }
 
@@ -818,7 +1074,9 @@ pub fn set_radio(kind: paw_core::RadioKind, on: bool) {
             log::warn!("{kind:?} radio: {err}");
         }
         #[cfg(not(windows))]
-        let _ = (kind, on);
+        if let Err(err) = paw_linux::controls::set_radio(kind, on) {
+            log::warn!("{kind:?} radio: {err}");
+        }
     });
 }
 
@@ -830,7 +1088,9 @@ pub fn media(command: paw_core::MediaCommand) {
             log::warn!("media {command:?}: {err}");
         }
         #[cfg(not(windows))]
-        let _ = command;
+        if let Err(err) = paw_linux::controls::media(command) {
+            log::warn!("media {command:?}: {err}");
+        }
     });
 }
 

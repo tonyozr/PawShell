@@ -1,7 +1,9 @@
 [Desktop Entry]
 Name=PawShell
-Comment=Minimal desktop shell with a global menu bar and dock
-Exec=pawshell
-TryExec=pawshell
+Comment=Minimal desktop shell with a global menu bar and dock (X11)
+Exec=pawshell-session
+TryExec=pawshell-session
 Type=Application
-DesktopNames=PawShell
+# GNOME too: PawShell runs on GNOME's settings and services, so GNOME's
+# defaults (mimeapps), menus entries and GNOME Settings apply.
+DesktopNames=PawShell;GNOME;

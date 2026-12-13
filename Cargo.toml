@@ -14,6 +14,7 @@ repository = "https://github.com/tonyozr/PawShell"
 paw-core = { path = "crates/paw-core" }
 paw-win32 = { path = "crates/paw-win32" }
 paw-x11 = { path = "crates/paw-x11" }
+paw-linux = { path = "crates/paw-linux" }
 paw-ui = { path = "crates/paw-ui" }
 
 gpui = "0.3.0"
@@ -35,6 +36,7 @@ async-channel = "2"
 windows = "0.62"
 windows-core = "0.62"
 x11rb = "0.13.1"
+libc = "0.2"
 
 [profile.dev.package."*"]
 opt-level = 2
@@ -42,3 +44,10 @@ opt-level = 2
 # Symbols for crash backtraces (the .pdb ships next to the exe).
 [profile.release]
 debug = "line-tables-only"
+
+# GPUI's text system on Linux drew variable fonts (Fedora's Adwaita Sans,
+# Cantarell, Noto Sans) at their default weight only: bold came out
+# regular. The copy in vendor/ passes the requested weight through (see
+# vendor/README.md); to drop once GPUI does it.
+[patch.crates-io]
+gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }

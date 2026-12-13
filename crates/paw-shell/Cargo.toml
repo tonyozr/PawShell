@@ -33,3 +33,4 @@ gpui_platform.workspace = true
 [target.'cfg(not(windows))'.dependencies]
 # X11 is the primary protocol on Unix-likes; Wayland may come later via layer-shell.
 gpui_platform = { workspace = true, features = ["x11"] }
+paw-linux.workspace = true

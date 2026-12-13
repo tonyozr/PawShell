@@ -1,0 +1,10 @@
+# The PawShell session for the user's systemd: started by pawshell-session
+# once the X server and the D-Bus environment are ready, stopped when the
+# session ends. It brings up graphical-session.target, which services of a
+# graphical session wait for (xdg-desktop-portal among them).
+[Unit]
+Description=PawShell session
+Documentation=https://github.com/tonyozr/PawShell
+BindsTo=graphical-session.target
+Wants=graphical-session-pre.target
+After=graphical-session-pre.target

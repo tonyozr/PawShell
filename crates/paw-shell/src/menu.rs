@@ -13,14 +13,14 @@ use std::time::Duration;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, FocusHandle, Hsla, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, TaskExt as _, Window, WindowAppearance,
+    StatefulInteractiveElement, Styled, Subscription, Window, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, font, hsla, point,
     prelude::FluentBuilder, px, size,
 };
 use paw_core::{MenuItem, MenuItemKind, MenuSearchEntry};
 
 use crate::platform::{self, ShellRole};
-use crate::theme::FONT;
+use crate::theme::ui_font;
 
 const ROW: f32 = 24.;
 const SEPARATOR: f32 = 11.;
@@ -136,6 +136,9 @@ struct Session {
     on_select: Option<OnSelect>,
     on_close: Option<OnClose>,
     closed: bool,
+    /// Levels asked for whose windows are not built yet: one of them is
+    /// about to take the keyboard.
+    building: usize,
 }
 
 /// A handle to an open menu.
@@ -222,6 +225,11 @@ impl MenuHandle {
                 .timer(Duration::from_millis(120))
                 .await;
             cx.update(|cx| {
+                if handle.0.borrow().building > 0 {
+                    // A new level is on its way (the pointer went to
+                    // another submenu): it takes the keyboard when built.
+                    return;
+                }
                 let levels = handle.0.borrow().levels.clone();
                 let any_active = levels.iter().any(|w| {
                     w.update(cx, |_, window, _| window.is_window_active())
@@ -307,6 +315,7 @@ pub fn open_searchable(
         on_select: Some(Box::new(on_select)),
         on_close: Some(Box::new(on_close)),
         closed: false,
+        building: 0,
     })));
     OPEN.with(|open| open.borrow_mut().push(handle.clone()));
     ensure_click_watch(cx);
@@ -322,6 +331,11 @@ fn open_level(
     selected: Option<usize>,
     cx: &mut App,
 ) {
+    // A submenu is opened a moment after it was asked for: the menu may
+    // have closed meanwhile (the window's build checks again).
+    if session.0.borrow().closed {
+        return;
+    }
     let searchable = level == 0 && session.0.borrow().search.is_some();
     let mut menu_size = measure(&items, cx);
     if searchable {
@@ -366,7 +380,9 @@ fn open_level(
     }
 
     let session = session.clone();
-    cx.open_window(
+    session.0.borrow_mut().building += 1;
+    let pending = session.clone();
+    let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds {
                 origin,
@@ -385,22 +401,46 @@ fn open_level(
         },
         move |window, cx| {
             platform::apply_role(platform::native_handle(window), ShellRole::Menu);
-            {
+            let this = window.window_handle();
+            // GPUI builds the window later than it was asked for: by then
+            // the menu may be closed (the pointer went on to another title)
+            // or this level's parent gone; the window then goes at once,
+            // as nothing else knows of it.
+            let replaced = {
                 let mut s = session.0.borrow_mut();
-                s.levels.truncate(level);
-                s.levels.push(window.window_handle());
+                s.building -= 1;
+                if s.closed || s.levels.len() < level {
+                    vec![this]
+                } else {
+                    let replaced = s.levels.split_off(level);
+                    s.levels.push(this);
+                    replaced
+                }
+            };
+            if !replaced.is_empty() {
+                cx.defer(move |cx| {
+                    for window in replaced {
+                        let _ = window.update(cx, |_, window, _| window.remove_window());
+                    }
+                });
             }
             cx.new(|cx| MenuView::new(session, items, level, selected, window, cx))
         },
-    )
-    .detach_and_log_err(cx);
+    );
+    cx.spawn(async move |_| {
+        if let Err(err) = opened.await {
+            pending.0.borrow_mut().building -= 1;
+            log::error!("menu window: {err:#}");
+        }
+    })
+    .detach();
 }
 
 /// Width of a line of menu text: per-glyph advances, which is all the
 /// app-level text system offers; slightly generous since kerning is ignored.
 fn text_width(text: &str, cx: &App) -> Pixels {
     let system = cx.text_system();
-    let font_id = system.resolve_font(&font(FONT));
+    let font_id = system.resolve_font(&font(ui_font()));
     let size = px(FONT_SIZE);
     let fallback = system.em_width(font_id, size).unwrap_or(size) * 0.6;
     text.chars()
@@ -940,7 +980,7 @@ impl Render for MenuView {
             .size_full()
             .flex()
             .flex_col()
-            .font_family(FONT)
+            .font_family(ui_font())
             .text_size(px(FONT_SIZE))
             .text_color(c.text)
             .relative()

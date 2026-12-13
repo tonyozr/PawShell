@@ -15,7 +15,7 @@ use gpui::{
 
 use crate::notify::{Entry, History};
 use crate::platform::{self, ShellRole};
-use crate::theme::FONT;
+use crate::theme::ui_font;
 
 const WIDTH: f32 = 360.;
 const PAD: f32 = 10.;
@@ -369,7 +369,7 @@ impl Render for NotificationCenter {
             .relative()
             .overflow_hidden()
             .rounded(px(12.))
-            .font_family(FONT)
+            .font_family(ui_font())
             .text_color(c.text)
             .child(crate::frost::see_through_layer(
                 window,

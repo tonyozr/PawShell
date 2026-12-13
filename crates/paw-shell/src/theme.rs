@@ -4,7 +4,17 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use gpui::{Hsla, Rgba, Window, WindowAppearance, hsla, rgb, rgba};
 
-pub const FONT: &str = ".SystemUIFont";
+/// The interface font: the platform's own, read once at start.
+pub fn ui_font() -> gpui::SharedString {
+    static FAMILY: std::sync::OnceLock<gpui::SharedString> = std::sync::OnceLock::new();
+    FAMILY
+        .get_or_init(|| {
+            crate::platform::ui_font_family()
+                .map(Into::into)
+                .unwrap_or_else(|| ".SystemUIFont".into())
+        })
+        .clone()
+}
 
 // The platform's look (`paw_core::Appearance`), set by the shell's state
 // whenever the platform reports a change, read by every surface.

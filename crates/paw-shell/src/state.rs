@@ -538,11 +538,12 @@ impl ShellState {
             if pin.is_none() && backend.is_none() {
                 continue;
             }
+            let info = first_window.and_then(|w| self.windows.get(&w).cloned());
             self.icons.insert(item.app.clone(), IconSlot::Loading);
             let key = item.app.clone();
             cx.spawn(async move |this, cx| {
                 let icon = cx
-                    .background_spawn(async move { load_icon(pin, backend, first_window) })
+                    .background_spawn(async move { load_icon(pin, backend, first_window, info) })
                     .await;
                 let slot = match icon.and_then(paw_ui::render_image) {
                     Some(image) => IconSlot::Ready(image),
@@ -619,6 +620,18 @@ impl ShellState {
         let Some(pin) = self.config.dock.pinned.get(index) else {
             return;
         };
+        // Pinned from a window: started as its app's entry says, not as the
+        // program found running (`gjs-console` alone starts nothing).
+        if pin.args.is_empty()
+            && let Some(app) = pin.app_id.clone()
+            && let Some(entry) = platform::x11_app_entry(
+                &AppId(app),
+                platform::executable_path(&pin.command).as_deref(),
+            )
+        {
+            platform::launch(&entry.to_string_lossy(), &[]);
+            return;
+        }
         platform::launch(&pin.command, &pin.args);
     }
 
@@ -690,9 +703,8 @@ impl ShellState {
             // command name.
             _ => PinnedApp {
                 name: info.app_name.clone(),
-                command: info
-                    .exe_path
-                    .as_ref()
+                command: platform::x11_app_entry(&info.app, info.exe_path.as_deref())
+                    .or_else(|| info.exe_path.clone())
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|| info.app_name.to_lowercase()),
                 args: Vec::new(),
@@ -837,6 +849,7 @@ fn load_icon(
     pin: Option<PinnedApp>,
     backend: Option<Arc<dyn WindowBackend>>,
     window: Option<WindowId>,
+    info: Option<WindowInfo>,
 ) -> Option<IconData> {
     let from_pin = pin.and_then(|pin| {
         let path = pin
@@ -846,10 +859,22 @@ fn load_icon(
                 // The shell draws Apps folder entries' icons itself.
                 platform::is_shell_target(&pin.command).then(|| PathBuf::from(&pin.command))
             })
+            // Pinned from a window: its app's entry, as its windows are
+            // matched (the program run need not be the entry's: Chrome's
+            // `chrome`, an app run by `gjs-console`).
+            .or_else(|| {
+                let app = paw_core::AppId(pin.app_id.clone()?);
+                let exe = platform::executable_path(&pin.command);
+                platform::x11_app_entry(&app, exe.as_deref())
+            })
             .or_else(|| platform::executable_path(&pin.command))?;
         platform::file_icon(&path, ICON_FETCH_SIZE)
     });
-    from_pin.or_else(|| backend?.window_icon(window?, ICON_FETCH_SIZE))
+    from_pin
+        // The installed app's icon (freedesktop: its desktop entry's, from
+        // the icon theme), sharper than what most windows carry.
+        .or_else(|| platform::app_icon(info.as_ref()?, ICON_FETCH_SIZE))
+        .or_else(|| backend?.window_icon(window?, ICON_FETCH_SIZE))
 }
 
 /// Above this relative luminance the menu bar switches to dark text.

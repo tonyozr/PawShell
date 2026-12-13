@@ -22,7 +22,7 @@ use gpui::{
 
 use crate::platform::{self, NativeHandle, ShellRole};
 use crate::state::DockItem;
-use crate::theme::FONT;
+use crate::theme::ui_font;
 
 /// What is dragged.
 #[derive(Clone)]
@@ -301,7 +301,7 @@ impl Render for GhostView {
         div()
             .size_full()
             .relative()
-            .font_family(FONT)
+            .font_family(ui_font())
             .opacity(fade)
             .child(
                 div()

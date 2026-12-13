@@ -21,7 +21,7 @@ use paw_core::{AudioState, MenuItem, MenuOpen, TrayClick, WindowId};
 use crate::menu::{self, MenuHandle, MenuSearch, OnSelect, Placement};
 use crate::platform;
 use crate::state::ShellState;
-use crate::theme::{FONT, MenuBarColors};
+use crate::theme::{MenuBarColors, ui_font};
 use paw_core::WallpaperFit;
 use paw_ui::{PAW_FRAME_MS, PAW_FRAMES};
 
@@ -304,10 +304,10 @@ impl DesktopView {
         }
     }
 
+    /// Opens the menu of a menu bar item in place of the open one; the open
+    /// one stays when the new one has nothing to show (the app's menu went
+    /// away, or it did not answer).
     fn show_menu(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((_, menu)) = self.open_menu.take() {
-            menu.close(cx);
-        }
         let anchor = self.menu_anchor(slot, window);
         let state = self.state.clone();
         let ctx = AppMenus::of(&state, cx);
@@ -391,6 +391,9 @@ impl DesktopView {
                 cx.notify();
             });
         };
+        if let Some((_, menu)) = self.open_menu.take() {
+            menu.close(cx);
+        }
         let menu = menu::open_searchable(
             items,
             Placement::Below(anchor),
@@ -742,9 +745,12 @@ impl AppMenus {
     /// Window, for apps without one: the window commands, the app's own
     /// window menu commands, and its windows.
     fn window_menu(&self) -> Vec<MenuItem> {
+        // Windows' own keys; on X11 the ones pawshell-session's Openbox
+        // configuration binds (packaging/openbox/rc.xml).
+        let key = if cfg!(windows) { "Win" } else { "Super" };
         let mut items = vec![
-            MenuItem::command("Minimize", WINDOW_MINIMIZE).shortcut("Win+Down"),
-            MenuItem::command("Zoom", WINDOW_ZOOM).shortcut("Win+Up"),
+            MenuItem::command("Minimize", WINDOW_MINIMIZE).shortcut(format!("{key}+Down")),
+            MenuItem::command("Zoom", WINDOW_ZOOM).shortcut(format!("{key}+Up")),
         ];
         if !self.extras.window_commands.is_empty() {
             items.push(MenuItem::separator());
@@ -1328,7 +1334,7 @@ impl Render for DesktopView {
         div()
             .size_full()
             .relative()
-            .font_family(FONT)
+            .font_family(ui_font())
             .bg(rgb(state.wallpaper_for(self.monitor.as_deref()).0.color))
             // A click on the wallpaper (or empty menu bar) dismisses menus;
             // a right click shows the focused app's menu there.

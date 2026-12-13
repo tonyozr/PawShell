@@ -23,7 +23,7 @@ use paw_core::{AudioState, ControlsState, MediaCommand, RadioKind, TrayClick};
 use crate::desktop::{DragPreview, DraggedStatus, KEYBOARD_KEY, VOLUME_KEY};
 use crate::platform::{self, AudioChange, ShellRole};
 use crate::state::ShellState;
-use crate::theme::FONT;
+use crate::theme::ui_font;
 
 const WIDTH: f32 = 320.;
 const PAD: f32 = 10.;
@@ -914,7 +914,7 @@ impl Render for ControlCenter {
             .size_full()
             .relative()
             .overflow_hidden()
-            .font_family(FONT)
+            .font_family(ui_font())
             .text_color(p.text)
             .child(crate::frost::see_through_layer(
                 window,

@@ -1,0 +1,198 @@
+#!/bin/sh
+# The PawShell X11 session, started by the display manager (GDM, LightDM,
+# SDDM) from pawshell.desktop, or by `startx pawshell-session`.
+#
+# PawShell is a shell, not a window manager: this script starts one
+# (PAWSHELL_WM, or the first installed of the list below), the pieces a
+# desktop session needs around it, and PawShell, supervised as pawsession
+# does on Windows:
+#   - "Restart PawShell" (exit code 75): started again at once;
+#   - a crash later than 30 s after start: started again;
+#   - "Quit PawShell", "Sign Out", or a crash right at start: the session
+#     ends and the display manager comes back.
+
+# PawShell, compatible with GNOME: it runs on GNOME's settings and
+# services, so GNOME's default apps and GNOME Settings apply (as the
+# session entry's DesktopNames says to display managers).
+export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-PawShell:GNOME}"
+export XDG_SESSION_DESKTOP="${XDG_SESSION_DESKTOP:-pawshell}"
+export XDG_SESSION_TYPE=x11
+# Qt apps take their look from the portal, as GTK does: GNOME's light or
+# dark setting, live. (QT_QPA_PLATFORMTHEME=kde in session.env for KDE's
+# own platform theme, when plasma-integration is installed.)
+export QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME:-xdgdesktopportal}"
+# PawShell is drawn with X11 here: no Wayland display to mislead apps.
+unset WAYLAND_DISPLAY
+
+have() { command -v "$1" >/dev/null 2>&1; }
+log() { echo "pawshell-session: $*" >&2; }
+
+# PawShell's files for the window manager and the compositor: installed
+# next to the binaries (share/pawshell), or in the source tree when run
+# from packaging/.
+here=$(dirname "$(readlink -f "$0")")
+for share in "$here/../share/pawshell" "$here"; do
+    [ -f "$share/picom.conf" ] && break
+done
+config="${XDG_CONFIG_HOME:-$HOME/.config}/PawShell"
+mkdir -p "$config"
+# The user's settings for the session, as shell assignments, e.g.
+# PAWSHELL_COMPOSITOR=off or PAWSHELL_WM=xfwm4 (a display manager starts
+# this script with no way to pass them).
+if [ -f "$config/session.env" ]; then
+    set -a
+    . "$config/session.env"
+    set +a
+fi
+# Background helpers end with the session.
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+
+# A D-Bus session bus (display managers start one; startx does not).
+if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && have dbus-run-session; then
+    exec dbus-run-session -- "$0" "$@"
+fi
+# Services started on demand (portals, the keyring) need to know the display.
+if have dbus-update-activation-environment; then
+    dbus-update-activation-environment --systemd \
+        DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE \
+        QT_QPA_PLATFORMTHEME \
+        2>/dev/null
+fi
+# The session's systemd target, for the user services of a graphical
+# session (xdg-desktop-portal: dark style and file choosers for apps).
+# Stopped with the session, which stops those services too.
+if have systemctl && systemctl --user start pawshell-session.target 2>/dev/null; then
+    trap 'systemctl --user stop pawshell-session.target; kill $(jobs -p) 2>/dev/null' EXIT
+fi
+
+# Keyboard layouts as GNOME Settings keeps them
+# ([('xkb', 'us'), ('xkb', 'ru')], 'us+intl' for a variant). With several,
+# Super+Space switches, as in GNOME, unless the options name another key.
+if have gsettings && have setxkbmap; then
+    sources=$(gsettings get org.gnome.desktop.input-sources sources 2>/dev/null |
+        grep -o "('xkb', '[^']*')" | sed "s/('xkb', '\([^']*\)')/\1/")
+    if [ -n "$sources" ]; then
+        layouts=$(echo "$sources" | sed 's/+.*//' | paste -sd, -)
+        variants=$(echo "$sources" | sed -n 's/^[^+]*+\{0,1\}//p' | paste -sd, -)
+        options=$(gsettings get org.gnome.desktop.input-sources xkb-options 2>/dev/null |
+            grep -o "'[^']*'" | tr -d "'" | paste -sd, -)
+        case "$layouts" in *,*)
+            case "$options" in *grp:*) ;;
+                *) options="${options:+$options,}grp:win_space_toggle" ;;
+            esac
+        esac
+        setxkbmap -layout "$layouts" -variant "$variants" ${options:+-option "$options"}
+    fi
+fi
+
+# XSETTINGS for GTK apps: theme, dark style, fonts, scaling, from the same
+# GNOME settings PawShell follows.
+for xsettings in /usr/libexec/gsd-xsettings /usr/lib/gnome-settings-daemon/gsd-xsettings; do
+    if [ -x "$xsettings" ]; then
+        "$xsettings" &
+        break
+    fi
+done
+
+# A polkit agent, so apps can ask for an administrator's password.
+for agent in /usr/libexec/polkit-gnome-authentication-agent-1 \
+    /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1 \
+    /usr/libexec/polkit-mate-authentication-agent-1 \
+    /usr/libexec/xfce-polkit /usr/bin/lxpolkit; do
+    if [ -x "$agent" ]; then
+        "$agent" &
+        break
+    fi
+done
+
+# A compositor: see-through, antialiased round dock, menus and panels,
+# rounded window corners and shadows. Without one PawShell cuts the dock to
+# shape and the rest stays square.
+if [ "${PAWSHELL_COMPOSITOR:-auto}" != off ]; then
+    if have picom; then
+        picom_conf="$config/picom.conf"
+        [ -f "$picom_conf" ] || picom_conf="$share/picom.conf"
+        picom --config "$picom_conf" &
+    elif have xcompmgr; then
+        xcompmgr -c &
+    else
+        log "no compositor (install picom): square corners, no transparency"
+    fi
+fi
+
+# Lock the screen when logind asks (suspend, `loginctl lock-session`).
+if have xss-lock; then
+    for locker in xsecurelock i3lock slock; do
+        if have "$locker"; then
+            xss-lock -- "$locker" &
+            break
+        fi
+    done
+fi
+
+# The window manager.
+wm=""
+for candidate in $PAWSHELL_WM openbox xfwm4 marco metacity icewm fluxbox; do
+    if have "$candidate"; then
+        wm=$candidate
+        break
+    fi
+done
+# Openbox gets PawShell's configuration (a copy to edit, made once) and
+# frames that follow the dark style and GNOME's title bar buttons.
+openbox_theme() {
+    variant=Light
+    [ "$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null)" = "'prefer-dark'" ] &&
+        variant=Dark
+    sed -i -E "s/PawShell-(Dark|Light)/PawShell-$variant/" "$openbox_rc"
+}
+if [ "$wm" = openbox ] && [ -f "$share/openbox/rc.xml" ]; then
+    openbox_rc="$config/openbox/rc.xml"
+    if [ ! -f "$openbox_rc" ]; then
+        mkdir -p "$config/openbox"
+        # 'appmenu:minimize,maximize,close' -> buttons around the title.
+        buttons=$(gsettings get org.gnome.desktop.wm.preferences button-layout 2>/dev/null | tr -d "'")
+        letters() { echo "$1" | tr ',' '\n' | sed -n 's/^close$/C/p; s/^minimize$/I/p; s/^maximize$/M/p' | tr -d '\n'; }
+        layout="$(letters "${buttons%%:*}")L$(letters "${buttons#*:}")"
+        [ "$layout" = L ] && layout=LIMC
+        sed "s|<titleLayout>.*</titleLayout>|<titleLayout>$layout</titleLayout>|" \
+            "$share/openbox/rc.xml" >"$openbox_rc"
+    fi
+    openbox_theme
+    # The themes are found through the data directories.
+    XDG_DATA_DIRS="$share/openbox:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" \
+        openbox --config-file "$openbox_rc" &
+    if have gsettings; then
+        gsettings monitor org.gnome.desktop.interface color-scheme | while read -r _; do
+            openbox_theme
+            openbox --reconfigure
+        done &
+    fi
+    sleep 0.5
+elif [ -z "$wm" ]; then
+    log "no window manager found: install openbox (or set PAWSHELL_WM)"
+else
+    "$wm" &
+    # Let it take over the screen before the shell asks it for things.
+    sleep 0.5
+fi
+
+# The shell, supervised.
+export PAWSHELL_SUPERVISED=1
+while :; do
+    started=$(date +%s)
+    pawshell
+    code=$?
+    ran=$(($(date +%s) - started))
+    case $code in
+        0) break ;;
+        75) log "restarting PawShell" ;;
+        *)
+            if [ "$ran" -lt 30 ]; then
+                log "PawShell failed at start (exit $code): ending the session"
+                break
+            fi
+            log "PawShell stopped (exit $code) after ${ran}s: starting it again"
+            ;;
+    esac
+done

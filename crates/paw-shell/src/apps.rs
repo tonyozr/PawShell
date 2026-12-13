@@ -21,7 +21,7 @@ use gpui::{
 use paw_core::AppEntry;
 
 use crate::platform::{self, ShellRole};
-use crate::theme::FONT;
+use crate::theme::ui_font;
 
 const COLUMNS: usize = 7;
 const CELL_W: f32 = 116.;
@@ -591,7 +591,7 @@ impl Render for AppsView {
             .size_full()
             .flex()
             .flex_col()
-            .font_family(FONT)
+            .font_family(ui_font())
             .text_color(c.text)
             .relative()
             .overflow_hidden()

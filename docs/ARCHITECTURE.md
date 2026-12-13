@@ -44,9 +44,9 @@ platform layer (`paw-shell/src/platform.rs`):
 
 | role    | Win32                                                                  | X11                                  |
 |---------|------------------------------------------------------------------------|--------------------------------------|
-| Desktop | tool window, `WS_EX_NOACTIVATE`, subclassed to stay at the bottom of the z-order (just above Explorer's desktop in companion mode), `MA_NOACTIVATE` | `_NET_WM_WINDOW_TYPE_DESKTOP`, below |
-| Dock    | topmost tool window, `WS_EX_NOACTIVATE`; larger than the pill (room above for names, hops, magnification), its window region cut down to the pill while nothing happens there, so it never catches clicks meant for windows beneath | `_NET_WM_WINDOW_TYPE_DOCK`, above   |
-| Menu    | topmost tool window, rounded and shadowed by DWM, activated (menus, Apps, sound panel) | override-redirect pop-up |
+| Desktop | tool window, `WS_EX_NOACTIVATE`, subclassed to stay at the bottom of the z-order (just above Explorer's desktop in companion mode), `MA_NOACTIVATE` | managed by the window manager: `_NET_WM_WINDOW_TYPE_DESKTOP`, below, `WM_HINTS` input off |
+| Dock    | topmost tool window, `WS_EX_NOACTIVATE`; larger than the pill (room above for names, hops, magnification), its window region cut down to the pill while nothing happens there, so it never catches clicks meant for windows beneath | managed: `_NET_WM_WINDOW_TYPE_DOCK`, above, input off; input shape cut to the pill (SHAPE), and its visible shape too without a compositor |
+| Menu    | topmost tool window, rounded and shadowed by DWM, activated (menus, Apps, sound panel) | override-redirect pop-up that takes the keyboard (`SetInputFocus`) and gives it back when it goes |
 | Banner  | like Menu, but `WS_EX_NOACTIVATE`: never takes the keyboard (notifications) | override-redirect pop-up |
 
 No strut / app-bar registration, by design.
@@ -208,10 +208,128 @@ dragged out of the panel.
 
 - EWMH when a window manager provides `_NET_CLIENT_LIST`; otherwise (VcXsrv in
   multiwindow mode) root children that are viewable and not override-redirect.
-- `AppId` = `WM_CLASS` class. Icons from `_NET_WM_ICON`.
+- `AppId` = the class of the app's desktop entry where the platform finds
+  one (its `StartupWMClass`, else its id), so that windows and pins of
+  one app agree whatever class a window has (Firefox's are `firefox` or
+  `org.mozilla.firefox`, by how it was started); else `WM_CLASS` class.
+  Pins made from a window name its entry. Icons from `_NET_WM_ICON`, after the app's
+  desktop entry icon where the platform has those (freedesktop).
 - On Unix, GPUI is forced onto X11 (`WAYLAND_DISPLAY` is cleared).
+- GPUI makes frameless windows override-redirect and maps them before the
+  shell sees them. The desktop and the dock are withdrawn, made ordinary
+  (`override_redirect` off), given their type and state, and mapped again,
+  so that the window manager manages them (`paw_x11::roles`): an
+  override-redirect desktop would cover every window.
+  Framed by the window manager, a window's reported position is relative
+  to its frame: the dock anchors its menus at where it placed itself.
+- Shapes (SHAPE extension): the input shape follows the shell's click
+  areas. Without a compositor transparent pixels come out black, so the
+  dock's visible shape is its rounded pill, kept up to date while it
+  animates; the desktop and the dock keep what is drawn in place on a
+  resize (static bit gravity) and leave uncovered parts unfilled. With a
+  compositor (`_NET_WM_CM_S0` owned) nothing is cut: the pixels' alpha
+  does it.
+- The shell's pop-ups take the keyboard while open; the window manager then
+  reports no active window, which the tracker ignores while the focus is in
+  a window of the shell's own process.
+- Global input without grabs (`paw_x11::input`): XInput 2 raw events on the
+  root window. Super tapped alone opens Apps (Super+key shortcuts stay the
+  window manager's); a button pressed outside the shell's windows closes
+  menus. Ctrl+Shift+Esc is the one passive grab.
+- Keyboard layouts: XKB (`_XKB_RULES_NAMES` for the list, the group for the
+  one in use); the next one by locking the next group.
+- Global menus (`paw_x11::appmenu`): the window's properties say where its
+  menu is (`_KDE_NET_WM_APPMENU_*`: DBusMenu; `_GTK_*_OBJECT_PATH`: GTK's
+  exported menus), or the app registered it with the registrar; the
+  platform reads them (`paw_linux::appmenu`).
 - On Windows, the X server's mirror windows are hidden from the Win32 backend
   while X11 is connected (`x11.server_processes` in the config).
+
+## freedesktop specifics (`paw-linux`)
+
+- **Session** (`packaging/pawshell-session`, listed by display managers
+  through `packaging/xsessions/pawshell.desktop`): applies the keyboard
+  layouts of GNOME Settings (`setxkbmap`; Super+Space switches when there
+  are several), starts `gsd-xsettings` (GTK theme, dark style, fonts), a
+  polkit agent, picom and `xss-lock` when installed, the window manager
+  (`PAWSHELL_WM`, else Openbox, xfwm4, Marco, Metacity, IceWM, Fluxbox),
+  then PawShell, supervised as `pawsession` does on Windows: exit code 75
+  restarts it, a later crash restarts it, quitting or a crash right at
+  start ends the session.
+  User settings: `~/.config/PawShell/session.env` (`PAWSHELL_WM`,
+  `PAWSHELL_COMPOSITOR=off`).
+  `XDG_CURRENT_DESKTOP=PawShell:GNOME` (`DesktopNames` in the session
+  entry): GNOME-compatible, so GNOME's `gnome-mimeapps.list`, entries
+  shown only in GNOME and GNOME Settings apply. The session starts
+  `pawshell-session.target` (`packaging/systemd/`), bound to
+  `graphical-session.target`, which xdg-desktop-portal requires; the
+  portal's backends come from `pawshell-portals.conf` (GTK: settings such
+  as dark mode, file chooser; GNOME's backend needs GNOME Shell).
+- **Qt apps**: `QT_QPA_PLATFORMTHEME=xdgdesktopportal`, Qt's own theme for
+  desktops with the portal: light or dark from GNOME's `color-scheme`, live,
+  as GTK apps; KDE's platform theme by choice in `session.env`.
+- **Global menus**: the shell serves `com.canonical.AppMenu.Registrar`
+  (Qt's own themes, Chromium, Electron) and owns `org.kde.kappmenu`
+  (KDE's Qt theme exports menus only then), as Plasma's menu does; menus
+  are read as `com.canonical.dbusmenu` (`AboutToShow` before reading, Qt
+  fills them then) or GTK's `org.gtk.Menus` with `org.gtk.Actions`
+  (LibreOffice, `GtkApplication` menu bars), staying subscribed to the bar
+  to hear of changes. Not covered: GTK apps with a plain `GtkMenuBar`, which
+  need `appmenu-gtk-module` (not packaged by Fedora). LibreOffice's Start
+  Center exports its bar twice (GTK's own client sees it so too).
+- **File manager**: the default app for `inode/directory` by the MIME
+  Applications spec (`mimeapps.list`, the desktop's own lists first); the
+  dock puts the Apps button after it, as Explorer on Windows.
+- **Look of other windows** (installed in `share/pawshell` by
+  `packaging/install.sh`, read from `packaging/` when run from the source
+  tree):
+  - Openbox runs with its own configuration (`openbox/rc.xml`, copied to
+    `~/.config/PawShell/openbox/` on first start, its title buttons taken
+    from GNOME's `button-layout`) and the PawShell-Dark / PawShell-Light
+    theme (`openbox/themes/`), Adwaita's colours; the session switches
+    between them with GNOME's `color-scheme`.
+  - picom (`picom.conf`, or `~/.config/PawShell/picom.conf`): GLX backend,
+    rounded corners and shadows for
+    windows; none for the desktop and the dock, which draw their own;
+    the shell's pop-ups get the shell's corner radius, other apps' menus
+    a smaller one; GTK windows with client-side decorations draw their
+    own. No fades: menus come and go at once.
+- **Apps**: desktop entries from `$XDG_DATA_HOME` and `$XDG_DATA_DIRS`
+  (`NoDisplay`, `Hidden`, `OnlyShowIn`/`NotShowIn`, `TryExec`), names in
+  the user's language. Launched by their `Exec` with field codes expanded
+  (`Terminal=true` in the first terminal found); children are reaped. A
+  window's entry: `StartupWMClass`, then the desktop file id, then the
+  program behind `_NET_WM_PID`. The menu bar shows the entry's name.
+  Pins may name a desktop file (path or id) or a program.
+- **Font**: the family of `org.gnome.desktop.interface font-name`, else
+  fontconfig's sans-serif. GPUI's `.SystemUIFont` means IBM Plex Sans on
+  Linux (Zed ships it), which systems rarely have: text then fell back to
+  a face without weights, and bold did not show. The system fonts are
+  variable fonts, which GPUI 0.3 drew at their default weight only:
+  `vendor/gpui_renderer_wgpu` passes the weight through (`vendor/README.md`).
+- **Icons**: the icon theme of `org.gnome.desktop.interface icon-theme`,
+  what it inherits, `hicolor`, then `pixmaps`; the closest size by the
+  theme's directory rules; PNG through `image`, SVG through `resvg`. Files
+  in folder lists by their type; small pictures show themselves.
+- **Appearance and background**: `org.gnome.desktop.interface`
+  (`color-scheme`, `accent-color`), `org.gnome.desktop.a11y.interface
+  high-contrast` and `org.gnome.desktop.background` (the dark picture in
+  dark style, `picture-options`, `primary-color`), followed through
+  `gsettings monitor`. GNOME's JPEG XL and SVG backgrounds are converted
+  once to a PNG in `~/.cache/PawShell`; timed backgrounds (XML) show their
+  first picture.
+- **Notifications**: `org.freedesktop.Notifications` on the session bus,
+  when no one else holds the name: summary, body (markup removed), icon
+  (`image-data`, `image-path`, `app_icon`, or the `desktop-entry`'s), and a
+  click starts or brings up the `desktop-entry` app. Actions are not
+  offered yet.
+- **Sound**: `pactl` (PulseAudio and PipeWire): volume, mute, output.
+- **Control Center**: Wi-Fi and the network through `nmcli`, Bluetooth
+  through `rfkill`, now playing and its buttons through MPRIS.
+- **Power**: a screen locker on `PATH`, else `loginctl lock-session`;
+  `loginctl terminate-session`, `systemctl reboot` / `poweroff`.
+- **Settings**: GNOME Settings (told it runs in GNOME, its panels for sound
+  and background), else the desktop's own settings app.
 
 ## Platform support
 
@@ -223,21 +341,31 @@ differs is where the data comes from and how the shell talks to the system.
 | Feature | Windows | freedesktop / X11 |
 |---|---|---|
 | Hide the dock for full-screen apps | foreground window covers its monitor without a title bar, or `SHQueryUserNotificationState` (D3D full screen, presentation) | active window's `_NET_WM_STATE_FULLSCREEN` (polled; untested) |
-| Force Quit (Alt in the dock menu), "Not Responding" | `TerminateProcess` on the window's program (the app behind `ApplicationFrameHost`); `IsHungAppWindow` | — `_NET_WM_PID` + `kill -9`; hang detection by `_NET_WM_PING` |
+| Force Quit (Alt in the dock menu), "Not Responding" | `TerminateProcess` on the window's program (the app behind `ApplicationFrameHost`); `IsHungAppWindow` | `SIGKILL` to `_NET_WM_PID` (`XKillClient` without one); — hang detection by `_NET_WM_PING` |
 | Task Manager in the paw menu | `taskmgr.exe` | first found: gnome-system-monitor, plasma-systemmonitor, xfce4-taskmanager, mate-system-monitor, lxtask, a terminal with `top` |
-| Ctrl+Shift+Esc opens Task Manager | low-level keyboard hook (shell mode: Explorer is not there to do it) | — passive grab (`XGrabKey`) on the root window |
+| Ctrl+Shift+Esc opens Task Manager | low-level keyboard hook (shell mode: Explorer is not there to do it) | passive grab (`XGrabKey`) on the root window |
+| The launcher key opens Apps | Windows key, low-level keyboard hook | Super tapped alone, XInput 2 raw key events |
+| Apps window | Start menu's shortcuts and `shell:AppsFolder` | desktop entries |
+| Pins' and apps' icons | `IShellItemImageFactory` | icon theme, from the desktop entry |
+| Menus close on a click into another app | low-level mouse hook while open | XInput 2 raw button events while open |
+| Sound in the menu bar | Core Audio, `IPolicyConfig` | `pactl` |
+| Control Center: radios, network, now playing | `Windows.Devices.Radios`, `NetworkInformation`, media transport controls | `nmcli`, `rfkill`, MPRIS |
+| Keyboard layout in the menu bar | `GetKeyboardLayout`, `WM_INPUTLANGCHANGEREQUEST` | XKB group and `_XKB_RULES_NAMES` |
+| Background | `HKCU\Control Panel\Desktop`, `IDesktopWallpaper` | `org.gnome.desktop.background` (JPEG XL and SVG converted) |
+| Light/dark, accent | registry (`Personalize`, `DWM`) | `org.gnome.desktop.interface` |
+| Lock, sign out, restart, shut down | `LockWorkStation`, `ExitWindowsEx` | screen locker or logind, `systemctl` |
 | Small icons on a plate | shell's 128 px "small icon in a frame" is detected and its frame cut off | — (icon themes give real sizes) |
-| Folders in the dock: list (stack), icons in it | `std::fs` + shell icons (`IShellItemImageFactory`) | list works; — icons: icon theme by MIME type |
-| Add a folder to the dock | system folder dialog (`IFileOpenDialog`) | — XDG Desktop Portal `FileChooser` (directory) |
+| Folders in the dock: list (stack), icons in it | `std::fs` + shell icons (`IShellItemImageFactory`) | `std::fs` + icon theme by type (from the extension) |
+| Add a folder to the dock | system folder dialog (`IFileOpenDialog`) | `zenity` or `kdialog`; — XDG Desktop Portal `FileChooser` |
 | Drag a file out of a folder's list | `SHDoDragDrop` with the shell's data object | — XDND source (needs GPUI's X11 connection) |
 | Files dropped on the dock (Trash, folder, app, pin a folder) | OLE drop target (GPUI) | XDND drop target (GPUI) — untested |
-| Trash: full/empty icon | `SHQueryRecycleBin` + stock icons `SIID_RECYCLER(FULL)` | state from `~/.local/share/Trash/files`; — icons `user-trash` / `user-trash-full` from the icon theme |
+| Trash: full/empty icon | `SHQueryRecycleBin` + stock icons `SIID_RECYCLER(FULL)` | state from `~/.local/share/Trash/files`; `user-trash` / `user-trash-full` from the icon theme |
 | Trash: open, empty, move files to it | `shell:RecycleBinFolder`, `SHEmptyRecycleBin` (asks), `SHFileOperation` with undo | `xdg-open trash:///`, empties `~/.local/share/Trash` (no question yet), `gio trash` |
 | Move files into a dock folder | `SHFileOperation` (move on one drive, copy across; undo) | `mv -n` |
-| Notification banners and Notification Center (history, unseen dot) | toasts via `UserNotificationListener` (polled), tray balloons | — sources: our own `org.freedesktop.Notifications` service |
+| Notification banners and Notification Center (history, unseen dot) | toasts via `UserNotificationListener` (polled), tray balloons | our own `org.freedesktop.Notifications` service |
 | Theme's background (Settings → Themes) | read from the applied `.theme` file (`Themes\CurrentTheme`) and set, as Explorer would | not applicable (desktops set the background themselves) |
-| See-through menus, panels and dock | transparent DirectComposition windows | needs a compositing manager (ARGB visual); without one the background is opaque |
-| Pointer left the dock after an external drag | `GetCursorPos` | — `QueryPointer` |
+| See-through menus, panels and dock | transparent DirectComposition windows | needs a compositing manager (picom); without one the dock is cut to its rounded shape and menus are square |
+| Pointer left the dock after an external drag | `GetCursorPos` | `QueryPointer` |
 
 Platform-only fixes worth knowing when porting: banners must be placed
 before they are shown (Windows shows a hidden GPUI window at the default
@@ -263,18 +391,24 @@ Near term
       the process owning the shell window).
 - [ ] Immersive shell: the frame's positioner still reports access denied
       (window sizing/snapping of UWP frames).
-- [ ] Appearance and wallpaper on freedesktop (XDG portal Settings:
-      `org.freedesktop.appearance`; wallpaper from the desktop's settings or
-      the root window pixmap) and macOS.
+- [x] Appearance and wallpaper on freedesktop (GNOME settings, which the
+      XDG portal's GNOME/GTK backend serves too).
+- [ ] Appearance on macOS; on KDE (its own settings, or the portal's
+      `org.freedesktop.appearance`).
 - [ ] Windows wallpaper slideshow and Spotlight through our
       `IDesktopWallpaper`.
-- [ ] Notifications on Unix: `org.freedesktop.Notifications` service.
+- [x] Notifications on Unix: `org.freedesktop.Notifications` service.
+- [x] Linux X11 session: `pawshell-session` with a window manager, desktop
+      entries, icon themes, sound, Control Center, power.
+- [ ] Linux: XDG autostart, StatusNotifierItem tray, global menu
+      (dbusmenu), Wayland (layer-shell, foreign-toplevel) for wlroots
+      compositors.
 - [x] Notification history (Notification Center behind the clock).
 - [ ] Notification actions and replies; history kept across restarts.
 - [x] Dock: names on hover, launch feedback, drag to reorder/pin, folders
       and Trash, file drops, hiding for full-screen apps, Force Quit.
-- [ ] Dock on Unix: the "—" rows of the platform table above (Force Quit,
-      folder picker, drag out, Trash icons, file icons, Ctrl+Shift+Esc).
+- [ ] Dock on Unix: the "—" rows of the platform table above (hang
+      detection, the portal's folder picker, dragging files out).
 - [ ] Dock autohide (a setting); reveal at the screen edge in full screen.
 - [ ] Real "liquid glass": Windows.UI.Composition backdrop brush with a
       rounded clip, instead of the accent-policy blur.
@@ -284,7 +418,7 @@ Near term
       documents (AutomaticDestinations) by AppUserModelID.
 - [ ] Multi-monitor polish, display hot-plug, DPI changes.
 - [ ] Session menu: lock, sign out, restart, shut down.
-- [ ] Freedesktop `.desktop` + icon theme lookup for pins on Unix.
+- [x] Freedesktop `.desktop` + icon theme lookup for pins on Unix.
 
 Own X server (later, decided)
 - PawShell will embed its **own minimal X server in Rust** instead of

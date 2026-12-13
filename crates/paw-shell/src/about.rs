@@ -13,7 +13,7 @@ use gpui::{
 use paw_ui::{PAW_FRAME_MS, PAW_FRAMES};
 
 use crate::platform::{self, ShellRole};
-use crate::theme::FONT;
+use crate::theme::ui_font;
 
 const WIDTH: f32 = 320.;
 const HEIGHT: f32 = 300.;
@@ -147,7 +147,7 @@ impl Render for AboutView {
             .items_center()
             .justify_center()
             .gap(px(6.))
-            .font_family(FONT)
+            .font_family(ui_font())
             .text_color(text)
             .relative()
             .overflow_hidden()
