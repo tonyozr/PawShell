@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=PawShell
+Comment=Minimal desktop shell with a global menu bar and dock
+Exec=pawshell
+TryExec=pawshell
+Type=Application
+DesktopNames=PawShell

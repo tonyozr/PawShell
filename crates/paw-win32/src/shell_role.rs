@@ -1,0 +1,315 @@
+//! Turns ordinary GPUI windows into shell surfaces.
+//!
+//! GPUI creates the windows and renders into them; here we only adjust
+//! styles and subclass them to enforce the z-order and activation rules a
+//! shell needs:
+//!
+//! * **Desktop** (wallpaper + menu bar): pinned to the bottom of the z-order,
+//!   never activated, so clicking the menu bar keeps the current app active
+//!   and every window can freely cover it. It reserves no screen space.
+//! * **Dock**: topmost, never activated, reserves no screen space either. Its
+//!   window is kept exactly the size of the dock (see [`set_client_frame`]).
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, CreateRoundRectRgn, SetWindowRgn};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::w;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShellRole {
+    Desktop,
+    Dock,
+    /// A shell menu: topmost and out of the taskbar like the dock, but it is
+    /// activated so it gets the keyboard, and DWM rounds and shadows it.
+    Menu,
+    /// A notification banner: rounded and shadowed like a menu, but never
+    /// activated (it must not take the keyboard from what the user types in).
+    Banner,
+}
+
+const SUBCLASS_ID: usize = 0x5041_5753; // "PAWS"
+
+pub fn apply(raw_hwnd: isize, role: ShellRole) {
+    let window = HWND(raw_hwnd as *mut _);
+    if role == ShellRole::Menu {
+        apply_menu(window);
+        return;
+    }
+    if role == ShellRole::Banner {
+        apply_menu(window);
+        unsafe {
+            let ex = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 | WS_EX_NOACTIVATE.0;
+            SetWindowLongPtrW(window, GWL_EXSTYLE, ex as isize);
+            // Clicks must not activate it either; it stays topmost.
+            let _ = SetWindowSubclass(
+                window,
+                Some(subclass_proc),
+                SUBCLASS_ID,
+                ShellRole::Dock as usize,
+            );
+        }
+        return;
+    }
+    unsafe {
+        let mut ex = WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32);
+        ex &= !WS_EX_APPWINDOW;
+        ex |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        SetWindowLongPtrW(window, GWL_EXSTYLE, ex.0 as isize);
+
+        set_dwm(
+            window,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_DONOTROUND.0 as u32,
+        );
+        set_dwm(window, DWMWA_BORDER_COLOR, 0xFFFF_FFFE); // DWMWA_COLOR_NONE
+        set_dwm(window, DWMWA_EXCLUDED_FROM_PEEK, 1);
+        set_dwm(window, DWMWA_TRANSITIONS_FORCEDISABLED, 1);
+
+        let _ = SetWindowSubclass(window, Some(subclass_proc), SUBCLASS_ID, role as usize);
+
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+        match role {
+            ShellRole::Desktop => {
+                let _ = SetWindowPos(window, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+                let _ = SetWindowPos(
+                    window,
+                    Some(desktop_insert_after(window)),
+                    0,
+                    0,
+                    0,
+                    0,
+                    flags,
+                );
+            }
+            ShellRole::Dock | ShellRole::Menu | ShellRole::Banner => {
+                let _ = SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            }
+        }
+    }
+}
+
+fn apply_menu(window: HWND) {
+    unsafe {
+        let mut ex = WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32);
+        ex &= !WS_EX_APPWINDOW;
+        ex |= WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        SetWindowLongPtrW(window, GWL_EXSTYLE, ex.0 as isize);
+        set_dwm(
+            window,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_ROUND.0 as u32,
+        );
+        set_dwm(window, DWMWA_BORDER_COLOR, 0xFFFF_FFFE); // DWMWA_COLOR_NONE
+        set_dwm(window, DWMWA_TRANSITIONS_FORCEDISABLED, 1);
+        // Our own frosted backdrop is drawn in the window (see paw-shell's
+        // frost.rs); the system's blur only works with Explorer running.
+        disable_accent(window);
+        let _ = SetWindowPos(
+            window,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+/// Turns off the accent policy (blur/acrylic set through the undocumented
+/// `SetWindowCompositionAttribute`).
+fn disable_accent(window: HWND) {
+    #[repr(C)]
+    struct AccentPolicy {
+        state: u32,
+        flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+    #[repr(C)]
+    struct CompositionData {
+        attribute: u32,
+        data: *mut AccentPolicy,
+        size: usize,
+    }
+    type SetAttribute = unsafe extern "system" fn(HWND, *mut CompositionData) -> i32;
+    // Undocumented, so not in the import library: look it up.
+    let Some(set_attribute) = (unsafe {
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        let user32 = GetModuleHandleW(w!("user32.dll")).ok();
+        user32.and_then(|m| GetProcAddress(m, windows::core::s!("SetWindowCompositionAttribute")))
+    }) else {
+        return;
+    };
+    let set_attribute: SetAttribute = unsafe { std::mem::transmute(set_attribute) };
+    let mut accent = AccentPolicy {
+        state: 0, // ACCENT_DISABLED
+        flags: 0,
+        gradient_color: 0,
+        animation_id: 0,
+    };
+    let mut data = CompositionData {
+        attribute: 0x13, // WCA_ACCENT_POLICY
+        data: &mut accent,
+        size: std::mem::size_of::<AccentPolicy>(),
+    };
+    unsafe {
+        set_attribute(window, &mut data);
+    }
+}
+
+/// Shows the window even if the process was started with a "hidden" show
+/// command, which Windows applies to the first window shown.
+pub fn ensure_shown(raw_hwnd: isize) {
+    let window = HWND(raw_hwnd as *mut _);
+    unsafe {
+        if !IsWindowVisible(window).as_bool() {
+            let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
+/// Moves and sizes the window so that its client area covers exactly the
+/// given screen rectangle (physical pixels), and limits mouse input to a
+/// rounded rectangle over it.
+pub fn set_client_frame(raw_hwnd: isize, x: i32, y: i32, width: i32, height: i32, radius: i32) {
+    let window = HWND(raw_hwnd as *mut _);
+    unsafe {
+        // GPUI windows keep invisible borders around the client area.
+        let mut outer = RECT::default();
+        let mut inner = RECT::default();
+        let mut origin = POINT::default();
+        if GetWindowRect(window, &mut outer).is_err()
+            || GetClientRect(window, &mut inner).is_err()
+            || !ClientToScreen(window, &mut origin).as_bool()
+        {
+            return;
+        }
+        let left = origin.x - outer.left;
+        let top = origin.y - outer.top;
+        let right = outer.right - (origin.x + inner.right);
+        let bottom = outer.bottom - (origin.y + inner.bottom);
+        let _ = SetWindowPos(
+            window,
+            None,
+            x - left,
+            y - top,
+            width + left + right,
+            height + top + bottom,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        // Region coordinates are relative to the window, not the client.
+        let region = CreateRoundRectRgn(
+            left,
+            top,
+            left + width + 1,
+            top + height + 1,
+            radius * 2,
+            radius * 2,
+        );
+        // The system owns the region after this call.
+        SetWindowRgn(window, Some(region), true);
+    }
+}
+
+fn set_dwm(window: HWND, attribute: windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE, value: u32) {
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            window,
+            attribute,
+            &value as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+/// Where the desktop goes in the z-order: at the very bottom, or, while
+/// Explorer is running (companion mode), just above Explorer's own desktop.
+fn desktop_insert_after(window: HWND) -> HWND {
+    // Right above Explorer's desktop (companion mode), or at the bottom.
+    match unsafe { FindWindowW(w!("Progman"), None).ok() } {
+        Some(anchor) => just_above(anchor, window),
+        None => HWND_BOTTOM,
+    }
+}
+
+/// The `hwndInsertAfter` that puts `window` directly above `anchor`.
+pub(crate) fn just_above(anchor: HWND, window: HWND) -> HWND {
+    unsafe {
+        match GetWindow(anchor, GW_HWNDPREV) {
+            Ok(above) if above != window => above,
+            Ok(_) => window, // already in place
+            Err(_) => HWND_TOP,
+        }
+    }
+}
+
+unsafe extern "system" fn subclass_proc(
+    window: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    role: usize,
+) -> LRESULT {
+    let role = if role == ShellRole::Desktop as usize {
+        ShellRole::Desktop
+    } else {
+        ShellRole::Dock
+    };
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_WINDOWPOSCHANGING if role == ShellRole::Desktop => {
+            let pos = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+            let after = desktop_insert_after(window);
+            if after == window {
+                pos.flags |= SWP_NOZORDER;
+            } else {
+                pos.hwndInsertAfter = after;
+                pos.flags &= !SWP_NOZORDER;
+            }
+        }
+        WM_WINDOWPOSCHANGING if role == ShellRole::Dock => {
+            let pos = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+            pos.hwndInsertAfter = HWND_TOPMOST;
+        }
+        _ => {}
+    }
+    unsafe { DefSubclassProc(window, msg, wparam, lparam) }
+}
+
+/// Limits where a window can be hit (and drawn) to a part of its client
+/// area, in physical px from the client's top-left: a rectangle with
+/// rounded corners, or the whole client area for `None`.
+pub fn set_client_shape(raw_hwnd: isize, shape: Option<(i32, i32, i32, i32, i32)>) {
+    let window = HWND(raw_hwnd as *mut _);
+    unsafe {
+        let mut outer = RECT::default();
+        let mut inner = RECT::default();
+        let mut origin = POINT::default();
+        if GetWindowRect(window, &mut outer).is_err()
+            || GetClientRect(window, &mut inner).is_err()
+            || !ClientToScreen(window, &mut origin).as_bool()
+        {
+            return;
+        }
+        let left = origin.x - outer.left;
+        let top = origin.y - outer.top;
+        let (x, y, w, h, r) = shape.unwrap_or((0, 0, inner.right, inner.bottom, 0));
+        let region = CreateRoundRectRgn(
+            left + x,
+            top + y,
+            left + x + w + 1,
+            top + y + h + 1,
+            r * 2,
+            r * 2,
+        );
+        // The system owns the region after this call.
+        SetWindowRgn(window, Some(region), true);
+    }
+}

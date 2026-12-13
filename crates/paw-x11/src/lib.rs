@@ -1,0 +1,15 @@
+//! X11 backend of PawShell.
+//!
+//! Speaks EWMH to whatever window manager runs (`_NET_CLIENT_LIST`,
+//! `_NET_ACTIVE_WINDOW`, ...). When no EWMH window manager is present, as
+//! with VcXsrv/Xming in multiwindow mode on Windows, it falls back to
+//! walking the root window's children and to core protocol requests.
+//!
+//! The crate is pure Rust and connects over TCP or Unix sockets, so the same
+//! code serves FreeBSD/Linux desktops and X11 apps shown on a Windows host.
+
+mod atoms;
+mod backend;
+pub mod roles;
+
+pub use backend::{X11Backend, start};

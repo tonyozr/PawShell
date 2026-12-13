@@ -1,0 +1,540 @@
+//! Tracks top-level application windows with WinEvent hooks.
+//!
+//! WinEvent hooks work whether or not we are the registered shell, so the
+//! same code serves companion mode (next to Explorer) and shell mode. The
+//! hooks run out-of-context on a dedicated thread with its own message loop;
+//! everything they learn is diffed against the known window set and sent to
+//! the UI as [`ShellEvent`]s.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use paw_core::{
+    AppId, BackendKind, EventSender, IconData, MenuOpen, ShellEvent, WindowBackend, WindowId,
+    WindowInfo,
+};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BOOL, w};
+
+use crate::{from_wide, hwnd, icon, menu, process};
+
+/// Window classes that are never app windows.
+const IGNORED_CLASSES: &[&str] = &[
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Windows.UI.Core.CoreWindow",
+];
+
+const TIMER_SWEEP: usize = 1;
+
+/// Starts the tracking thread. `skip_exes` are lowercase executable names
+/// whose windows are ignored (X servers whose windows the X11 backend shows).
+pub fn start(events: EventSender, skip_exes: Vec<String>) -> anyhow::Result<Win32Backend> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("paw-win32-tracker".into())
+        .spawn(move || {
+            let state = Tracker {
+                events,
+                skip_exes: skip_exes.into_iter().collect(),
+                own_pid: unsafe { GetCurrentProcessId() },
+                windows: HashMap::new(),
+                processes: HashMap::new(),
+                active: None,
+            };
+            TRACKER.with(|t| *t.borrow_mut() = Some(state));
+            if let Err(err) = unsafe { run_loop(&ready_tx) } {
+                log::error!("win32 tracker stopped: {err:#}");
+                let _ = ready_tx.send(Err(format!("{err:#}")));
+            }
+        })?;
+    // run_loop reports readiness right before it starts pumping messages.
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(Win32Backend { _private: () }),
+        Ok(Err(err)) => Err(anyhow::anyhow!(err)),
+        Err(_) => Err(anyhow::anyhow!("win32 tracker thread died")),
+    }
+}
+
+thread_local! {
+    static TRACKER: RefCell<Option<Tracker>> = const { RefCell::new(None) };
+}
+
+struct ProcessInfo {
+    path: PathBuf,
+    app: AppId,
+    name: String,
+}
+
+struct Tracker {
+    events: EventSender,
+    skip_exes: HashSet<String>,
+    own_pid: u32,
+    windows: HashMap<isize, WindowInfo>,
+    processes: HashMap<u32, Option<ProcessInfo>>,
+    active: Option<WindowId>,
+}
+
+unsafe fn run_loop(ready: &std::sync::mpsc::Sender<Result<(), String>>) -> anyhow::Result<()> {
+    unsafe {
+        // A hidden top-level window: receives broadcasts such as
+        // WM_SETTINGCHANGE (wallpaper) and drives the periodic sweep.
+        let instance = GetModuleHandleW(None)?;
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(tracker_wndproc),
+            hInstance: instance.into(),
+            lpszClassName: w!("PawShellTracker"),
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        let window = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("PawShellTracker"),
+            w!("PawShell"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )?;
+        SetTimer(Some(window), TIMER_SWEEP, 2000, None);
+
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let hooks = [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+        ];
+        for (min, max) in hooks {
+            let hook = SetWinEventHook(min, max, None, Some(win_event), 0, 0, flags);
+            if hook.is_invalid() {
+                anyhow::bail!("SetWinEventHook({min:#x}) failed");
+            }
+        }
+
+        let existing = top_level_windows();
+        with_tracker(|t| {
+            for window in existing {
+                t.refresh(window);
+            }
+            t.set_active(GetForegroundWindow());
+        });
+        let _ = ready.send(Ok(()));
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Ok(())
+    }
+}
+
+fn with_tracker(f: impl FnOnce(&mut Tracker)) {
+    TRACKER.with(|t| {
+        if let Some(tracker) = t.borrow_mut().as_mut() {
+            f(tracker)
+        }
+    })
+}
+
+unsafe extern "system" fn tracker_wndproc(
+    window: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_TIMER if wparam.0 == TIMER_SWEEP => {
+            with_tracker(Tracker::sweep);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if wparam.0 == SPI_SETDESKWALLPAPER.0 as usize || wparam.0 == 0 {
+                with_tracker(|t| {
+                    let _ = t.events.try_send(ShellEvent::AppearanceChanged);
+                });
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(window, msg, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn win_event(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    window: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if window.is_invalid() || id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
+        return;
+    }
+    with_tracker(|t| match event {
+        EVENT_SYSTEM_FOREGROUND => {
+            t.refresh(window);
+            t.set_active(window);
+        }
+        EVENT_OBJECT_DESTROY => t.remove(window),
+        _ => t.refresh(window),
+    });
+}
+
+impl Tracker {
+    fn send(&self, event: ShellEvent) {
+        // The UI owns the receiver; if it is gone we are shutting down.
+        let _ = self.events.try_send(event);
+    }
+
+    fn sweep(&mut self) {
+        let dead: Vec<isize> = self
+            .windows
+            .keys()
+            .copied()
+            .filter(|&h| unsafe { !IsWindow(Some(HWND(h as *mut _))).as_bool() })
+            .collect();
+        for h in dead {
+            self.remove(HWND(h as *mut _));
+        }
+        let live: HashSet<u32> = self
+            .windows
+            .keys()
+            .map(|&h| process::window_pid(HWND(h as *mut _)))
+            .collect();
+        self.processes.retain(|pid, _| live.contains(pid));
+    }
+
+    fn remove(&mut self, window: HWND) {
+        if let Some(info) = self.windows.remove(&(window.0 as isize)) {
+            if self.active == Some(info.id) {
+                self.active = None;
+                self.send(ShellEvent::ActiveChanged {
+                    backend: BackendKind::Win32,
+                    window: None,
+                });
+            }
+            self.send(ShellEvent::WindowRemoved(info.id));
+        }
+    }
+
+    fn refresh(&mut self, window: HWND) {
+        let key = window.0 as isize;
+        match self.describe(window) {
+            Some(info) => {
+                if self.windows.get(&key) != Some(&info) {
+                    let is_new = self.windows.insert(key, info.clone()).is_none();
+                    self.send(ShellEvent::WindowUpserted(info));
+                    // Focus often arrives before the window becomes visible
+                    // (and thus eligible); catch up now.
+                    if is_new && unsafe { GetForegroundWindow() } == window {
+                        self.set_active(window);
+                    }
+                }
+            }
+            None => self.remove(window),
+        }
+    }
+
+    fn set_active(&mut self, foreground: HWND) {
+        let mut candidate = foreground;
+        if !self.windows.contains_key(&(candidate.0 as isize)) {
+            candidate = unsafe { GetAncestor(foreground, GA_ROOTOWNER) };
+        }
+        let active = self
+            .windows
+            .get(&(candidate.0 as isize))
+            .map(|info| info.id);
+        // Focus moving into our own windows (dock, menu bar) must not make
+        // the active app look inactive.
+        if active.is_none() && process::window_pid(foreground) == self.own_pid {
+            return;
+        }
+        if active != self.active {
+            self.active = active;
+            self.send(ShellEvent::ActiveChanged {
+                backend: BackendKind::Win32,
+                window: active,
+            });
+        }
+    }
+
+    /// `Some` if `window` belongs in the dock.
+    fn describe(&mut self, window: HWND) -> Option<WindowInfo> {
+        if !is_app_window(window) {
+            return None;
+        }
+        let pid = process::window_pid(window);
+        if pid == self.own_pid {
+            return None;
+        }
+        let host_path = self.process(pid)?.path.clone();
+        let app_pid = process::effective_pid(window, pid, &host_path);
+        let process = self.process(app_pid)?;
+        let (app, app_name, exe_path) = (
+            process.app.clone(),
+            process.name.clone(),
+            process.path.clone(),
+        );
+        let exe_name = exe_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if self.skip_exes.contains(&exe_name) {
+            return None;
+        }
+        Some(WindowInfo {
+            id: WindowId {
+                backend: BackendKind::Win32,
+                raw: window.0 as usize as u64,
+            },
+            app,
+            app_name,
+            title: window_title(window),
+            minimized: unsafe { IsIconic(window).as_bool() },
+            exe_path: Some(exe_path),
+        })
+    }
+
+    fn process(&mut self, pid: u32) -> Option<&ProcessInfo> {
+        self.processes
+            .entry(pid)
+            .or_insert_with(|| {
+                let path = process::image_path(pid)?;
+                Some(ProcessInfo {
+                    app: AppId::win32_exe(&path.to_string_lossy()),
+                    name: process::app_display_name(&path),
+                    path,
+                })
+            })
+            .as_ref()
+    }
+}
+
+fn top_level_windows() -> Vec<HWND> {
+    unsafe extern "system" fn visit(window: HWND, lparam: LPARAM) -> BOOL {
+        unsafe { (*(lparam.0 as *mut Vec<HWND>)).push(window) };
+        true.into()
+    }
+    let mut list = Vec::new();
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut list as *mut Vec<HWND> as isize)) };
+    list
+}
+
+fn window_title(window: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(window, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+fn class_name(window: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetClassNameW(window, &mut buf) } as usize;
+    from_wide(&buf[..n])
+}
+
+/// The classic taskbar rules, plus DWM cloaking (hidden UWP frames, windows
+/// on other virtual desktops).
+fn is_app_window(window: HWND) -> bool {
+    unsafe {
+        if !IsWindowVisible(window).as_bool() || GetAncestor(window, GA_ROOT) != window {
+            return false;
+        }
+        let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32);
+        let app_window = ex.contains(WS_EX_APPWINDOW);
+        if ex.contains(WS_EX_TOOLWINDOW) && !app_window {
+            return false;
+        }
+        if ex.contains(WS_EX_NOACTIVATE) && !app_window {
+            return false;
+        }
+        let owner = GetWindow(window, GW_OWNER).unwrap_or_default();
+        if !owner.is_invalid() && !app_window {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            return false;
+        }
+        let class = class_name(window);
+        !IGNORED_CLASSES.contains(&class.as_str())
+    }
+}
+
+/// Commands for Win32 windows. Stateless: everything goes through the HWND.
+pub struct Win32Backend {
+    _private: (),
+}
+
+impl WindowBackend for Win32Backend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Win32
+    }
+
+    fn activate(&self, window: WindowId) {
+        activate(hwnd(window.raw));
+    }
+
+    fn minimize(&self, window: WindowId) {
+        unsafe {
+            let _ = ShowWindowAsync(hwnd(window.raw), SW_MINIMIZE);
+        }
+    }
+
+    fn close(&self, window: WindowId) {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd(window.raw)), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn force_quit(&self, window: WindowId) {
+        let h = hwnd(window.raw);
+        let host_pid = process::window_pid(h);
+        // A Store app's frame belongs to ApplicationFrameHost: end the app.
+        let pid = process::image_path(host_pid)
+            .map(|path| process::effective_pid(h, host_pid, &path))
+            .unwrap_or(host_pid);
+        if !process::terminate(pid) {
+            log::warn!("cannot end process {pid}");
+        }
+    }
+
+    fn is_hung(&self, window: WindowId) -> bool {
+        unsafe { IsHungAppWindow(hwnd(window.raw)).as_bool() }
+    }
+
+    fn window_icon(&self, window: WindowId, size: u32) -> Option<IconData> {
+        let h = hwnd(window.raw);
+        let host_pid = process::window_pid(h);
+        let pid = process::image_path(host_pid)
+            .map(|path| process::effective_pid(h, host_pid, &path))
+            .unwrap_or(host_pid);
+        icon::packaged_app_icon(pid, size)
+            .or_else(|| icon::file_icon(&process::image_path(pid)?, size))
+            .or_else(|| icon::window_hicon(h))
+    }
+
+    fn menu_titles(&self, window: WindowId) -> Vec<String> {
+        menu::titles(hwnd(window.raw))
+    }
+
+    fn menu_items(&self, window: WindowId, index: usize) -> MenuOpen {
+        menu::items(hwnd(window.raw), index)
+    }
+
+    fn invoke_menu(&self, window: WindowId, command: u64) {
+        if !crate::menu_extras::invoke(hwnd(window.raw), command) {
+            menu::invoke(hwnd(window.raw), command);
+        }
+    }
+
+    fn menu_all(&self, window: WindowId) -> Vec<paw_core::MenuItem> {
+        menu::all(hwnd(window.raw))
+    }
+
+    fn menu_extras(&self, window: WindowId) -> paw_core::MenuExtras {
+        let h = hwnd(window.raw);
+        let host_pid = process::window_pid(h);
+        // UWP apps: the frame's menu, the hosted app's executable.
+        let exe = process::image_path(host_pid).and_then(|path| {
+            let pid = process::effective_pid(h, host_pid, &path);
+            if pid == host_pid {
+                Some(path)
+            } else {
+                process::image_path(pid)
+            }
+        });
+        crate::menu_extras::extras(h, exe.as_deref())
+    }
+
+    fn zoom(&self, window: WindowId) {
+        let h = hwnd(window.raw);
+        unsafe {
+            let show = if IsZoomed(h).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_MAXIMIZE
+            };
+            let _ = ShowWindowAsync(h, show);
+        }
+    }
+
+    fn app_help(&self, window: WindowId) {
+        let h = hwnd(window.raw);
+        activate(h);
+        // F1, typed into the app once it has the focus.
+        std::thread::spawn(|| {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_F1,
+            };
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let key = |flags| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_F1,
+                        dwFlags: flags,
+                        ..Default::default()
+                    },
+                },
+            };
+            unsafe {
+                SendInput(
+                    &[key(Default::default()), key(KEYEVENTF_KEYUP)],
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+            }
+        });
+    }
+
+    fn menu_search(&self, window: WindowId) -> Vec<paw_core::MenuSearchEntry> {
+        menu::search_entries(hwnd(window.raw))
+    }
+}
+
+/// Brings a window to the foreground, working around the foreground lock
+/// that applies while we are not the shell.
+pub(crate) fn activate(window: HWND) {
+    unsafe {
+        if IsIconic(window).as_bool() {
+            let _ = ShowWindow(window, SW_RESTORE);
+        }
+        if SetForegroundWindow(window).as_bool() {
+            return;
+        }
+        let foreground = GetForegroundWindow();
+        let fg_thread = GetWindowThreadProcessId(foreground, None);
+        let our_thread = GetCurrentThreadId();
+        let attached =
+            fg_thread != our_thread && AttachThreadInput(our_thread, fg_thread, true).as_bool();
+        let _ = BringWindowToTop(window);
+        let _ = SetForegroundWindow(window);
+        if attached {
+            let _ = AttachThreadInput(our_thread, fg_thread, false);
+        }
+    }
+}

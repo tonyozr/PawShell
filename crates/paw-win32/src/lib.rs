@@ -1,0 +1,73 @@
+//! Win32 backend of PawShell.
+//!
+//! Deliberately built on the classic shell APIs (WinEvent hooks, HMENU,
+//! ShellExecute, SetShellWindow...) so it works both next to Explorer
+//! ("companion mode", handy for development) and as the replacement shell
+//! started by Winlogon instead of `explorer.exe` ("shell mode").
+#![cfg(windows)]
+
+pub mod appearance;
+pub mod apps;
+pub mod audio;
+pub mod click_watch;
+pub mod controls;
+mod icon;
+pub mod immersive;
+pub mod instance;
+mod menu;
+pub mod menu_extras;
+mod process;
+pub mod session;
+pub mod shell_role;
+pub mod startup;
+pub mod system;
+pub mod toasts;
+mod tracker;
+pub mod trash;
+pub mod tray;
+pub mod wallpaper;
+pub mod wallpaper_service;
+pub mod win_key;
+mod window_bands;
+
+pub use icon::file_icon;
+pub use tracker::{Win32Backend, start};
+
+use windows::Win32::Foundation::HWND;
+
+pub(crate) fn hwnd(raw: u64) -> HWND {
+    HWND(raw as usize as *mut _)
+}
+
+/// Null-terminated UTF-16 buffer to `String`.
+pub(crate) fn from_wide(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+/// For the `icons` example: a window icon as the handle gives it, and the
+/// same icon loaded at `size` px from its resource.
+#[doc(hidden)]
+pub fn probe_icon(
+    hicon: isize,
+    size: i32,
+) -> (Option<paw_core::IconData>, Option<paw_core::IconData>) {
+    let icon = windows::Win32::UI::WindowsAndMessaging::HICON(hicon as *mut _);
+    (
+        icon::hicon_pixels(icon),
+        icon::hicon_resource_pixels(icon, size),
+    )
+}
+
+/// For the `icons` example: how far a small icon is from the icon of the
+/// executable at `path` (see `tray`).
+#[doc(hidden)]
+pub fn probe_difference(small: &paw_core::IconData, path: &std::path::Path) -> Option<f32> {
+    let big = icon::file_icon(path, 32)?;
+    Some(icon::difference(small, &big))
+}
+
+#[doc(hidden)]
+pub fn process_image_path(pid: u32) -> Option<std::path::PathBuf> {
+    process::image_path(pid)
+}

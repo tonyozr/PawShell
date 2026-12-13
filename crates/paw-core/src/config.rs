@@ -1,0 +1,280 @@
+//! User configuration: `<config dir>/PawShell/config.toml`
+//! (`%APPDATA%\PawShell\config.toml` on Windows, `~/.config/PawShell/config.toml` elsewhere).
+
+use std::path::PathBuf;
+
+use anyhow::Context as _;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub menubar: MenuBarConfig,
+    pub dock: DockConfig,
+    pub desktop: DesktopConfig,
+    pub x11: X11Config,
+    pub session: SessionConfig,
+    pub windows: WindowsConfig,
+}
+
+/// Windows-only settings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowsConfig {
+    /// Host Windows' immersive shell in PawShell, which UWP apps such as
+    /// Settings and Calculator need to start. Only when PawShell is the
+    /// shell and Explorer does not already provide it.
+    pub immersive_shell: bool,
+}
+
+impl Default for WindowsConfig {
+    fn default() -> Self {
+        Self {
+            immersive_shell: true,
+        }
+    }
+}
+
+/// The session chooser shown after signing in (`pawsession`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionConfig {
+    /// Session started when the countdown runs out.
+    pub default: SessionKind,
+    /// Seconds before the default starts. 0 starts it at once without
+    /// showing the chooser (hold Shift while signing in to see it anyway).
+    pub timeout_secs: u32,
+    /// Make the session picked last time the default.
+    pub remember_last: bool,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            default: SessionKind::PawShell,
+            timeout_secs: 3,
+            remember_last: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionKind {
+    PawShell,
+    /// The platform's own shell (Explorer on Windows).
+    Native,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MenuBarConfig {
+    /// Height in logical pixels.
+    pub height: f32,
+    /// strftime-style format of the clock (jiff syntax).
+    pub clock_format: String,
+    /// Show the global menu of the focused application.
+    pub global_menu: bool,
+    /// Left-to-right order of the status items before the clock, by key
+    /// (rearranged by dragging them in the menu bar). Built-in items are
+    /// `pawshell:volume` and `pawshell:keyboard`; app icons use their
+    /// executable, e.g. `everything.exe#1`. Items not listed go first.
+    pub status_order: Vec<String>,
+    /// Status items kept in Control Center instead of the menu bar (drag
+    /// them onto its button, and back out of it).
+    pub control_center: Vec<String>,
+    /// Order of the small tiles in Control Center (Do Not Disturb,
+    /// keyboard, and the app icons moved in), rearranged by dragging them.
+    pub tile_order: Vec<String>,
+    /// Show notification banners.
+    pub notifications: bool,
+}
+
+impl Default for MenuBarConfig {
+    fn default() -> Self {
+        Self {
+            height: 28.0,
+            clock_format: "%a %-d %b  %H:%M".into(),
+            global_menu: true,
+            status_order: vec!["pawshell:volume".into(), "pawshell:keyboard".into()],
+            control_center: Vec::new(),
+            tile_order: Vec::new(),
+            notifications: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockConfig {
+    /// Icon size in logical pixels.
+    pub icon_size: f32,
+    /// Gap between the dock and the bottom screen edge.
+    pub bottom_margin: f32,
+    /// Show running apps that are not pinned.
+    pub show_running: bool,
+    /// Magnification: icons near the pointer grow to this many times their
+    /// size (macOS' old dock). 1.0, the default, turns it off; try 1.6.
+    pub magnification: f32,
+    /// Folders at the end of the dock; a click lists what is in them.
+    pub folders: Vec<PathBuf>,
+    /// The Trash at the very end of the dock.
+    pub trash: bool,
+    pub pinned: Vec<PinnedApp>,
+}
+
+impl Default for DockConfig {
+    fn default() -> Self {
+        Self {
+            icon_size: 48.0,
+            bottom_margin: 8.0,
+            show_running: true,
+            magnification: 1.0,
+            pinned: default_pins(),
+            folders: dirs::download_dir().into_iter().collect(),
+            trash: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PinnedApp {
+    pub name: String,
+    /// Executable path or name on PATH (Windows), or command (X11 hosts).
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Override how running windows are matched to this pin, e.g.
+    /// `x11:firefox`. Derived from `command` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopConfig {
+    /// Explicit wallpaper. When absent the platform wallpaper is followed.
+    pub wallpaper: Option<PathBuf>,
+    /// How the explicit wallpaper covers the display.
+    pub wallpaper_fit: crate::WallpaperFit,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct X11Config {
+    /// `auto`: connect when `$DISPLAY` is set. `on`/`off` force it.
+    pub enabled: Toggle,
+    /// Display to connect to; `$DISPLAY` when absent.
+    pub display: Option<String>,
+    /// Executables of X servers running on Windows (VcXsrv, Xming, Cygwin/X).
+    /// Their native windows mirror X11 windows, so the Win32 backend skips
+    /// them while the X11 backend is connected.
+    pub server_processes: Vec<String>,
+}
+
+impl Default for X11Config {
+    fn default() -> Self {
+        Self {
+            enabled: Toggle::Auto,
+            display: None,
+            server_processes: vec!["vcxsrv.exe".into(), "xwin.exe".into(), "xming.exe".into()],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Toggle {
+    Auto,
+    On,
+    Off,
+}
+
+fn default_pins() -> Vec<PinnedApp> {
+    let pin = |name: &str, command: &str| PinnedApp {
+        name: name.into(),
+        command: command.into(),
+        args: Vec::new(),
+        app_id: None,
+        icon: None,
+    };
+    if cfg!(windows) {
+        vec![
+            pin("Files", r"C:\Windows\explorer.exe"),
+            pin("Terminal", "cmd.exe"),
+            pin("Notepad", "notepad.exe"),
+            pin("Task Manager", "taskmgr.exe"),
+        ]
+    } else {
+        vec![pin("Terminal", "xterm")]
+    }
+}
+
+impl Config {
+    pub fn path() -> Option<PathBuf> {
+        dirs::config_dir().map(|d| d.join("PawShell").join("config.toml"))
+    }
+
+    /// Loads the config, writing the defaults on first run so the user has
+    /// something to edit.
+    pub fn load_or_create() -> Config {
+        let Some(path) = Self::path() else {
+            return Config::default();
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text).unwrap_or_else(|err| {
+                log::error!("{}: {err}; using defaults", path.display());
+                Config::default()
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let config = Config::default();
+                if let Err(err) = config.save() {
+                    log::warn!("could not write default config: {err:#}");
+                }
+                config
+            }
+            Err(err) => {
+                log::error!("{}: {err}; using defaults", path.display());
+                Config::default()
+            }
+        }
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        let path = Self::path().context("no config directory")?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&path, toml::to_string_pretty(self)?)
+            .with_context(|| format!("writing {}", path.display()))
+    }
+
+    pub fn x11_wanted(&self) -> bool {
+        match self.x11.enabled {
+            Toggle::On => true,
+            Toggle::Off => false,
+            Toggle::Auto => self.x11.display.is_some() || std::env::var_os("DISPLAY").is_some(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod dock_tests {
+    use super::*;
+
+    #[test]
+    fn folders_round_trip() {
+        let mut config = Config::default();
+        config.dock.folders = vec![PathBuf::from("C:/Users/x/Downloads")];
+        config.dock.trash = false;
+        let text = toml::to_string(&config).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.dock.folders, config.dock.folders);
+        assert!(!back.dock.trash);
+        // Older files have neither: the defaults fill in.
+        let old: Config = toml::from_str("[dock]\nicon_size = 48.0\n").unwrap();
+        assert!(old.dock.trash);
+    }
+}

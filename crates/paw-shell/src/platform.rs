@@ -1,0 +1,825 @@
+//! The thin seam between the GPUI UI and the host system. Everything
+//! OS-specific the UI needs goes through here.
+
+use std::path::{Path, PathBuf};
+
+use gpui::Window;
+use paw_core::config::PinnedApp;
+use paw_core::{AppId, IconData};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShellRole {
+    Desktop,
+    Dock,
+    Menu,
+    /// A notification banner: topmost, never activated.
+    Banner,
+}
+
+/// Native handle of one of our own GPUI windows.
+#[derive(Clone, Copy, Debug)]
+pub enum NativeHandle {
+    Win32(isize),
+    X11(u32),
+    Unknown,
+}
+
+pub fn native_handle(window: &Window) -> NativeHandle {
+    // `Window` has an inherent `window_handle()` too; we want the raw one.
+    match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => NativeHandle::Win32(h.hwnd.get()),
+        Ok(RawWindowHandle::Xcb(h)) => NativeHandle::X11(h.window.get()),
+        // Window is c_ulong: u32 on Windows, u64 on Unix.
+        #[allow(clippy::unnecessary_cast)]
+        Ok(RawWindowHandle::Xlib(h)) => NativeHandle::X11(h.window as u32),
+        _ => NativeHandle::Unknown,
+    }
+}
+
+pub fn apply_role(handle: NativeHandle, role: ShellRole) {
+    #[cfg(windows)]
+    if let NativeHandle::Win32(hwnd) = handle {
+        paw_win32::shell_role::ensure_shown(hwnd);
+    }
+    match handle {
+        #[cfg(windows)]
+        NativeHandle::Win32(hwnd) => paw_win32::shell_role::apply(
+            hwnd,
+            match role {
+                ShellRole::Desktop => paw_win32::shell_role::ShellRole::Desktop,
+                ShellRole::Dock => paw_win32::shell_role::ShellRole::Dock,
+                ShellRole::Menu => paw_win32::shell_role::ShellRole::Menu,
+                ShellRole::Banner => paw_win32::shell_role::ShellRole::Banner,
+            },
+        ),
+        NativeHandle::X11(xid) => {
+            if let Some(client) = x11_roles() {
+                let role = match role {
+                    ShellRole::Desktop => paw_x11::roles::ShellRole::Desktop,
+                    ShellRole::Dock => paw_x11::roles::ShellRole::Dock,
+                    // GPUI pop-ups are already override-redirect on X11.
+                    ShellRole::Menu | ShellRole::Banner => return,
+                };
+                if let Err(err) = client.apply(xid, role) {
+                    log::warn!("X11: cannot apply {role:?} role: {err:#}");
+                }
+            }
+        }
+        _ => log::warn!("no way to apply {role:?} role to {handle:?}"),
+    }
+}
+
+/// Places one of our windows so its content covers exactly the given screen
+/// rectangle (physical px), with mouse input limited to a rounded rectangle.
+pub fn set_frame(handle: NativeHandle, x: i32, y: i32, w: i32, h: i32, radius: i32) {
+    match handle {
+        #[cfg(windows)]
+        NativeHandle::Win32(hwnd) => {
+            paw_win32::shell_role::set_client_frame(hwnd, x, y, w, h, radius)
+        }
+        NativeHandle::X11(xid) => {
+            if let Some(client) = x11_roles() {
+                let _ = client.configure(xid, x, y, w.max(1) as u32, h.max(1) as u32);
+            }
+        }
+        _ => {}
+    }
+    let _ = radius;
+}
+
+/// Limits where a shell window is hit and drawn: a rounded rectangle in
+/// its client area (physical px), or all of it for `None`.
+pub fn set_shape(handle: NativeHandle, shape: Option<(i32, i32, i32, i32, i32)>) {
+    match handle {
+        #[cfg(windows)]
+        NativeHandle::Win32(hwnd) => paw_win32::shell_role::set_client_shape(hwnd, shape),
+        _ => {
+            let _ = shape;
+        }
+    }
+}
+
+fn x11_roles() -> Option<&'static paw_x11::roles::RoleClient> {
+    static CLIENT: std::sync::OnceLock<Option<paw_x11::roles::RoleClient>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            paw_x11::roles::RoleClient::connect(None)
+                .inspect_err(|err| log::warn!("X11 role client: {err:#}"))
+                .ok()
+        })
+        .as_ref()
+}
+
+/// How running windows are matched to a pinned app: by full id, or by the
+/// executable's file name (catches redirections such as System32 notepad
+/// launching the Store Notepad).
+#[derive(Clone, Debug)]
+pub struct PinMatch {
+    pub app: AppId,
+    pub exe_name: Option<String>,
+}
+
+pub fn pin_match(pin: &PinnedApp) -> PinMatch {
+    if let Some(id) = &pin.app_id {
+        return PinMatch {
+            app: AppId(id.clone()),
+            exe_name: None,
+        };
+    }
+    #[cfg(windows)]
+    {
+        // An app from the Apps folder: started by its shell id, matched by
+        // the executable behind it (found again each time: Store apps move
+        // to a new folder with every update).
+        let resolved = if is_shell_target(&pin.command) {
+            paw_win32::apps::executable_of(Path::new(&pin.command))
+        } else {
+            paw_win32::system::resolve_executable(&pin.command)
+        };
+        let path = resolved.unwrap_or_else(|| PathBuf::from(&pin.command));
+        PinMatch {
+            app: AppId::win32_exe(&path.to_string_lossy()),
+            exe_name: path.file_name().map(|n| n.to_string_lossy().to_lowercase()),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let name = Path::new(&pin.command)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        PinMatch {
+            app: AppId::x11_class(&name),
+            exe_name: Some(name),
+        }
+    }
+}
+
+/// A shell target such as `shell:AppsFolder\<id>` rather than a program.
+pub fn is_shell_target(command: &str) -> bool {
+    command
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("shell:"))
+}
+
+pub fn launch(command: &str, args: &[String]) {
+    let command = command.to_string();
+    let mut args = args.to_vec();
+    // `explorer.exe` with no arguments, while Explorer is not the shell,
+    // starts the whole Explorer shell (startup programs included) or the
+    // configured shell, which is us. With a folder it only opens a window.
+    #[cfg(windows)]
+    if args.is_empty()
+        && std::path::Path::new(&command)
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
+    {
+        // Quick access ("Home" on Windows 11).
+        args.push("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}".into());
+    }
+    // Off the UI thread: ShellExecute runs a nested message loop (COM, DDE)
+    // that would run GPUI callbacks in the middle of the click handler
+    // that called us, and GPUI panics on that re-entrancy.
+    let spawned = std::thread::Builder::new()
+        .name("paw-launch".into())
+        .spawn(move || {
+            #[cfg(windows)]
+            let result = paw_win32::system::launch(&command, &args);
+            #[cfg(not(windows))]
+            let result = std::process::Command::new(&command)
+                .args(&args)
+                .spawn()
+                .map(|_| ())
+                .map_err(anyhow::Error::from);
+            if let Err(err) = result {
+                log::error!("cannot start {command}: {err:#}");
+            }
+        });
+    if let Err(err) = spawned {
+        log::error!("launch thread: {err}");
+    }
+}
+
+/// Opens a file, folder or shell target with its default handler.
+pub fn open_path(path: &Path) {
+    #[cfg(windows)]
+    launch(&path.to_string_lossy(), &[]);
+    #[cfg(not(windows))]
+    launch("xdg-open", &[path.to_string_lossy().into_owned()]);
+}
+
+/// Icon for an executable or file that is not running (pinned apps).
+pub fn file_icon(path: &Path, size: u32) -> Option<IconData> {
+    #[cfg(windows)]
+    {
+        paw_win32::file_icon(path, size)
+    }
+    #[cfg(not(windows))]
+    {
+        // TODO: freedesktop icon theme lookup via .desktop files.
+        let _ = (path, size);
+        None
+    }
+}
+
+pub fn executable_path(command: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        paw_win32::system::resolve_executable(command)
+    }
+    #[cfg(not(windows))]
+    {
+        let path = Path::new(command);
+        if path.is_absolute() {
+            return Some(path.to_path_buf());
+        }
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join(command))
+                .find(|p| p.is_file())
+        })
+    }
+}
+
+/// The background the platform is set to show, on `monitor` (a display id
+/// from [`monitor_of`]) or in common.
+pub fn system_wallpaper(monitor: Option<&str>) -> paw_core::Wallpaper {
+    #[cfg(windows)]
+    {
+        paw_win32::wallpaper::current_for(monitor)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = monitor;
+        paw_core::Wallpaper {
+            color: desktop_color(),
+            ..Default::default()
+        }
+    }
+}
+
+/// The platform's id of the display a window is on.
+pub fn monitor_of(window: NativeHandle) -> Option<String> {
+    #[cfg(windows)]
+    if let NativeHandle::Win32(hwnd) = window {
+        return paw_win32::wallpaper::monitor_of(hwnd);
+    }
+    let _ = window;
+    None
+}
+
+/// The platform's look: light or dark, accent colour...
+pub fn system_appearance() -> paw_core::Appearance {
+    #[cfg(windows)]
+    {
+        paw_win32::appearance::current_appearance()
+    }
+    #[cfg(not(windows))]
+    {
+        // freedesktop (XDG portal `org.freedesktop.appearance`) and macOS:
+        // see `paw_core::appearance`; not read yet.
+        paw_core::Appearance::default()
+    }
+}
+
+/// Reports `AppearanceChanged` whenever the platform's background or look
+/// changes.
+pub fn watch_appearance(events: paw_core::EventSender) {
+    #[cfg(windows)]
+    paw_win32::appearance::watch(move |_, _| {
+        let _ = events.try_send(paw_core::ShellEvent::AppearanceChanged);
+    });
+    #[cfg(not(windows))]
+    let _ = events;
+}
+
+/// Fallback desktop colour, 0xRRGGBB.
+#[cfg(not(windows))]
+fn desktop_color() -> u32 {
+    0x2d3440
+}
+
+/// Keeps watching while alive; see [`watch_foreign_clicks`].
+pub struct ClickWatch {
+    #[cfg(windows)]
+    _inner: paw_win32::click_watch::ClickWatch,
+}
+
+/// Calls `callback` whenever a mouse button goes down over another
+/// application's window, so menus can close on a click outside.
+/// `callback` runs inside a system hook: it must only signal, not work.
+pub fn watch_foreign_clicks(callback: impl Fn() + 'static) -> Option<ClickWatch> {
+    #[cfg(windows)]
+    {
+        paw_win32::click_watch::watch_foreign_clicks(callback).map(|w| ClickWatch { _inner: w })
+    }
+    #[cfg(not(windows))]
+    {
+        // TODO: X11 pointer grab while a menu is open.
+        let _ = callback;
+        None
+    }
+}
+
+/// True when another shell (Explorer) owns the desktop: we then run next to
+/// it instead of replacing it.
+pub fn companion_mode() -> bool {
+    // Development: run next to another PawShell without taking its roles.
+    if std::env::var_os("PAWSHELL_COMPANION").is_some() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        paw_win32::system::explorer_shell_running()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Where PawShell keeps its logs and state (`%LOCALAPPDATA%\\PawShell`).
+#[cfg(windows)]
+fn dirs_state() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|dir| std::path::PathBuf::from(dir).join("PawShell"))
+}
+
+/// Becomes the shell; with `immersive`, also hosts Windows' immersive shell
+/// (what UWP apps need to start).
+pub fn enter_shell_mode(desktop: NativeHandle, immersive: bool) {
+    #[cfg(windows)]
+    if let NativeHandle::Win32(hwnd) = desktop {
+        let is_shell = paw_win32::system::enter_shell_mode(hwnd);
+        if is_shell {
+            // Explorer's way for programs to set the background.
+            paw_win32::wallpaper_service::start();
+        }
+        if immersive
+            && is_shell
+            && let Some(dir) = dirs_state()
+        {
+            paw_win32::immersive::start(dir);
+        }
+    }
+    let _ = (desktop, immersive);
+}
+
+pub fn tray_click(id: u64, kind: paw_core::TrayClick) {
+    #[cfg(windows)]
+    paw_win32::tray::click(id, kind);
+    let _ = (id, kind);
+}
+
+/// Short name of the current keyboard layout, if there are several to show.
+pub fn keyboard_layout() -> Option<String> {
+    #[cfg(windows)]
+    {
+        paw_win32::system::keyboard_layout()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub fn next_keyboard_layout() {
+    #[cfg(windows)]
+    paw_win32::system::next_keyboard_layout();
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Power {
+    Lock,
+    SignOut,
+    Restart,
+    ShutDown,
+}
+
+pub fn power(action: Power) {
+    #[cfg(windows)]
+    {
+        use paw_win32::session;
+        let result = match action {
+            Power::Lock => session::lock(),
+            Power::SignOut => session::sign_out(),
+            Power::Restart => session::restart(),
+            Power::ShutDown => session::shut_down(),
+        };
+        if let Err(err) = result {
+            log::error!("{action:?} failed: {err:#}");
+        }
+    }
+    #[cfg(not(windows))]
+    log::warn!("{action:?}: not implemented on this platform yet");
+}
+
+pub fn launchable_apps() -> Vec<paw_core::AppEntry> {
+    #[cfg(windows)]
+    {
+        paw_win32::apps::launchable()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Keeps watching while alive; see [`watch_launcher_key`].
+pub struct KeyWatch {
+    #[cfg(windows)]
+    _inner: paw_win32::win_key::WinKeyWatch,
+}
+
+/// Calls `callback` when the launcher key (the Windows key, tapped alone)
+/// is pressed. Runs inside a system hook: it must only signal.
+pub fn watch_launcher_key(callback: impl Fn() + 'static) -> Option<KeyWatch> {
+    #[cfg(windows)]
+    {
+        paw_win32::win_key::watch(callback).map(|w| KeyWatch { _inner: w })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = callback;
+        None
+    }
+}
+
+/// The sound output; `None` without a device (or platform support). Blocks
+/// on system calls: call from a background task.
+pub fn audio_state() -> Option<paw_core::AudioState> {
+    #[cfg(windows)]
+    {
+        paw_win32::audio::state()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Changes the sound output off the UI thread.
+pub enum AudioChange {
+    Volume(f32),
+    Muted(bool),
+    Output(String),
+}
+
+pub fn change_audio(change: AudioChange) {
+    use std::sync::mpsc::{Sender, channel};
+    use std::sync::{Mutex, OnceLock};
+    // One worker, so changes apply in order; a run of volume changes (a
+    // slider drag) is applied as its last value.
+    static WORKER: OnceLock<Mutex<Sender<AudioChange>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = channel::<AudioChange>();
+        let spawned = std::thread::Builder::new()
+            .name("paw-audio".into())
+            .spawn(move || {
+                while let Ok(mut change) = rx.recv() {
+                    while let Ok(next) = rx.try_recv() {
+                        if matches!(
+                            (&change, &next),
+                            (AudioChange::Volume(_), AudioChange::Volume(_))
+                        ) {
+                            change = next;
+                        } else {
+                            apply_audio(change);
+                            change = next;
+                        }
+                    }
+                    apply_audio(change);
+                }
+            });
+        if let Err(err) = spawned {
+            log::error!("audio thread: {err}");
+        }
+        Mutex::new(tx)
+    });
+    let _ = worker.lock().unwrap().send(change);
+}
+
+fn apply_audio(change: AudioChange) {
+    #[cfg(windows)]
+    {
+        let result = match change {
+            AudioChange::Volume(v) => paw_win32::audio::set_volume(v),
+            AudioChange::Muted(m) => paw_win32::audio::set_muted(m),
+            AudioChange::Output(id) => paw_win32::audio::set_default_output(&id),
+        };
+        if let Err(err) = result {
+            log::warn!("changing sound output: {err}");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = change;
+}
+
+/// Opens the system's sound settings.
+pub fn open_sound_settings() {
+    #[cfg(windows)]
+    launch("ms-settings:sound", &[]);
+}
+
+/// Opens the system settings. On Windows the Settings app is a UWP app,
+/// which cannot start while Explorer is not the shell: then the Control
+/// Panel opens instead.
+pub fn open_system_settings() {
+    #[cfg(windows)]
+    run_detached("paw-settings", || {
+        if let Err(err) = paw_win32::system::launch("ms-settings:", &[]) {
+            log::info!("{err:#}; opening the Control Panel instead");
+            if let Err(err) = paw_win32::system::launch("control.exe", &[]) {
+                log::error!("cannot open settings: {err:#}");
+            }
+        }
+    });
+}
+
+/// The screen rectangle (physical px: x, y, width, height) a full-screen
+/// app is in front on, if any: the dock steps aside there. Windows: the
+/// taskbar's own rule (see `paw_win32::system::fullscreen_monitor`);
+/// freedesktop: the active window's `_NET_WM_STATE_FULLSCREEN` (EWMH also
+/// lets the window manager raise such windows above docks).
+pub fn fullscreen_screen() -> Option<(i32, i32, i32, i32)> {
+    #[cfg(windows)]
+    {
+        paw_win32::system::fullscreen_monitor()
+            .map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top))
+    }
+    #[cfg(not(windows))]
+    {
+        x11_roles().and_then(|client| client.fullscreen_active().ok().flatten())
+    }
+}
+
+/// Drags a file out to other programs, as the file manager does. Runs a
+/// modal loop until the drop: call it with the button down, from a task,
+/// not inside an event handler.
+pub fn drag_file(path: &Path) {
+    #[cfg(windows)]
+    {
+        paw_win32::trash::drag_file(path);
+    }
+    #[cfg(not(windows))]
+    {
+        // XDND as a source needs the X server connection GPUI owns.
+        let _ = path;
+    }
+}
+
+/// Moves files to the Trash (off the UI thread).
+pub fn trash_files(paths: Vec<PathBuf>) {
+    run_detached("paw-trash-files", move || {
+        #[cfg(windows)]
+        paw_win32::trash::recycle(&paths);
+        #[cfg(not(windows))]
+        {
+            let _ = std::process::Command::new("gio")
+                .arg("trash")
+                .args(&paths)
+                .status();
+        }
+    });
+}
+
+/// Moves files into a folder (copies across drives), off the UI thread.
+pub fn move_files_into(paths: Vec<PathBuf>, folder: PathBuf) {
+    run_detached("paw-move-files", move || {
+        #[cfg(windows)]
+        paw_win32::trash::move_into(&paths, &folder);
+        #[cfg(not(windows))]
+        {
+            let _ = std::process::Command::new("mv")
+                .arg("-n")
+                .args(&paths)
+                .arg(&folder)
+                .status();
+        }
+    });
+}
+
+/// Where the mouse pointer is (physical px), where the platform tells.
+pub fn cursor_position() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    {
+        paw_win32::system::cursor_position()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Whether the Trash has anything in it (`None`: cannot tell).
+pub fn trash_full() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        paw_win32::trash::is_full()
+    }
+    #[cfg(not(windows))]
+    {
+        let files = dirs::data_dir()?.join("Trash/files");
+        Some(std::fs::read_dir(files).ok()?.next().is_some())
+    }
+}
+
+/// The Trash's icon, empty or full (the system's own).
+pub fn trash_icon(full: bool, size: u32) -> Option<IconData> {
+    #[cfg(windows)]
+    {
+        paw_win32::trash::icon(full, size)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (full, size);
+        None
+    }
+}
+
+pub fn open_trash() {
+    #[cfg(windows)]
+    launch("shell:RecycleBinFolder", &[]);
+    #[cfg(not(windows))]
+    launch("xdg-open", &["trash:///".to_string()]);
+}
+
+/// Empties the Trash (Windows asks first, in its own dialog).
+pub fn empty_trash() {
+    #[cfg(windows)]
+    run_detached("paw-empty-trash", paw_win32::trash::empty);
+    #[cfg(not(windows))]
+    run_detached("paw-empty-trash", || {
+        if let Some(trash) = dirs::data_dir().map(|d| d.join("Trash")) {
+            for dir in ["files", "info"] {
+                let _ = std::fs::remove_dir_all(trash.join(dir));
+                let _ = std::fs::create_dir_all(trash.join(dir));
+            }
+        }
+    });
+}
+
+/// Asks for a folder (the system's dialog, off the UI thread) and hands
+/// it to `chosen` on the UI thread.
+pub fn pick_folder(cx: &mut gpui::App, chosen: impl FnOnce(PathBuf, &mut gpui::App) + 'static) {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name("paw-pick-folder".into())
+        .spawn(move || {
+            #[cfg(windows)]
+            let path = paw_win32::trash::pick_folder("Add a Folder to the Dock");
+            #[cfg(not(windows))]
+            let path: Option<PathBuf> = None;
+            let _ = tx.send(path);
+        });
+    if spawned.is_err() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        if let Ok(Some(path)) = rx.await {
+            cx.update(|cx| chosen(path, cx));
+        }
+    })
+    .detach();
+}
+
+/// What is in a folder, newest first (by when it arrived there), hidden
+/// files left out; at most `limit`.
+pub fn folder_entries(dir: &Path, limit: usize) -> Vec<FolderEntry> {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<FolderEntry> = read
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let meta = e.metadata().ok()?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const HIDDEN: u32 = 0x2;
+                const SYSTEM: u32 = 0x4;
+                if meta.file_attributes() & (HIDDEN | SYSTEM) != 0 {
+                    return None;
+                }
+            }
+            if name.starts_with('.') || name.eq_ignore_ascii_case("desktop.ini") {
+                return None;
+            }
+            // A download's creation time is when it arrived.
+            let when = meta.created().or_else(|_| meta.modified()).ok();
+            Some(FolderEntry {
+                name,
+                path: e.path(),
+                is_dir: meta.is_dir(),
+                when,
+            })
+        })
+        .collect();
+    entries.sort_by_key(|e| std::cmp::Reverse(e.when));
+    entries.truncate(limit);
+    entries
+}
+
+pub struct FolderEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub when: Option<std::time::SystemTime>,
+}
+
+/// Opens the system's task manager: Windows' own, or the first of the
+/// usual freedesktop ones that is installed (a terminal with `top` last).
+pub fn open_task_manager() {
+    #[cfg(windows)]
+    launch("taskmgr.exe", &[]);
+    #[cfg(not(windows))]
+    {
+        let candidates: &[(&str, &[&str])] = &[
+            ("gnome-system-monitor", &[]),
+            ("plasma-systemmonitor", &[]),
+            ("xfce4-taskmanager", &[]),
+            ("mate-system-monitor", &[]),
+            ("lxtask", &[]),
+            ("x-terminal-emulator", &["-e", "top"]),
+            ("xterm", &["-e", "top"]),
+        ];
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let found = candidates
+            .iter()
+            .find(|(name, _)| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()));
+        match found {
+            Some((name, args)) => launch(
+                name,
+                &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            ),
+            None => log::warn!("no task manager found"),
+        }
+    }
+}
+
+/// Starts feeding the platform's own notifications into `events`, where no
+/// one else shows them (Windows without Explorer).
+pub fn watch_system_notifications(events: paw_core::EventSender) {
+    #[cfg(windows)]
+    paw_win32::toasts::start(events);
+    #[cfg(not(windows))]
+    let _ = events;
+}
+
+/// A click on a notification banner.
+pub fn open_notification(target: &paw_core::NotificationTarget) {
+    match target {
+        paw_core::NotificationTarget::None => {}
+        paw_core::NotificationTarget::Tray(id) => {
+            #[cfg(windows)]
+            paw_win32::tray::balloon_clicked(*id);
+            #[cfg(not(windows))]
+            let _ = id;
+        }
+        paw_core::NotificationTarget::Launch(target) => launch(target, &[]),
+    }
+}
+
+/// Radios, network and media for Control Center; blocks (background task).
+pub fn controls_state() -> paw_core::ControlsState {
+    #[cfg(windows)]
+    {
+        paw_win32::controls::state()
+    }
+    #[cfg(not(windows))]
+    {
+        paw_core::ControlsState::default()
+    }
+}
+
+/// Turns a radio on or off, off the UI thread.
+pub fn set_radio(kind: paw_core::RadioKind, on: bool) {
+    run_detached("paw-radio", move || {
+        #[cfg(windows)]
+        if let Err(err) = paw_win32::controls::set_radio(kind, on) {
+            log::warn!("{kind:?} radio: {err}");
+        }
+        #[cfg(not(windows))]
+        let _ = (kind, on);
+    });
+}
+
+/// Play/pause, next, previous for the current media session.
+pub fn media(command: paw_core::MediaCommand) {
+    run_detached("paw-media", move || {
+        #[cfg(windows)]
+        if let Err(err) = paw_win32::controls::media(command) {
+            log::warn!("media {command:?}: {err}");
+        }
+        #[cfg(not(windows))]
+        let _ = command;
+    });
+}
+
+fn run_detached(name: &str, work: impl FnOnce() + Send + 'static) {
+    if let Err(err) = std::thread::Builder::new().name(name.into()).spawn(work) {
+        log::error!("{name} thread: {err}");
+    }
+}

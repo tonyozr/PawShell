@@ -1,0 +1,966 @@
+//! The shell's model: windows reported by all backends, grouped into apps
+//! and merged with the user's pinned apps. Views observe this entity.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui::{AppContext as _, Context, RenderImage, SharedString};
+use paw_core::config::{Config, PinnedApp};
+use paw_core::{AppId, BackendKind, IconData, ShellEvent, WindowBackend, WindowId, WindowInfo};
+
+use crate::platform::{self, PinMatch};
+
+/// Icon size requested from the platform, in physical pixels. Larger than
+/// the dock icon so it stays crisp on HiDPI screens.
+const ICON_FETCH_SIZE: u32 = 128;
+
+#[derive(Default, Clone)]
+pub struct Backends {
+    pub win32: Option<Arc<dyn WindowBackend>>,
+    pub x11: Option<Arc<dyn WindowBackend>>,
+}
+
+impl Backends {
+    pub fn get(&self, kind: BackendKind) -> Option<&Arc<dyn WindowBackend>> {
+        match kind {
+            BackendKind::Win32 => self.win32.as_ref(),
+            BackendKind::X11 => self.x11.as_ref(),
+        }
+    }
+}
+
+enum IconSlot {
+    Loading,
+    Ready(Arc<RenderImage>),
+    /// Nothing found; `true` if a running window was tried too.
+    Missing(bool),
+}
+
+/// One icon in the dock.
+#[derive(Clone)]
+pub struct DockItem {
+    pub app: AppId,
+    pub name: SharedString,
+    pub pin: Option<usize>,
+    pub windows: Vec<WindowId>,
+    pub active: bool,
+    pub icon: Option<Arc<RenderImage>>,
+}
+
+pub struct ShellState {
+    pub config: Config,
+    pub backends: Backends,
+    pins: Vec<PinMatch>,
+    windows: HashMap<WindowId, WindowInfo>,
+    /// Windows in the order they first appeared (dock order of running apps).
+    order: Vec<WindowId>,
+    active: Option<WindowId>,
+    /// Most recently focused window of each app.
+    last_focused: HashMap<AppId, WindowId>,
+    icons: HashMap<AppId, IconSlot>,
+    /// Global menu of the active window.
+    pub menu_titles: Vec<SharedString>,
+    /// What the backend found about the active app besides its menu bar
+    /// (window menu commands, jump list, version), read in the background.
+    pub menu_extras: Option<(WindowId, Arc<paw_core::MenuExtras>)>,
+    /// What the desktop shows, and its picture decoded (with its size in
+    /// pixels) once read.
+    /// The common background (the primary display's), which the menu bar
+    /// and the glass follow.
+    pub wallpaper: paw_core::Wallpaper,
+    /// Backgrounds of displays (by platform display id) that have their
+    /// own; the others show the common one.
+    monitor_wallpapers: HashMap<String, paw_core::Wallpaper>,
+    /// Displays the desktops are on, by platform display id.
+    monitors: Vec<String>,
+    /// Decoded pictures (and their size in pixels), by file and its
+    /// modification time; `None` while being read or if unreadable.
+    wallpaper_images: HashMap<WallpaperVersion, Option<WallpaperImage>>,
+    /// The common picture the glass and menu bar colours were taken from.
+    wallpaper_sampled: Option<WallpaperVersion>,
+    pub desktop_color: u32,
+    /// The wallpaper under the menu bar is bright: use dark text.
+    pub bright_menubar: bool,
+    /// Status (tray) icons, in order of appearance.
+    pub tray: Vec<TrayItem>,
+}
+
+#[derive(Clone)]
+pub struct TrayItem {
+    pub id: u64,
+    /// Stable key, for the remembered order (see `TrayIcon::key`).
+    pub key: SharedString,
+    /// The app's name and the icon's tooltip (its tile in Control Center).
+    pub app: SharedString,
+    pub tooltip: SharedString,
+    pub icon: Option<Arc<RenderImage>>,
+    /// The icon toned down, shown until the pointer is over it.
+    pub muted: Option<Arc<RenderImage>>,
+}
+
+impl ShellState {
+    pub fn new(config: Config, backends: Backends, cx: &mut Context<Self>) -> Self {
+        let mut state = ShellState {
+            pins: config.dock.pinned.iter().map(platform::pin_match).collect(),
+            config,
+            backends,
+            windows: HashMap::new(),
+            order: Vec::new(),
+            active: None,
+            last_focused: HashMap::new(),
+            icons: HashMap::new(),
+            menu_titles: Vec::new(),
+            menu_extras: None,
+            wallpaper: paw_core::Wallpaper::default(),
+            monitor_wallpapers: HashMap::new(),
+            monitors: Vec::new(),
+            wallpaper_images: HashMap::new(),
+            wallpaper_sampled: None,
+            desktop_color: 0,
+            tray: Vec::new(),
+            bright_menubar: false,
+        };
+        state.reload_appearance(cx);
+        state.ensure_icons(cx);
+        state
+    }
+
+    pub fn apply(&mut self, event: ShellEvent, cx: &mut Context<Self>) {
+        match event {
+            ShellEvent::WindowUpserted(info) => {
+                let id = info.id;
+                if !self.windows.contains_key(&id) {
+                    self.order.push(id);
+                }
+                self.windows.insert(id, info);
+                if self.active == Some(id) {
+                    self.refresh_menu(cx);
+                }
+            }
+            ShellEvent::WindowRemoved(id) => {
+                if let Some(info) = self.windows.remove(&id) {
+                    self.order.retain(|w| *w != id);
+                    if self.last_focused.get(&info.app) == Some(&id) {
+                        self.last_focused.remove(&info.app);
+                    }
+                }
+                if self.active == Some(id) {
+                    self.active = None;
+                    self.refresh_menu(cx);
+                }
+            }
+            ShellEvent::ActiveChanged { backend, window } => {
+                match window {
+                    Some(id) => self.active = Some(id),
+                    // Only the backend that owned focus may clear it: with
+                    // two backends, one reports "none of mine" when focus
+                    // moves to the other.
+                    None if self.active.is_some_and(|a| a.backend == backend) => self.active = None,
+                    None => {}
+                }
+                if let Some(info) = self.active.and_then(|id| self.windows.get(&id)) {
+                    self.last_focused.insert(info.app.clone(), info.id);
+                }
+                self.refresh_menu(cx);
+            }
+            ShellEvent::AppearanceChanged => self.reload_appearance(cx),
+            ShellEvent::TrayUpserted(icon) => {
+                let item = TrayItem {
+                    id: icon.id,
+                    key: format!("tray:{}", icon.key).into(),
+                    app: icon.app.into(),
+                    tooltip: icon.tooltip.into(),
+                    muted: icon
+                        .icon
+                        .clone()
+                        .map(crate::theme::mute_icon)
+                        .and_then(paw_ui::render_image),
+                    icon: icon.icon.and_then(paw_ui::render_image),
+                };
+                match self.tray.iter_mut().find(|t| t.id == item.id) {
+                    Some(existing) => *existing = item,
+                    None => self.tray.push(item),
+                }
+            }
+            ShellEvent::TrayRemoved(id) => self.tray.retain(|t| t.id != id),
+            ShellEvent::Notification(notification) => {
+                // Opening windows is not for the middle of an entity update.
+                cx.defer(move |cx| crate::notify::show(notification, cx));
+            }
+        }
+        self.ensure_icons(cx);
+        cx.notify();
+    }
+
+    /// A desktop is on the display `monitor`: it may have a background of
+    /// its own.
+    pub fn add_monitor(&mut self, monitor: String, cx: &mut Context<Self>) {
+        if !self.monitors.contains(&monitor) {
+            self.monitors.push(monitor);
+            self.reload_appearance(cx);
+        }
+    }
+
+    /// The background of a display, and its picture once decoded.
+    pub fn wallpaper_for(
+        &self,
+        monitor: Option<&str>,
+    ) -> (&paw_core::Wallpaper, Option<WallpaperImage>) {
+        let wallpaper = monitor
+            .and_then(|m| self.monitor_wallpapers.get(m))
+            .unwrap_or(&self.wallpaper);
+        let image = wallpaper
+            .version()
+            .and_then(|v| self.wallpaper_images.get(&v).cloned().flatten());
+        (wallpaper, image)
+    }
+
+    fn reload_appearance(&mut self, cx: &mut Context<Self>) {
+        // Light or dark, accent colour: every window redraws with them.
+        if crate::theme::set_appearance(&platform::system_appearance()) {
+            cx.refresh_windows();
+        }
+        let explicit = self.config.desktop.wallpaper.clone();
+        let fit = self.config.desktop.wallpaper_fit;
+        let pick = |system: paw_core::Wallpaper| match &explicit {
+            Some(image) => paw_core::Wallpaper {
+                image: Some(image.clone()),
+                fit,
+                color: system.color,
+            },
+            None => system,
+        };
+        self.wallpaper = pick(platform::system_wallpaper(None));
+        self.monitor_wallpapers = self
+            .monitors
+            .iter()
+            .map(|m| (m.clone(), pick(platform::system_wallpaper(Some(m)))))
+            .filter(|(_, w)| *w != self.wallpaper)
+            .collect();
+        self.desktop_color = self.wallpaper.color;
+        let color = self.desktop_color;
+
+        // Decode the pictures shown now; forget the others.
+        let wanted: Vec<WallpaperVersion> = std::iter::once(&self.wallpaper)
+            .chain(self.monitor_wallpapers.values())
+            .filter_map(|w| w.version())
+            .collect();
+        self.wallpaper_images.retain(|v, _| wanted.contains(v));
+        for version in &wanted {
+            if self.wallpaper_images.contains_key(version) {
+                continue;
+            }
+            self.wallpaper_images.insert(version.clone(), None);
+            let version = version.clone();
+            cx.spawn(async move |this, cx| {
+                let path = version.0.clone();
+                let image = cx
+                    .background_spawn(async move {
+                        image::open(&path)
+                            .map_err(|err| {
+                                log::warn!("reading wallpaper {}: {err}", path.display())
+                            })
+                            .ok()
+                            .and_then(full_image)
+                    })
+                    .await;
+                let _ = this.update(cx, |state, cx| {
+                    if let Some(slot) = state.wallpaper_images.get_mut(&version) {
+                        *slot = image;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+
+        // The menu bar has no backdrop of its own: its text colour follows
+        // what lies under it, the top strip of the common picture. Menus
+        // and panels get a blurred copy of it as their glass.
+        let common = self.wallpaper.version();
+        if common != self.wallpaper_sampled || common.is_none() {
+            self.wallpaper_sampled = common.clone();
+            self.bright_menubar = luminance_of_color(color) > BRIGHT;
+            crate::frost::set(None, color);
+            if let Some((path, _)) = common.clone() {
+                cx.spawn(async move |this, cx| {
+                    let sampled = cx
+                        .background_spawn(async move {
+                            let image = image::open(&path).ok()?;
+                            Some((top_strip_luminance(&image), crate::frost::prepare(&image)))
+                        })
+                        .await;
+                    let _ = this.update(cx, |state, cx| {
+                        // A newer picture may have been chosen meanwhile.
+                        if state.wallpaper_sampled != common {
+                            return;
+                        }
+                        if let Some((luminance, frost)) = sampled {
+                            crate::frost::set(paw_ui::render_image(frost), color);
+                            if let Some(luminance) = luminance {
+                                state.bright_menubar = luminance > BRIGHT;
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Sorts status items by the remembered order: unknown keys first (in
+    /// their current order), then the listed ones.
+    pub fn sort_status<T>(&self, items: &mut [T], key: impl Fn(&T) -> &str) {
+        let order = &self.config.menubar.status_order;
+        items.sort_by_key(|item| {
+            order
+                .iter()
+                .position(|k| k == key(item))
+                .map_or(0, |i| i + 1)
+        });
+    }
+
+    /// Moves the status item `key` to just before `before` (or to the end)
+    /// and remembers that, given every status item currently shown.
+    pub fn move_status(&mut self, key: &str, before: Option<&str>, shown: &[String]) {
+        let order = reorder(&self.config.menubar.status_order, shown, key, before);
+        self.config.menubar.status_order = order.clone();
+        // Write it into the file as it is now (it may have been edited).
+        let mut on_disk = Config::load_or_create();
+        on_disk.menubar.status_order = order;
+        if let Err(err) = on_disk.save() {
+            log::warn!("saving the status item order: {err:#}");
+        }
+    }
+
+    /// Sorts Control Center tiles by the remembered order; tiles not
+    /// listed keep their place after the listed ones.
+    pub fn sort_tiles<T>(&self, items: &mut [T], key: impl Fn(&T) -> &str) {
+        let order = &self.config.menubar.tile_order;
+        items.sort_by_key(|item| {
+            order
+                .iter()
+                .position(|k| k == key(item))
+                .unwrap_or(usize::MAX)
+        });
+    }
+
+    /// Moves a tile before another (or to the end) and remembers it.
+    pub fn move_tile(&mut self, key: &str, before: Option<&str>, shown: &[String]) {
+        let order = reorder(&self.config.menubar.tile_order, shown, key, before);
+        self.config.menubar.tile_order = order.clone();
+        let mut on_disk = Config::load_or_create();
+        on_disk.menubar.tile_order = order;
+        if let Err(err) = on_disk.save() {
+            log::warn!("saving the Control Center order: {err:#}");
+        }
+    }
+
+    /// Is the status item kept in Control Center?
+    pub fn in_control_center(&self, key: &str) -> bool {
+        self.config.menubar.control_center.iter().any(|k| k == key)
+    }
+
+    /// Moves a status item into Control Center, or back to the menu bar.
+    pub fn set_in_control_center(&mut self, key: &str, inside: bool) {
+        let list = &mut self.config.menubar.control_center;
+        list.retain(|k| k != key);
+        if inside {
+            list.push(key.to_string());
+        }
+        let list = list.clone();
+        let mut on_disk = Config::load_or_create();
+        on_disk.menubar.control_center = list;
+        if let Err(err) = on_disk.save() {
+            log::warn!("saving Control Center items: {err:#}");
+        }
+    }
+
+    fn refresh_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu_titles = match self.active {
+            Some(id) if self.config.menubar.global_menu => self
+                .backends
+                .get(id.backend)
+                .map(|b| b.menu_titles(id).into_iter().map(Into::into).collect())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        // The extras of a newly focused window, read off the UI thread.
+        let Some(id) = self.active else {
+            self.menu_extras = None;
+            return;
+        };
+        if self.menu_extras.as_ref().is_some_and(|(w, _)| *w == id) {
+            return;
+        }
+        self.menu_extras = None;
+        let Some(backend) = self.backends.get(id.backend).cloned() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let extras = cx
+                .background_spawn(async move { backend.menu_extras(id) })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.active == Some(id) {
+                    state.menu_extras = Some((id, Arc::new(extras)));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn window_info(&self, id: WindowId) -> Option<&WindowInfo> {
+        self.windows.get(&id)
+    }
+
+    /// Windows of every app but the active one.
+    pub fn other_apps_windows(&self) -> Vec<WindowId> {
+        let active = self.active_window().map(|w| w.app.clone());
+        self.order
+            .iter()
+            .filter(|id| {
+                self.windows
+                    .get(id)
+                    .is_some_and(|w| Some(&w.app) != active.as_ref())
+            })
+            .copied()
+            .collect()
+    }
+
+    /// Every minimized window.
+    pub fn minimized_windows(&self) -> Vec<WindowId> {
+        self.order
+            .iter()
+            .filter(|id| self.windows.get(id).is_some_and(|w| w.minimized))
+            .copied()
+            .collect()
+    }
+
+    pub fn active_window(&self) -> Option<&WindowInfo> {
+        self.active.and_then(|id| self.windows.get(&id))
+    }
+
+    /// Name of the focused application, as shown in bold in the menu bar.
+    pub fn active_app_name(&self) -> Option<SharedString> {
+        let info = self.active_window()?;
+        let name = self
+            .pin_of(info)
+            .map(|i| self.config.dock.pinned[i].name.clone())
+            .unwrap_or_else(|| info.app_name.clone());
+        Some(name.into())
+    }
+
+    fn pin_of(&self, info: &WindowInfo) -> Option<usize> {
+        let exe_name = info
+            .exe_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_lowercase());
+        self.pins.iter().position(|pin| {
+            pin.app == info.app || (pin.exe_name.is_some() && pin.exe_name == exe_name)
+        })
+    }
+
+    pub fn dock_items(&self) -> Vec<DockItem> {
+        let active_app = self.active_window().map(|w| w.app.clone());
+        let mut items: Vec<DockItem> = self
+            .config
+            .dock
+            .pinned
+            .iter()
+            .zip(&self.pins)
+            .enumerate()
+            .map(|(i, (pin, matcher))| DockItem {
+                app: matcher.app.clone(),
+                name: pin.name.clone().into(),
+                pin: Some(i),
+                windows: Vec::new(),
+                active: false,
+                icon: None,
+            })
+            .collect();
+
+        let mut running: Vec<DockItem> = Vec::new();
+        for id in &self.order {
+            let Some(info) = self.windows.get(id) else {
+                continue;
+            };
+            let item = match self.pin_of(info) {
+                Some(i) => &mut items[i],
+                None if !self.config.dock.show_running => continue,
+                None => match running.iter().position(|it| it.app == info.app) {
+                    Some(i) => &mut running[i],
+                    None => {
+                        running.push(DockItem {
+                            app: info.app.clone(),
+                            name: info.app_name.clone().into(),
+                            pin: None,
+                            windows: Vec::new(),
+                            active: false,
+                            icon: None,
+                        });
+                        running.last_mut().unwrap()
+                    }
+                },
+            };
+            item.windows.push(*id);
+            if active_app.as_ref() == Some(&info.app) {
+                item.active = true;
+            }
+        }
+        items.extend(running);
+        for item in &mut items {
+            if let Some(IconSlot::Ready(image)) = self.icons.get(&item.app) {
+                item.icon = Some(image.clone());
+            }
+        }
+        items
+    }
+
+    /// Starts loading icons the dock needs but does not have yet.
+    fn ensure_icons(&mut self, cx: &mut Context<Self>) {
+        for item in self.dock_items() {
+            let has_windows = !item.windows.is_empty();
+            match self.icons.get(&item.app) {
+                None => {}
+                // A pin that was not running may have a window icon now.
+                Some(IconSlot::Missing(false)) if has_windows => {}
+                Some(_) => continue,
+            }
+            let pin = item.pin.map(|i| self.config.dock.pinned[i].clone());
+            let first_window = item.windows.first().copied();
+            let backend = first_window.and_then(|w| self.backends.get(w.backend).cloned());
+            if pin.is_none() && backend.is_none() {
+                continue;
+            }
+            self.icons.insert(item.app.clone(), IconSlot::Loading);
+            let key = item.app.clone();
+            cx.spawn(async move |this, cx| {
+                let icon = cx
+                    .background_spawn(async move { load_icon(pin, backend, first_window) })
+                    .await;
+                let slot = match icon.and_then(paw_ui::render_image) {
+                    Some(image) => IconSlot::Ready(image),
+                    None => IconSlot::Missing(first_window.is_some()),
+                };
+                let _ = this.update(cx, |state, cx| {
+                    state.icons.insert(key, slot);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    // ----- commands -------------------------------------------------------
+
+    /// Dock click: focus the app (its most recent window), or launch it.
+    pub fn activate_item(&mut self, item: &DockItem) {
+        if item.windows.is_empty() {
+            if let Some(i) = item.pin {
+                self.launch_pin(i);
+            }
+            return;
+        }
+        // Already in front: cycle through the app's windows.
+        let target = match self.active {
+            Some(active) if item.windows.contains(&active) && item.windows.len() > 1 => {
+                let pos = item.windows.iter().position(|w| *w == active).unwrap_or(0);
+                item.windows[(pos + 1) % item.windows.len()]
+            }
+            _ => self
+                .last_focused
+                .get(&item.app)
+                .copied()
+                .filter(|w| item.windows.contains(w))
+                .unwrap_or(item.windows[0]),
+        };
+        self.activate_window(target);
+    }
+
+    pub fn activate_window(&self, id: WindowId) {
+        if let Some(backend) = self.backends.get(id.backend) {
+            backend.activate(id);
+        }
+    }
+
+    /// Opens files with a dock item's app: its pinned command (with the
+    /// files after its own arguments) or the program of its windows.
+    pub fn open_files_with(&self, item: &DockItem, files: &[PathBuf]) {
+        let files: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+        if let Some(pin) = item.pin.and_then(|i| self.config.dock.pinned.get(i)) {
+            if platform::is_shell_target(&pin.command) {
+                // A packaged app: hand the files to it the system's way.
+                for file in &files {
+                    platform::open_path(std::path::Path::new(file));
+                }
+                return;
+            }
+            let mut args = pin.args.clone();
+            args.extend(files);
+            platform::launch(&pin.command, &args);
+            return;
+        }
+        let exe = item
+            .windows
+            .iter()
+            .find_map(|id| self.windows.get(id).and_then(|w| w.exe_path.clone()));
+        if let Some(exe) = exe {
+            platform::launch(&exe.display().to_string(), &files);
+        }
+    }
+
+    pub fn launch_pin(&self, index: usize) {
+        let Some(pin) = self.config.dock.pinned.get(index) else {
+            return;
+        };
+        platform::launch(&pin.command, &pin.args);
+    }
+
+    pub fn window_title(&self, id: WindowId) -> Option<&str> {
+        self.windows.get(&id).map(|w| w.title.as_str())
+    }
+
+    pub fn close_windows(&self, windows: &[WindowId]) {
+        for id in windows {
+            if let Some(backend) = self.backends.get(id.backend) {
+                backend.close(*id);
+            }
+        }
+    }
+
+    /// Ends the programs of these windows at once (each program once).
+    pub fn force_quit_windows(&self, windows: &[WindowId]) {
+        let mut seen = std::collections::HashSet::new();
+        for id in windows {
+            let exe = self.windows.get(id).and_then(|w| w.exe_path.clone());
+            if exe.is_some() && !seen.insert(exe) {
+                continue;
+            }
+            if let Some(backend) = self.backends.get(id.backend) {
+                backend.force_quit(*id);
+            }
+        }
+    }
+
+    /// Has any of these windows' programs stopped answering?
+    pub fn any_hung(&self, windows: &[WindowId]) -> bool {
+        windows.iter().any(|id| {
+            self.backends
+                .get(id.backend)
+                .is_some_and(|b| b.is_hung(*id))
+        })
+    }
+
+    pub fn minimize_windows(&self, windows: &[WindowId]) {
+        for id in windows {
+            if let Some(backend) = self.backends.get(id.backend) {
+                backend.minimize(*id);
+            }
+        }
+    }
+
+    pub fn toggle_pin(&mut self, item: &DockItem, cx: &mut Context<Self>) {
+        match item.pin {
+            Some(i) => self.unpin(i, cx),
+            None => {
+                let at = self.config.dock.pinned.len();
+                self.pin_item_at(item, at, cx);
+            }
+        }
+    }
+
+    /// A pin for a running, unpinned item: its first window's program.
+    fn pin_for_item(&self, item: &DockItem) -> Option<PinnedApp> {
+        let info = item.windows.first().and_then(|id| self.windows.get(id))?;
+        Some(match (&info.exe_path, info.id.backend) {
+            (Some(exe), BackendKind::Win32) => PinnedApp {
+                name: info.app_name.clone(),
+                command: exe.to_string_lossy().into_owned(),
+                args: Vec::new(),
+                app_id: None,
+                icon: None,
+            },
+            // X11 apps are matched by WM_CLASS, which need not be the
+            // command name.
+            _ => PinnedApp {
+                name: info.app_name.clone(),
+                command: info
+                    .exe_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| info.app_name.to_lowercase()),
+                args: Vec::new(),
+                app_id: Some(info.app.0.clone()),
+                icon: None,
+            },
+        })
+    }
+
+    /// Pins a running app at `index` among the pins; its dock key.
+    pub fn pin_item_at(
+        &mut self,
+        item: &DockItem,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<AppId> {
+        let pin = self.pin_for_item(item)?;
+        Some(self.insert_pin(pin, index, cx))
+    }
+
+    /// Pins an app from the Apps window (`target`: what it opens) at
+    /// `index`; its dock key. Already pinned: moves it there.
+    pub fn pin_entry(
+        &mut self,
+        name: &str,
+        target: &std::path::Path,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> AppId {
+        let pin = PinnedApp {
+            name: name.to_string(),
+            command: target.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            app_id: None,
+            icon: None,
+        };
+        let matcher = platform::pin_match(&pin);
+        if let Some(from) = self.pins.iter().position(|p| p.app == matcher.app) {
+            self.move_pin(from, index, cx);
+            return matcher.app;
+        }
+        self.insert_pin(pin, index, cx)
+    }
+
+    fn insert_pin(&mut self, pin: PinnedApp, index: usize, cx: &mut Context<Self>) -> AppId {
+        let index = index.min(self.pins.len());
+        let matcher = platform::pin_match(&pin);
+        let app = matcher.app.clone();
+        self.pins.insert(index, matcher);
+        self.config.dock.pinned.insert(index, pin);
+        self.pins_changed(cx);
+        app
+    }
+
+    /// Moves the pin at `from` to `to` (an index in the list without it).
+    pub fn move_pin(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from >= self.pins.len() {
+            return;
+        }
+        let pin = self.config.dock.pinned.remove(from);
+        let matcher = self.pins.remove(from);
+        let to = to.min(self.pins.len());
+        self.config.dock.pinned.insert(to, pin);
+        self.pins.insert(to, matcher);
+        self.pins_changed(cx);
+    }
+
+    pub fn unpin(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.pins.len() {
+            return;
+        }
+        self.config.dock.pinned.remove(index);
+        self.pins.remove(index);
+        self.pins_changed(cx);
+    }
+
+    /// Adds a folder to the end of the dock (once).
+    pub fn add_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.config.dock.folders.contains(&path) {
+            return;
+        }
+        self.config.dock.folders.push(path);
+        self.folders_changed(cx);
+    }
+
+    pub fn remove_folder(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        self.config.dock.folders.retain(|f| f != path);
+        self.folders_changed(cx);
+    }
+
+    /// Shows or hides the Trash.
+    pub fn set_trash(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.config.dock.trash = shown;
+        let mut on_disk = Config::load_or_create();
+        on_disk.dock.trash = shown;
+        if let Err(err) = on_disk.save() {
+            log::error!("saving the dock: {err:#}");
+        }
+        cx.notify();
+    }
+
+    fn folders_changed(&mut self, cx: &mut Context<Self>) {
+        let mut on_disk = Config::load_or_create();
+        on_disk.dock.folders = self.config.dock.folders.clone();
+        if let Err(err) = on_disk.save() {
+            log::error!("saving dock folders: {err:#}");
+        }
+        cx.notify();
+    }
+
+    fn pins_changed(&mut self, cx: &mut Context<Self>) {
+        // Into the file as it is now (it may have been edited).
+        let mut on_disk = Config::load_or_create();
+        on_disk.dock.pinned = self.config.dock.pinned.clone();
+        if let Err(err) = on_disk.save() {
+            log::error!("saving pinned apps: {err:#}");
+        }
+        self.icons
+            .retain(|_, slot| matches!(slot, IconSlot::Ready(_)));
+        self.ensure_icons(cx);
+        cx.notify();
+    }
+
+    pub fn reload_config(&mut self, cx: &mut Context<Self>) {
+        self.config = Config::load_or_create();
+        self.pins = self
+            .config
+            .dock
+            .pinned
+            .iter()
+            .map(platform::pin_match)
+            .collect();
+        self.icons.clear();
+        self.reload_appearance(cx);
+        self.refresh_menu(cx);
+        self.ensure_icons(cx);
+        cx.notify();
+    }
+}
+
+fn load_icon(
+    pin: Option<PinnedApp>,
+    backend: Option<Arc<dyn WindowBackend>>,
+    window: Option<WindowId>,
+) -> Option<IconData> {
+    let from_pin = pin.and_then(|pin| {
+        let path = pin
+            .icon
+            .clone()
+            .or_else(|| {
+                // The shell draws Apps folder entries' icons itself.
+                platform::is_shell_target(&pin.command).then(|| PathBuf::from(&pin.command))
+            })
+            .or_else(|| platform::executable_path(&pin.command))?;
+        platform::file_icon(&path, ICON_FETCH_SIZE)
+    });
+    from_pin.or_else(|| backend?.window_icon(window?, ICON_FETCH_SIZE))
+}
+
+/// Above this relative luminance the menu bar switches to dark text.
+const BRIGHT: f32 = 0.62;
+
+fn luminance_of_color(rgb: u32) -> f32 {
+    let channel = |shift: u32| ((rgb >> shift) & 0xff) as f32 / 255.;
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+/// The new status order after moving `key` before `before` (or after the
+/// last shown item): the shown items in their current order, then what is
+/// remembered but not shown now (apps not running), kept for later.
+fn reorder(
+    remembered: &[String],
+    shown: &[String],
+    key: &str,
+    before: Option<&str>,
+) -> Vec<String> {
+    let mut order: Vec<String> = shown.to_vec();
+    for k in remembered {
+        if !order.contains(k) {
+            order.push(k.clone());
+        }
+    }
+    order.retain(|k| k != key);
+    let at = before
+        .and_then(|b| order.iter().position(|k| k == b))
+        .unwrap_or(shown.iter().filter(|k| *k != key).count());
+    order.insert(at, key.to_string());
+    order
+}
+
+/// Mean luminance of the top 4% of an image (what the menu bar covers).
+/// A wallpaper picture: its file and that file's modification time.
+pub type WallpaperVersion = (PathBuf, Option<std::time::SystemTime>);
+/// A decoded wallpaper and its size in pixels.
+pub type WallpaperImage = (Arc<RenderImage>, (u32, u32));
+
+/// The wallpaper as GPUI draws it (BGRA), no larger than any display
+/// needs.
+fn full_image(image: image::DynamicImage) -> Option<WallpaperImage> {
+    const MAX: u32 = 8192;
+    let image = if image.width() > MAX || image.height() > MAX {
+        image.resize(MAX, MAX, image::imageops::FilterType::Triangle)
+    } else {
+        image
+    };
+    let mut rgba = image.to_rgba8();
+    for pixel in rgba.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    let size = rgba.dimensions();
+    Some((
+        Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])),
+        size,
+    ))
+}
+
+fn top_strip_luminance(image: &image::DynamicImage) -> Option<f32> {
+    // Small is plenty for an average and keeps this fast.
+    let small = image.thumbnail(256, 256).to_rgb8();
+    let rows = (small.height() / 25).max(1);
+    let mut sum = 0.;
+    let mut count = 0.;
+    for y in 0..rows {
+        for x in 0..small.width() {
+            let [r, g, b] = small.get_pixel(x, y).0;
+            sum += luminance_of_color((r as u32) << 16 | (g as u32) << 8 | b as u32);
+            count += 1.;
+        }
+    }
+    (count > 0.).then(|| sum / count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reorder;
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn moving_status_items_keeps_absent_ones() {
+        let remembered = v(&["tray:steam.exe#1", "pawshell:volume", "pawshell:keyboard"]);
+        // Steam is not running; a new icon showed up first.
+        let shown = v(&["tray:new.exe#1", "pawshell:volume", "pawshell:keyboard"]);
+        assert_eq!(
+            reorder(
+                &remembered,
+                &shown,
+                "pawshell:keyboard",
+                Some("pawshell:volume")
+            ),
+            v(&[
+                "tray:new.exe#1",
+                "pawshell:keyboard",
+                "pawshell:volume",
+                "tray:steam.exe#1"
+            ])
+        );
+        // Dropped on the clock: last of the shown ones.
+        assert_eq!(
+            reorder(&remembered, &shown, "tray:new.exe#1", None),
+            v(&[
+                "pawshell:volume",
+                "pawshell:keyboard",
+                "tray:new.exe#1",
+                "tray:steam.exe#1"
+            ])
+        );
+    }
+}

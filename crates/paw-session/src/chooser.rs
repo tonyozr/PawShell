@@ -1,0 +1,432 @@
+//! The session chooser screen and the session it starts.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::{
+    App, AppContext as _, Context, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, ObjectFit, ParentElement, Render, RenderImage, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Task, TaskExt as _, Window, WindowBounds,
+    WindowKind, WindowOptions, div, hsla, img, prelude::FluentBuilder, px,
+};
+use paw_core::config::{Config, SessionKind};
+use paw_ui::{PAW_FRAME_MS, PAW_FRAMES};
+use paw_win32::session;
+
+const FONT: &str = ".SystemUIFont";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Choice {
+    Session(SessionKind),
+    SignOut,
+}
+
+const SESSIONS: [SessionKind; 2] = [SessionKind::PawShell, SessionKind::Native];
+
+pub fn run(preview: bool) {
+    let config = Config::load_or_create();
+    let skip_chooser = !preview && config.session.timeout_secs == 0 && !session::shift_held();
+    gpui_platform::application()
+        .with_assets(paw_ui::Assets)
+        // We live on in the background while the session runs.
+        .with_quit_mode(gpui::QuitMode::Explicit)
+        .run(move |cx: &mut App| {
+            if skip_chooser {
+                start(Choice::Session(config.session.default), preview, cx);
+            } else {
+                open_chooser(Some(config.session.timeout_secs), preview, cx);
+            }
+        });
+}
+
+/// Shows the chooser; `countdown` seconds until the default starts (`None`:
+/// wait for the user, as after quitting PawShell).
+fn open_chooser(countdown: Option<u32>, preview: bool, cx: &mut App) {
+    let Some(display) = cx.primary_display() else {
+        log::error!("no display");
+        cx.quit();
+        return;
+    };
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(display.bounds())),
+            titlebar: None,
+            focus: true,
+            show: true,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            display_id: Some(display.id()),
+            app_id: Some("pawsession".into()),
+            ..Default::default()
+        },
+        move |window, cx| {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(RawWindowHandle::Win32(h)) =
+                HasWindowHandle::window_handle(window).map(|h| h.as_raw())
+            {
+                paw_win32::shell_role::ensure_shown(h.hwnd.get());
+            }
+            window.activate_window();
+            cx.new(|cx| ChooserView::new(countdown, preview, window, cx))
+        },
+    )
+    .detach_and_log_err(cx);
+}
+
+/// Starts a session. PawShell is supervised: when it exits, the chooser
+/// returns.
+fn start(choice: Choice, preview: bool, cx: &mut App) {
+    if preview {
+        println!("chosen: {choice:?}");
+        cx.quit();
+        return;
+    }
+    match choice {
+        Choice::Session(SessionKind::PawShell) => start_pawshell(cx),
+        Choice::Session(SessionKind::Native) => {
+            cx.spawn(async move |cx| {
+                let result = cx
+                    .background_spawn(async move { session::start_explorer_shell() })
+                    .await;
+                if let Err(err) = result {
+                    log::error!("cannot start Explorer: {err:#}");
+                    cx.update(|cx| open_chooser(None, false, cx));
+                }
+                // Explorer is the session now; we idle in the background.
+            })
+            .detach();
+        }
+        Choice::SignOut => {
+            if let Err(err) = session::sign_out() {
+                log::error!("sign out failed: {err:#}");
+            }
+            cx.quit();
+        }
+    }
+}
+
+/// Exit code with which PawShell asks to be started again at once.
+const RESTART_EXIT_CODE: i32 = 75;
+
+thread_local! {
+    static STARTUP_DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn start_pawshell(cx: &mut App) {
+    let exe = std::env::current_exe()
+        .map(|p| p.with_file_name("pawshell.exe"))
+        .unwrap_or_else(|_| PathBuf::from("pawshell.exe"));
+    let mut command = std::process::Command::new(&exe);
+    command.env("PAWSHELL_SUPERVISED", "1");
+    if let Some(log) = crate::log_file("pawshell.log") {
+        command.stderr(log);
+    }
+    let started = std::time::Instant::now();
+    let spawned_at = std::time::SystemTime::now();
+    match command.spawn() {
+        Ok(mut child) => {
+            log::info!("started {}", exe.display());
+            // Programs set to start at sign-in, once per session; after
+            // PawShell so their tray icons find the notification area.
+            if !STARTUP_DONE.replace(true) {
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(Duration::from_secs(3)).await;
+                    if let Some(n) = cx.background_spawn(async { session_startup() }).await {
+                        log::info!("started {n} startup programs");
+                    }
+                })
+                .detach();
+            }
+            cx.spawn(async move |cx| {
+                let status = cx.background_spawn(async move { child.wait() }).await;
+                log::info!("PawShell exited: {status:?}");
+                for report in paw_ui::crash::reports_since(spawned_at) {
+                    log::error!("PawShell crash report: {}", report.display());
+                }
+                let code = status.ok().and_then(|s| s.code());
+                cx.update(|cx| {
+                    if code == Some(RESTART_EXIT_CODE) {
+                        start_pawshell(cx);
+                    } else if code != Some(0) && started.elapsed() > Duration::from_secs(30) {
+                        // A crash after a while: just bring it back.
+                        log::warn!("PawShell crashed; restarting");
+                        start_pawshell(cx);
+                    } else {
+                        // Quit by the user, or crashing at start: let them choose.
+                        open_chooser(None, false, cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        Err(err) => {
+            log::error!("cannot start {}: {err}", exe.display());
+            open_chooser(None, false, cx);
+        }
+    }
+}
+
+fn session_startup() -> Option<usize> {
+    paw_win32::startup::run_once_per_session()
+}
+
+struct ChooserView {
+    selected: usize,
+    countdown: Option<u32>,
+    preview: bool,
+    paw_frame: usize,
+    explorer_icon: Option<Arc<RenderImage>>,
+    wallpaper: Option<PathBuf>,
+    user: SharedString,
+    focus: FocusHandle,
+    _tasks: Vec<Task<()>>,
+}
+
+impl ChooserView {
+    fn new(
+        countdown: Option<u32>,
+        preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let default = Config::load_or_create().session.default;
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+        let explorer_icon = paw_win32::file_icon(&PathBuf::from(windir).join("explorer.exe"), 128)
+            .and_then(paw_ui::render_image);
+
+        let paw = cx.spawn(async move |this, cx| {
+            let mut frame = 0;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(PAW_FRAME_MS))
+                    .await;
+                frame = (frame + 1) % PAW_FRAMES;
+                if this
+                    .update(cx, |view, cx| {
+                        view.paw_frame = frame;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let clock = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let done = this.update_in(cx, |view, window, cx| {
+                    let Some(left) = view.countdown else {
+                        return false;
+                    };
+                    if left <= 1 {
+                        view.choose(Choice::Session(SESSIONS[view.selected]), window, cx);
+                        return true;
+                    }
+                    view.countdown = Some(left - 1);
+                    cx.notify();
+                    false
+                });
+                if !matches!(done, Ok(false)) {
+                    break;
+                }
+            }
+        });
+
+        ChooserView {
+            selected: SESSIONS.iter().position(|s| *s == default).unwrap_or(0),
+            countdown: countdown.filter(|&c| c > 0),
+            preview,
+            paw_frame: 0,
+            explorer_icon,
+            wallpaper: paw_win32::system::wallpaper_path(),
+            user: std::env::var("USERNAME").unwrap_or_default().into(),
+            focus,
+            _tasks: vec![paw, clock],
+        }
+    }
+
+    /// Any interaction means the user is choosing: stop the countdown.
+    fn hold(&mut self, cx: &mut Context<Self>) {
+        if self.countdown.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn choose(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
+        if let Choice::Session(kind) = choice
+            && !self.preview
+        {
+            let mut config = Config::load_or_create();
+            if config.session.remember_last && config.session.default != kind {
+                config.session.default = kind;
+                if let Err(err) = config.save() {
+                    log::warn!("saving session choice: {err:#}");
+                }
+            }
+        }
+        self.countdown = None;
+        window.remove_window();
+        let preview = self.preview;
+        cx.defer(move |cx| start(choice, preview, cx));
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.hold(cx);
+        match event.keystroke.key.as_str() {
+            "left" => self.selected = self.selected.saturating_sub(1),
+            "right" => self.selected = (self.selected + 1).min(SESSIONS.len() - 1),
+            "enter" | "space" => {
+                self.choose(Choice::Session(SESSIONS[self.selected]), window, cx);
+                return;
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn tile(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let kind = SESSIONS[index];
+        let selected = self.selected == index;
+        let (name, picture) = match kind {
+            SessionKind::PawShell => (
+                "PawShell",
+                img(paw_ui::paw(0, 88., window))
+                    .size(px(88.))
+                    .into_any_element(),
+            ),
+            SessionKind::Native => (
+                "Windows Explorer",
+                match &self.explorer_icon {
+                    Some(icon) => img(icon.clone()).size(px(88.)).into_any_element(),
+                    None => div().size(px(88.)).into_any_element(),
+                },
+            ),
+        };
+        div()
+            .id(("session", index))
+            .w(px(210.))
+            .h(px(184.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(14.))
+            .rounded(px(22.))
+            .border_1()
+            .border_color(white(if selected { 0.55 } else { 0.12 }))
+            .bg(white(if selected { 0.26 } else { 0.10 }))
+            .hover(|s| s.bg(white(0.2)))
+            .child(picture)
+            .child(div().text_size(px(17.)).child(name))
+            .on_mouse_move(cx.listener(move |view, _, _, cx| {
+                if view.selected != index {
+                    view.selected = index;
+                    view.hold(cx);
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.choose(Choice::Session(kind), window, cx)
+            }))
+    }
+}
+
+fn white(alpha: f32) -> Hsla {
+    hsla(0., 0., 1., alpha)
+}
+
+impl Render for ChooserView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let status: SharedString = match self.countdown {
+            Some(left) => {
+                let name = match SESSIONS[self.selected] {
+                    SessionKind::PawShell => "PawShell",
+                    SessionKind::Native => "Windows Explorer",
+                };
+                format!("Starting {name} in {left}…").into()
+            }
+            None => "Choose a session".into(),
+        };
+        let greeting: SharedString = if self.user.is_empty() {
+            "Welcome".into()
+        } else {
+            format!("Hello, {}", self.user).into()
+        };
+
+        div()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down))
+            .size_full()
+            .relative()
+            .font_family(FONT)
+            .text_color(white(0.95))
+            .bg(hsla(230. / 360., 0.15, 0.12, 1.))
+            .when_some(self.wallpaper.clone(), |d, path| {
+                d.child(
+                    img(path)
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(hsla(0., 0., 0., 0.45))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(22.))
+                    .child(img(paw_ui::paw(self.paw_frame, 96., window)).size(px(96.)))
+                    .child(
+                        div()
+                            .text_size(px(30.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(greeting),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(24.))
+                            .mt(px(8.))
+                            .child(self.tile(0, window, cx))
+                            .child(self.tile(1, window, cx)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .text_color(white(0.75))
+                            .child(status),
+                    ),
+            )
+            .child(
+                div()
+                    .id("sign-out")
+                    .absolute()
+                    .bottom(px(36.))
+                    .right(px(40.))
+                    .px(px(16.))
+                    .py(px(8.))
+                    .rounded_full()
+                    .bg(white(0.10))
+                    .hover(|s| s.bg(white(0.22)))
+                    .text_size(px(14.))
+                    .child("Sign Out")
+                    .on_click(
+                        cx.listener(|view, _, window, cx| view.choose(Choice::SignOut, window, cx)),
+                    ),
+            )
+    }
+}

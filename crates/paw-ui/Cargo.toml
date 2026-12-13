@@ -1,0 +1,15 @@
+[package]
+name = "paw-ui"
+description = "GPUI pieces shared by PawShell binaries: embedded assets, icon conversion."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+paw-core.workspace = true
+gpui.workspace = true
+image.workspace = true
+log.workspace = true
+dirs.workspace = true

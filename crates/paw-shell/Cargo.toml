@@ -1,0 +1,35 @@
+[package]
+name = "paw-shell"
+description = "PawShell: a minimal, cross-platform desktop shell (menu bar + dock) built on GPUI."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "pawshell"
+path = "src/main.rs"
+
+[dependencies]
+paw-core.workspace = true
+paw-x11.workspace = true
+paw-ui.workspace = true
+gpui.workspace = true
+raw-window-handle.workspace = true
+image.workspace = true
+jiff.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+async-channel.workspace = true
+futures.workspace = true
+dirs.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+paw-win32.workspace = true
+gpui_platform.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+# X11 is the primary protocol on Unix-likes; Wayland may come later via layer-shell.
+gpui_platform = { workspace = true, features = ["x11"] }

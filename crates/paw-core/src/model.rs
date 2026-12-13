@@ -1,0 +1,181 @@
+use std::fmt;
+use std::path::PathBuf;
+
+/// Which windowing system a window lives in.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum BackendKind {
+    Win32,
+    X11,
+}
+
+/// A window, unique across all backends.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct WindowId {
+    pub backend: BackendKind,
+    /// HWND on Win32, XID on X11.
+    pub raw: u64,
+}
+
+impl fmt::Display for WindowId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}:{:#x}", self.backend, self.raw)
+    }
+}
+
+/// Stable identity of an application. Windows with the same `AppId` are
+/// grouped under one dock item.
+///
+/// * Win32: `win32:` + lowercased full path of the process image.
+/// * X11: `x11:` + lowercased `WM_CLASS` class part.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct AppId(pub String);
+
+impl AppId {
+    pub fn win32_exe(path: &str) -> Self {
+        AppId(format!("win32:{}", path.to_lowercase()))
+    }
+
+    pub fn x11_class(class: &str) -> Self {
+        AppId(format!("x11:{}", class.to_lowercase()))
+    }
+}
+
+/// A top-level application window as the shell sees it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct WindowInfo {
+    pub id: WindowId,
+    pub app: AppId,
+    /// Human readable application name ("Notepad", "Firefox").
+    pub app_name: String,
+    pub title: String,
+    pub minimized: bool,
+    /// Executable that owns the window, when the backend knows it.
+    pub exe_path: Option<PathBuf>,
+}
+
+/// Everything a backend can tell the shell.
+#[derive(Clone, Debug)]
+pub enum ShellEvent {
+    /// A new window appeared, or a known one changed (title, state...).
+    WindowUpserted(WindowInfo),
+    WindowRemoved(WindowId),
+    /// The focused application window changed. `None` means focus went to
+    /// something that is not an app window (the desktop, the shell itself).
+    ActiveChanged {
+        backend: BackendKind,
+        window: Option<WindowId>,
+    },
+    /// The desktop wallpaper, colours or the platform's look (light/dark,
+    /// accent) changed; re-read them.
+    AppearanceChanged,
+    /// A status (tray / notification-area) icon appeared or changed.
+    TrayUpserted(TrayIcon),
+    TrayRemoved(u64),
+    /// Something to tell the user: shown as a banner by the shell.
+    Notification(Notification),
+}
+
+/// An icon an application put in the status area (Win32 notification
+/// area; later StatusNotifierItem / XEmbed on Unix).
+#[derive(Clone, Debug)]
+pub struct TrayIcon {
+    pub id: u64,
+    /// Survives restarts of the app and of the shell (its place in the
+    /// menu bar is remembered by it): the app's executable plus the app's
+    /// own id or GUID for the icon.
+    pub key: String,
+    /// Name of the app the icon belongs to.
+    pub app: String,
+    pub tooltip: String,
+    pub icon: Option<crate::IconData>,
+}
+
+/// A notification, the same on every platform: the shell draws the banner.
+/// Sources: Windows toasts and tray balloons; on Unix the freedesktop
+/// notification service.
+#[derive(Clone, Debug)]
+pub struct Notification {
+    /// Name of the app it comes from.
+    pub app: String,
+    pub title: String,
+    pub body: String,
+    pub icon: Option<crate::IconData>,
+    /// What a click on the banner does.
+    pub target: NotificationTarget,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotificationTarget {
+    None,
+    /// A balloon of a status icon: the click goes back to its app.
+    Tray(u64),
+    /// Start or bring up an app (a launch target, as in the dock).
+    Launch(String),
+}
+
+/// How a status icon was clicked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayClick {
+    Primary,
+    Secondary,
+    Double,
+}
+
+/// An entry of the installed-applications list (Start menu on Windows,
+/// `.desktop` files on Unix): a launchable item or a folder.
+#[derive(Clone, Debug)]
+pub struct AppEntry {
+    pub name: String,
+    /// What to open; empty for folders.
+    pub target: std::path::PathBuf,
+    pub children: Vec<AppEntry>,
+}
+
+/// Sound output: the default device's volume and the devices to choose from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioState {
+    /// 0.0 – 1.0.
+    pub volume: f32,
+    pub muted: bool,
+    pub outputs: Vec<AudioOutput>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioOutput {
+    pub id: String,
+    pub name: String,
+    pub default: bool,
+}
+
+/// What Control Center shows besides sound. `None`: not available here.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ControlsState {
+    /// Wi-Fi radio on/off.
+    pub wifi: Option<bool>,
+    pub bluetooth: Option<bool>,
+    /// Name of the network that reaches the internet (SSID, "Ethernet"...).
+    pub network: Option<String>,
+    pub now_playing: Option<NowPlaying>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NowPlaying {
+    pub title: String,
+    pub artist: String,
+    /// The app playing it.
+    pub app: String,
+    pub playing: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RadioKind {
+    WiFi,
+    Bluetooth,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaCommand {
+    PlayPause,
+    Next,
+    Previous,
+}

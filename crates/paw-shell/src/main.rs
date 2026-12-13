@@ -1,0 +1,333 @@
+//! PawShell entry point.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod about;
+mod apps;
+mod center;
+mod control;
+mod desktop;
+mod dock;
+mod drag;
+mod frost;
+mod menu;
+mod motion;
+mod notify;
+mod platform;
+mod sound;
+mod state;
+mod theme;
+
+use std::sync::Arc;
+
+use gpui::{
+    App, AppContext, Bounds, TaskExt as _, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, point, px, size,
+};
+use paw_core::config::Config;
+
+use crate::desktop::DesktopView;
+use crate::dock::DockView;
+use crate::platform::ShellRole;
+use crate::state::{Backends, ShellState};
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    paw_ui::crash::install("pawshell");
+
+    // One desktop per session. "Restart PawShell" without a supervisor
+    // spawns the new copy before the old one has exited: wait a little.
+    #[cfg(windows)]
+    let _instance = if std::env::var_os("PAWSHELL_MULTI").is_some() {
+        None
+    } else {
+        match paw_win32::instance::acquire("Shell", std::time::Duration::from_secs(10)) {
+            Some(instance) => Some(instance),
+            None => {
+                log::warn!("PawShell is already running in this session; exiting");
+                return;
+            }
+        }
+    };
+
+    // X11 is the primary protocol on Unix-likes: keep GPUI off Wayland.
+    #[cfg(not(windows))]
+    if std::env::var_os("DISPLAY").is_some() {
+        // SAFETY: single-threaded at this point.
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    }
+
+    #[allow(unused_mut)]
+    let mut config = Config::load_or_create();
+    // Development: show the keyboard item in Control Center (in memory only).
+    if std::env::var_os("PAWSHELL_DEMO_CC_ITEMS").is_some() {
+        config
+            .menubar
+            .control_center
+            .extend([desktop::KEYBOARD_KEY.into(), "tray:demo.exe#1".into()]);
+    }
+    let (events_tx, events_rx) = async_channel::unbounded();
+    let mut backends = Backends::default();
+
+    // X11 first: when it is up, the Win32 backend hides the X server's own
+    // mirror windows so X11 apps are not listed twice.
+    if config.x11_wanted() {
+        match paw_x11::start(config.x11.display.as_deref(), events_tx.clone()) {
+            Ok(backend) => backends.x11 = Some(Arc::new(backend)),
+            Err(err) => log::warn!("X11 backend unavailable: {err:#}"),
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let skip = if backends.x11.is_some() {
+            config
+                .x11
+                .server_processes
+                .iter()
+                .map(|s| s.to_lowercase())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        match paw_win32::start(events_tx.clone(), skip) {
+            Ok(backend) => backends.win32 = Some(Arc::new(backend)),
+            Err(err) => log::error!("Win32 backend failed: {err:#}"),
+        }
+        // Without Explorer, we are the notification area.
+        if !platform::companion_mode() {
+            paw_win32::tray::start(events_tx.clone());
+        }
+    }
+    platform::watch_appearance(events_tx.clone());
+    // Without the platform's shell nobody shows its notifications: we do.
+    // PAWSHELL_DEMO_TOASTS shows them next to Explorer too (development).
+    if config.menubar.notifications
+        && (!platform::companion_mode() || std::env::var_os("PAWSHELL_DEMO_TOASTS").is_some())
+    {
+        platform::watch_system_notifications(events_tx.clone());
+    }
+    drop(events_tx);
+
+    gpui_platform::application()
+        .with_assets(paw_ui::Assets)
+        // Menus come and go; the shell stays until asked to quit.
+        .with_quit_mode(gpui::QuitMode::Explicit)
+        .run(move |cx: &mut App| {
+            cx.set_global(notify::MenuBarHeight(config.menubar.height));
+            let state = cx.new(|cx| ShellState::new(config, backends, cx));
+            if std::env::var_os("PAWSHELL_DEMO_CC_ITEMS").is_some() {
+                let icon = platform::file_icon(std::path::Path::new(r"C:\Windows\notepad.exe"), 32);
+                state.update(cx, |state, cx| {
+                    state.apply(
+                        paw_core::ShellEvent::TrayUpserted(paw_core::TrayIcon {
+                            id: 999,
+                            key: "demo.exe#1".into(),
+                            app: "Notepad".into(),
+                            tooltip: "Notepad\nA demo status icon".into(),
+                            icon,
+                        }),
+                        cx,
+                    )
+                });
+            }
+
+            // Backend events -> model.
+            cx.spawn({
+                let state = state.clone();
+                async move |cx| {
+                    while let Ok(event) = events_rx.recv().await {
+                        state.update(cx, |state, cx| state.apply(event, cx));
+                    }
+                }
+            })
+            .detach();
+
+            // Warm the Apps window's list and icons in the background.
+            apps::refresh(cx);
+            // Development aid: open Apps with a query, to look at it
+            // without touching keyboard or mouse.
+            if std::env::var_os("PAWSHELL_DEMO_NOTIFY").is_some() {
+                cx.spawn(async move |cx| {
+                    for (title, body) in [
+                        ("Hello from PawShell", "Notifications look the same on every platform."),
+                        ("Second one", "A longer text, to see how two lines of the body fit into the banner and where it is cut off."),
+                    ] {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(2))
+                            .await;
+                        cx.update(|cx| {
+                            notify::show(
+                                paw_core::Notification {
+                                    app: "PawShell".into(),
+                                    title: title.into(),
+                                    body: body.into(),
+                                    icon: None,
+                                    target: paw_core::NotificationTarget::None,
+                                },
+                                cx,
+                            )
+                        });
+                    }
+                })
+                .detach();
+            }
+            if std::env::var_os("PAWSHELL_DEMO_SOUND").is_some() {
+                cx.spawn(async move |cx| {
+                    let audio = cx.background_spawn(async { platform::audio_state() }).await;
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(3))
+                        .await;
+                    if let Some(audio) = audio {
+                        cx.update(|cx| {
+                            let anchor = gpui::Bounds {
+                                origin: gpui::point(gpui::px(1000.), gpui::px(2.)),
+                                size: gpui::size(gpui::px(28.), gpui::px(24.)),
+                            };
+                            sound::toggle(anchor, audio, cx)
+                        });
+                    }
+                })
+                .detach();
+            }
+            if std::env::var_os("PAWSHELL_DEMO_ABOUT").is_some() {
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(3))
+                        .await;
+                    cx.update(about::toggle);
+                })
+                .detach();
+            }
+            if let Some(query) = std::env::var_os("PAWSHELL_DEMO_APPS") {
+                let query = query.to_string_lossy().into_owned();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(4))
+                        .await;
+                    cx.update(|cx| apps::open_with_query(query, cx));
+                })
+                .detach();
+            }
+
+            if let Err(err) = open_surfaces(state, cx) {
+                log::error!("cannot open shell surfaces: {err:#}");
+                cx.quit();
+            }
+        });
+}
+
+fn open_surfaces(state: gpui::Entity<ShellState>, cx: &mut App) -> anyhow::Result<()> {
+    let companion = platform::companion_mode();
+    if companion {
+        log::info!("another shell is running: companion mode");
+    } else {
+        watch_launcher_key(cx);
+    }
+    let primary = cx.primary_display().map(|d| d.id());
+    let immersive = state.read(cx).config.windows.immersive_shell;
+
+    // A desktop (wallpaper + menu bar) on every display.
+    for display in cx.displays() {
+        let bounds = display.bounds();
+        let is_primary = Some(display.id()) == primary;
+        let state = state.clone();
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                focus: false,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                display_id: Some(display.id()),
+                app_id: Some("pawshell".into()),
+                ..Default::default()
+            },
+            move |window, cx| {
+                let handle = platform::native_handle(window);
+                platform::apply_role(handle, ShellRole::Desktop);
+                if is_primary && !companion {
+                    platform::enter_shell_mode(handle, immersive);
+                }
+                if let Some(monitor) = platform::monitor_of(handle) {
+                    state.update(cx, |state, cx| state.add_monitor(monitor.clone(), cx));
+                    cx.new(|cx| DesktopView::new(state, window, cx).on_monitor(monitor))
+                } else {
+                    cx.new(|cx| DesktopView::new(state, window, cx))
+                }
+            },
+        )
+        .detach_and_log_err(cx);
+    }
+
+    // The dock, on the primary display.
+    let display = cx
+        .primary_display()
+        .ok_or_else(|| anyhow::anyhow!("no display"))?;
+    let screen = display.bounds();
+    let (icon, margin) = {
+        let config = &state.read(cx).config.dock;
+        (config.icon_size, config.bottom_margin)
+    };
+    // A first guess; the dock re-places its window once it knows its size.
+    let height = px(dock::pill_height(icon));
+    let width = px(icon * 4.);
+    let bounds = Bounds {
+        origin: point(
+            screen.origin.x + (screen.size.width - width) / 2.,
+            screen.origin.y + screen.size.height - height - px(margin),
+        ),
+        size: size(width, height),
+    };
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            focus: false,
+            show: true,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            display_id: Some(display.id()),
+            // Drawn glass: the system blur cannot follow the dock's rounded shape.
+            window_background: WindowBackgroundAppearance::Transparent,
+            app_id: Some("pawshell".into()),
+            ..Default::default()
+        },
+        move |window, cx| {
+            let handle = platform::native_handle(window);
+            platform::apply_role(handle, ShellRole::Dock);
+            cx.new(|cx| DockView::new(state, handle, cx))
+        },
+    )
+    .detach_and_log_err(cx);
+    Ok(())
+}
+
+thread_local! {
+    static LAUNCHER_KEY: std::cell::RefCell<Option<platform::KeyWatch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The Windows key opens the Apps window (in shell mode only: next to
+/// Explorer it belongs to Start).
+fn watch_launcher_key(cx: &mut App) {
+    let (tx, rx) = async_channel::bounded::<()>(4);
+    let watch = platform::watch_launcher_key(move || {
+        let _ = tx.try_send(());
+    });
+    if watch.is_none() {
+        log::warn!("cannot watch the launcher key");
+        return;
+    }
+    LAUNCHER_KEY.with(|k| *k.borrow_mut() = watch);
+    cx.spawn(async move |cx| {
+        while rx.recv().await.is_ok() {
+            cx.update(apps::toggle);
+        }
+    })
+    .detach();
+}

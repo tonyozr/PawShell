@@ -1,0 +1,28 @@
+[package]
+name = "paw-session"
+description = "Session chooser started by Winlogon in place of explorer.exe: PawShell, Explorer, or sign out."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "pawsession"
+path = "src/main.rs"
+
+[dependencies]
+paw-core.workspace = true
+paw-ui.workspace = true
+gpui.workspace = true
+raw-window-handle.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+paw-win32.workspace = true
+gpui_platform.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+gpui_platform = { workspace = true, features = ["x11"] }
