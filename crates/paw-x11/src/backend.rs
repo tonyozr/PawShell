@@ -601,14 +601,17 @@ impl WindowBackend for X11Backend {
             let _ = s.conn.flush();
             return;
         };
-        if pid == std::process::id() || pid == 0 {
-            return;
-        }
+        // Never ourselves. (On Windows, against an X server there, the
+        // pid is not one of ours to end.)
         #[cfg(unix)]
-        // SAFETY: plain syscall; the pid comes from the window's own claim.
-        unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        if pid != std::process::id() && pid != 0 {
+            // SAFETY: plain syscall; the pid comes from the window's own claim.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
         }
+        #[cfg(not(unix))]
+        let _ = pid;
     }
 
     fn zoom(&self, window: WindowId) {

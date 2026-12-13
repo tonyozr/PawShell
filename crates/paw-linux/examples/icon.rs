@@ -2,6 +2,12 @@
 //! `cargo run -p paw-linux --example icon -- user-trash firefox`
 //! (or the path of a `.desktop` file, or `--app <class>`).
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("freedesktop icons: run this on Linux or BSD");
+}
+
+#[cfg(unix)]
 fn main() {
     let mut args = std::env::args().skip(1).peekable();
     let size = 128;
