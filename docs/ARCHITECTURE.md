@@ -331,6 +331,105 @@ dragged out of the panel.
 - **Settings**: GNOME Settings (told it runs in GNOME, its panels for sound
   and background), else the desktop's own settings app.
 
+## Own X server (`paw-xserver`, proof of concept)
+
+Where the platform has no X server (Windows; later Wayland without
+Xwayland, macOS), PawShell can run its own, and the apps it starts find it
+through `DISPLAY`. What sets it apart: its windows are the platform's own.
+
+- **Shape.** `native::Native` is the platform's side (list top-level
+  windows bottom to top, describe one, the focus, the pointer, capture
+  pixels, act on a window); `server` speaks the X11 core protocol on top of
+  it. One thread per client; little-endian clients; no extensions.
+- **Native windows as X windows.** The root covers the virtual screen;
+  its children are the native top-level windows (the ones a taskbar
+  lists), each with an X id of its own (stable while the window lives).
+  Properties are made on request: `WM_NAME`, `_NET_WM_NAME`, `WM_CLASS`
+  (program name), `_NET_WM_PID`, `_NET_WM_STATE` (`_HIDDEN` when
+  minimized); on the root `_NET_CLIENT_LIST(_STACKING)`, `_NET_ACTIVE_WINDOW`,
+  `_NET_SUPPORTED`.
+- **Requests that act on them.** `ConfigureWindow` moves and resizes (the
+  visible frame, without Windows' invisible borders) and raises,
+  `MapWindow`/`UnmapWindow` restore and minimize (never hide),
+  `SetInputFocus` focuses, `GetImage` (ZPixmap, 24-bit true colour in
+  32-bit pixels) captures a window with `PrintWindow` (covered windows
+  come out whole) or the screen with `BitBlt`.
+- **X clients' own windows, drawn by GPUI** (`ui`). Each mapped
+  top-level becomes a GPUI window (framed, or a pop-up for
+  override-redirect), its subwindows are layers inside it. What clients
+  draw is kept per window as a list of primitives (`draw::Op`) and
+  painted by GPUI on every frame: `PolyFillRectangle` as quads,
+  `PolyLine`/`PolySegment`/`PolyRectangle`/`PolyArc` as stroked paths,
+  `FillPoly`/`PolyFillArc` as filled paths, `PolyText8`/`ImageText8` with
+  GPUI's text system, `PutImage` (ZPixmap) as textures. X windows keep
+  their contents and so does the list: it is cut whenever a primitive
+  covers the whole window (clients repaint by filling first).
+- **Drawn better than X draws, on purpose**: no pixel-exact
+  compatibility is kept. Lines, arcs and polygons are antialiased, text
+  is the platform's, and 32-bit (ARGB) windows are see-through with real
+  alpha (we report a compositor: `_NET_WM_CM_S0` has an owner). In them
+  what is drawn blends over what was drawn before, where X would replace
+  pixels; a fill over the whole window still clears it.
+- **Pixmaps and CopyArea**: a pixmap is a draw list too (shared with the
+  copies taken of it); CopyArea copies the source's list, moved and
+  clipped, keeping only what can show (scrolling a window into itself
+  stays short). From the root or a native window it copies their pixels.
+- **GC**: line width, dashes, caps, joins, arc mode, clip rectangles
+  (their bounding box), fonts; function Xor toggles: what is drawn twice
+  with it goes away (rubber bands). Tiles, stipples and other functions
+  draw as plain copy.
+- **Text**: 8-bit text is Latin-1; 16-bit text (PolyText16, ImageText16,
+  QueryTextExtents) is Unicode, whatever the font's registry.
+- **Core fonts**: any name opens; family (sans, serif, mono), weight,
+  slant and pixel size are read from the XLFD or alias and mapped to the
+  platform's fonts. `QueryFont`/`QueryTextExtents` measure with GPUI's
+  text system, so layout and drawing agree.
+- **One X pixel is one logical pixel**: on a high-density display X
+  windows come out at their 96 dpi size, with lines and text drawn sharp
+  at the real density.
+- **Input**: pointer (with the implicit grab of a press, enter/leave of
+  the deepest window), wheel as buttons 4/5, keys through a fixed US
+  keymap (`keymap`); events go to the first window up the tree that
+  selected them. Resizing by the user sends ConfigureNotify and Expose;
+  the close button sends WM_DELETE_WINDOW (or cuts the client off).
+  `SendEvent` delivers client-made events.
+- **Grabs, focus, cursors**: GrabPointer and GrabKeyboard (the grabbing
+  window's top-level is given the host's keyboard, so frameless overlays
+  and menus get keys), SetInputFocus with FocusIn/FocusOut (activating a
+  window moves the focus to it, as a window manager would), cursors from
+  the cursor font mapped to the platform's shapes.
+- **Selections and the clipboard**: selections between X clients
+  (SelectionRequest/Notify, PropertyNotify, GetProperty with delete).
+  With no X owner, CLIPBOARD and PRIMARY are answered from the host's
+  clipboard (text); an X client taking CLIPBOARD has its text copied to
+  the host's.
+- **Reading X windows back**: GetImage of an X client's window reads the
+  host window showing it (PrintWindow on Windows).
+- **Also**: BIG-REQUESTS, named colours (AllocNamedColor, LookupColor),
+  QueryColors, ListFonts (the pattern itself: any name opens),
+  WM_NORMAL_HINTS (a fixed size makes a window not resizable),
+  _NET_WM_ICON (the window's icon on the host).
+- **Unknown requests**: ignored when they have no reply; with a reply,
+  answered with BadImplementation so the client does not hang.
+- **Listening**: the first free display number, TCP on 127.0.0.1 (port
+  6000 + N); on Unix also `/tmp/.X11-unix/XN` with its lock file. No
+  authorization yet: anything on this machine may connect (and capture
+  windows, which it could do without us too).
+- **Trying it**: `cargo run -p paw-xserver` (prints `DISPLAY`), then
+  `cargo run -p paw-xserver --example xclient` with that `DISPLAY` lists
+  the windows; `move ID X Y [W H]`, `shot ID file.png`, `minimize`,
+  `restore`, `raise`, `focus`. In the shell: `[x11] server = "auto"`.
+- **An X client to show it**: `crates/paw-xserver/clients/grab.py`, a
+  screen-capture app after the old Mac OS X Grab. Selection: the screen
+  dims, the dragged rectangle stays bright. Window: the window under the
+  pointer lights up (tint, frame, a label with its title and size);
+  click to capture it, Tab for a list of windows (the one pointed at is
+  framed on the screen). Screen, and Timed Screen. Save writes a PNG to
+  ~/Pictures. Python with python-xlib only, no toolkit: core X
+  primitives, a 32-bit see-through overlay where there is a compositor
+  (ours, or a compositing desktop), else a frozen dimmed picture of the
+  screen. Runs on any X server as well as on ours.
+
 ## Platform support
 
 What each feature rests on, per platform. "—" means not there yet; the
@@ -366,6 +465,7 @@ differs is where the data comes from and how the shell talks to the system.
 | Theme's background (Settings → Themes) | read from the applied `.theme` file (`Themes\CurrentTheme`) and set, as Explorer would | not applicable (desktops set the background themselves) |
 | See-through menus, panels and dock | transparent DirectComposition windows | needs a compositing manager (picom); without one the dock is cut to its rounded shape and menus are square |
 | Pointer left the dock after an external drag | `GetCursorPos` | `QueryPointer` |
+| Own X server: native windows for X clients | Win32 top-level windows (`EnumWindows`, `PrintWindow`, `SetWindowPos`) | server runs, but no native windows yet (Wayland: foreign-toplevel protocols) |
 
 Platform-only fixes worth knowing when porting: banners must be placed
 before they are shown (Windows shows a hidden GPUI window at the default
@@ -420,13 +520,37 @@ Near term
 - [ ] Session menu: lock, sign out, restart, shut down.
 - [x] Freedesktop `.desktop` + icon theme lookup for pins on Unix.
 
-Own X server (later, decided)
-- PawShell will embed its **own minimal X server in Rust** instead of
+Own X server (started: proof of concept in `paw-xserver`)
+- PawShell embeds its **own minimal X server in Rust** instead of
   bundling VcXsrv/XWin: only the functionality real apps need, but fully
   integrated. Rootless: every X top-level window becomes a native window of
   the host (Win32 first), drawn by us; clipboard, focus, DPI and the global
   menu are shared with the host. The existing `paw-x11` client backend stays
   for Unix hosts and as a test harness for the server.
+- [x] The other direction first: the host's windows are X windows. X
+      clients see the native top-level windows as the root window's
+      children and can read them (name, class, pid, geometry, map state,
+      pixels with `GetImage`) and change them (move and resize, raise,
+      minimize and restore, focus). See *Own X server* above.
+- [x] Started by the shell when there is no X display (`x11.server`), with
+      `DISPLAY` set for the apps it starts.
+- [x] Windows X clients create, shown as GPUI windows: core drawing
+      primitives and core fonts painted by GPUI, pointer and keys as X
+      events, Expose/ConfigureNotify/Map/Unmap/Destroy, WM_DELETE_WINDOW.
+- [x] Pixmaps and CopyArea, dashes, clip rectangles, XOR, cursors,
+      grabs, focus, selections and the clipboard, ARGB windows, Unicode
+      16-bit text, GetImage of X clients' windows, BIG-REQUESTS.
+- [ ] Keymaps of the host's layout; clip masks and stipples; HiDPI (root
+      coordinates are screen pixels, X windows are drawn 1 X pixel = 1
+      logical pixel: they agree at 100 %); then MIT-SHM and RENDER.
+- [ ] Extensions clients expect: BIG-REQUESTS, XC-MISC, RANDR, XFIXES,
+      XInput 2, XKB, Composite (to read windows as pixmaps).
+- [ ] Authorization (MIT-MAGIC-COOKIE-1 and `XAUTHORITY`); WSL clients
+      (listening on the WSL network, not just this machine).
+- [ ] Native windows on Wayland without Xwayland (`ext-foreign-toplevel-list`,
+      `wlr-foreign-toplevel-management`, `ext-image-copy-capture`) and on
+      macOS (`CGWindowList`, Accessibility API to move windows,
+      ScreenCaptureKit).
 
 Widgets (later)
 - Widgets are small views placed in the menu bar's status area or on the

@@ -44,6 +44,13 @@ pub fn start(events: EventSender, skip_exes: Vec<String>) -> anyhow::Result<Win3
     std::thread::Builder::new()
         .name("paw-win32-tracker".into())
         .spawn(move || {
+            // Property stores (windows' AppUserModelIDs) want COM.
+            let _ = unsafe {
+                windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                )
+            };
             let state = Tracker {
                 events,
                 skip_exes: skip_exes.into_iter().collect(),
@@ -125,6 +132,21 @@ unsafe fn run_loop(ready: &std::sync::mpsc::Sender<Result<(), String>>) -> anyho
             let hook = SetWinEventHook(min, max, None, Some(win_event), 0, 0, flags);
             if hook.is_invalid() {
                 anyhow::bail!("SetWinEventHook({min:#x}) failed");
+            }
+            // Our own process too: the windows of X clients our X server
+            // shows (`describe` keeps only those).
+            let own = GetCurrentProcessId();
+            let hook = SetWinEventHook(
+                min,
+                max,
+                None,
+                Some(win_event),
+                own,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+            if hook.is_invalid() {
+                anyhow::bail!("SetWinEventHook({min:#x}, own process) failed");
             }
         }
 
@@ -308,6 +330,27 @@ impl Tracker {
             return None;
         }
         let pid = process::window_pid(window);
+        // X clients' windows our X server shows: in this process, or in
+        // `pawx` run on its own. Our other windows are the shell's.
+        let x11_host = pid == self.own_pid
+            || self.process(pid).is_some_and(|p| {
+                p.path
+                    .file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("pawx.exe"))
+            });
+        if x11_host && let Some(class) = x11_class(window) {
+            return Some(WindowInfo {
+                id: WindowId {
+                    backend: BackendKind::Win32,
+                    raw: window.0 as usize as u64,
+                },
+                app: AppId::x11_class(&class),
+                app_name: class,
+                title: window_title(window),
+                minimized: unsafe { IsIconic(window).as_bool() },
+                exe_path: None,
+            });
+        }
         if pid == self.own_pid {
             return None;
         }
@@ -362,6 +405,33 @@ fn top_level_windows() -> Vec<HWND> {
     let mut list = Vec::new();
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut list as *mut Vec<HWND> as isize)) };
     list
+}
+
+/// The app of a window our own X server shows for an X client: its
+/// AppUserModelID is `PawShell.X11.<class>` (the taskbar gives it a button
+/// of its own by that), its relaunch name the class as the client wrote it.
+fn x11_class(window: HWND) -> Option<String> {
+    use windows::Win32::Storage::EnhancedStorage::{
+        PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchDisplayNameResource,
+    };
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+    use windows::Win32::UI::Shell::PropertiesSystem::{
+        IPropertyStore, SHGetPropertyStoreForWindow,
+    };
+    unsafe {
+        let store = SHGetPropertyStoreForWindow::<IPropertyStore>(window).ok()?;
+        let read = |key| -> Option<String> {
+            let value = store.GetValue(key).ok()?;
+            let text = PropVariantToStringAlloc(&value).ok()?;
+            let out = text.to_string().ok();
+            CoTaskMemFree(Some(text.0 as *const _));
+            out.filter(|s| !s.is_empty())
+        };
+        let id = read(&PKEY_AppUserModel_ID)?;
+        let class = id.strip_prefix("PawShell.X11.")?.to_string();
+        Some(read(&PKEY_AppUserModel_RelaunchDisplayNameResource).unwrap_or(class))
+    }
 }
 
 fn window_title(window: HWND) -> String {
@@ -454,6 +524,10 @@ impl WindowBackend for Win32Backend {
 
     fn window_icon(&self, window: WindowId, size: u32) -> Option<IconData> {
         let h = hwnd(window.raw);
+        if x11_class(h).is_some() {
+            // An X client's: the icon it gave its window, not ours.
+            return icon::window_hicon(h);
+        }
         let host_pid = process::window_pid(h);
         let pid = process::image_path(host_pid)
             .map(|path| process::effective_pid(h, host_pid, &path))

@@ -1,0 +1,150 @@
+//! The platform's own windows, as the X server shows them: what X clients
+//! see as the root window's children.
+
+#[cfg(windows)]
+mod win32;
+
+use std::sync::Arc;
+
+/// A rectangle in the platform's screen coordinates (pixels).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Rect {
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.w as i32 && y < self.y + self.h as i32
+    }
+}
+
+/// One top-level window of the platform.
+#[derive(Clone, Debug)]
+pub struct NativeWindow {
+    /// The platform's handle (HWND, Wayland toplevel, CGWindowID...).
+    pub id: u64,
+    pub title: String,
+    /// The program, for WM_CLASS ("firefox").
+    pub app: String,
+    pub pid: u32,
+    /// Where it is on screen (its visible frame).
+    pub rect: Rect,
+    /// Minimized: unmapped for X.
+    pub minimized: bool,
+}
+
+/// What X requests do to a native window.
+#[derive(Clone, Copy, Debug)]
+pub enum Action {
+    /// Move and/or resize (screen coordinates, visible frame).
+    Configure {
+        x: Option<i32>,
+        y: Option<i32>,
+        w: Option<u32>,
+        h: Option<u32>,
+    },
+    /// To the top of the stack.
+    Raise,
+    /// MapWindow: back from minimized.
+    Show,
+    /// UnmapWindow: minimized (never hidden for good).
+    Minimize,
+    /// SetInputFocus.
+    Focus,
+}
+
+/// Access to the platform's windows. One per platform; `none()` where
+/// there is none yet (the server still runs, with an empty screen).
+pub trait Native: Send + Sync {
+    /// The whole screen area (all monitors); the X root window covers it.
+    fn screen(&self) -> Rect;
+    /// Top-level windows, bottom to top (X stacking order).
+    fn windows(&self) -> Vec<NativeWindow>;
+    fn window(&self, id: u64) -> Option<NativeWindow> {
+        self.windows().into_iter().find(|w| w.id == id)
+    }
+    /// The window with the keyboard focus.
+    fn focused(&self) -> Option<u64>;
+    /// The pointer, in screen coordinates.
+    fn pointer(&self) -> (i32, i32);
+    /// Pixels as BGRX rows (4 bytes a pixel, top to bottom), `rect` of the
+    /// screen (`window` None, screen coordinates) or of a window's visible
+    /// frame (relative to it). Areas outside come back black.
+    fn capture(&self, window: Option<u64>, rect: Rect) -> Option<Vec<u8>>;
+    fn act(&self, id: u64, action: Action);
+
+    // Our own windows (those showing X clients' windows), by the handle
+    // the host gives (a window handle; HWND on Windows).
+
+    /// Pixels of an area of one of our windows' client area.
+    fn capture_own(&self, _handle: u64, rect: Rect) -> Option<Vec<u8>> {
+        let _ = rect;
+        None
+    }
+    /// Moves one of our frameless windows (screen coordinates).
+    fn place_own(&self, _handle: u64, _x: i32, _y: i32) {}
+    /// Makes one of our windows frameless at exactly this place and size
+    /// (thin ones too: menus' edges, highlight frames).
+    fn own_popup(&self, _handle: u64, _rect: Rect) {}
+
+    /// The icon of one of our windows: (width, height, ARGB pixels), in
+    /// as many sizes as there are.
+    fn set_own_icon(&self, _handle: u64, _icons: &[(u32, u32, Vec<u32>)]) {}
+
+    /// Marks one of our windows as an X client's, of the app `class`
+    /// (WM_CLASS): the shell's dock lists it as that app, though our
+    /// process owns it.
+    fn mark_own(&self, _handle: u64, _class: &str) {}
+
+    /// The clipboard's text, if it holds some.
+    fn clipboard_text(&self) -> Option<String> {
+        None
+    }
+    fn set_clipboard_text(&self, _text: &str) {}
+}
+
+/// The windows of the platform this runs on.
+pub fn platform() -> Arc<dyn Native> {
+    #[cfg(windows)]
+    {
+        Arc::new(win32::Win32Windows)
+    }
+    #[cfg(not(windows))]
+    {
+        none()
+    }
+}
+
+/// No native windows (Wayland and macOS come later): one empty screen.
+pub fn none() -> Arc<dyn Native> {
+    Arc::new(NoWindows)
+}
+
+struct NoWindows;
+
+impl Native for NoWindows {
+    fn screen(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        }
+    }
+    fn windows(&self) -> Vec<NativeWindow> {
+        Vec::new()
+    }
+    fn focused(&self) -> Option<u64> {
+        None
+    }
+    fn pointer(&self) -> (i32, i32) {
+        (0, 0)
+    }
+    fn capture(&self, _window: Option<u64>, rect: Rect) -> Option<Vec<u8>> {
+        Some(vec![0; rect.w as usize * rect.h as usize * 4])
+    }
+    fn act(&self, _id: u64, _action: Action) {}
+}

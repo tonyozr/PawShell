@@ -162,6 +162,13 @@ trash = true
 [[dock.pinned]]
 name = "Terminal"
 command = "wt.exe"
+
+[x11]
+# PawShell's own X server (proof of concept): its windows are the
+# platform's, so X clients see, capture and move native windows. "auto"
+# starts it when there is no X display; apps started from PawShell get its
+# DISPLAY.
+server = "off"
 ```
 
 Not every feature exists on every platform yet: see *Platform support* in
@@ -174,6 +181,7 @@ Not every feature exists on every platform yet: see *Platform support* in
 | `paw-core`   | platform-independent model: windows, apps, events, backend trait, config  |
 | `paw-win32`  | Win32 backend: WinEvent hooks, icons, global menu, shell roles, shell mode |
 | `paw-x11`    | X11/EWMH backend, pure Rust; works on Unix and against X servers on Windows |
+| `paw-xserver`| own minimal X server whose windows are the platform's (proof of concept)   |
 | `paw-linux`  | freedesktop services: desktop entries, icon themes, notifications, sound, appearance, session |
 | `paw-ui`     | shared GPUI bits: embedded assets (paw animation), icon conversion        |
 | `paw-shell`  | the GPUI app: desktop + menu bar (GPUI-drawn menus), dock                 |

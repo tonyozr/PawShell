@@ -172,6 +172,10 @@ pub struct X11Config {
     /// Their native windows mirror X11 windows, so the Win32 backend skips
     /// them while the X11 backend is connected.
     pub server_processes: Vec<String>,
+    /// PawShell's own X server (proof of concept), whose windows are the
+    /// platform's: `auto` starts it when there is no X display, `on` always;
+    /// apps started from PawShell get its `DISPLAY`. Off by default.
+    pub server: Toggle,
 }
 
 impl Default for X11Config {
@@ -180,6 +184,7 @@ impl Default for X11Config {
             enabled: Toggle::Auto,
             display: None,
             server_processes: vec!["vcxsrv.exe".into(), "xwin.exe".into(), "xming.exe".into()],
+            server: Toggle::Off,
         }
     }
 }
@@ -249,6 +254,15 @@ impl Config {
         }
         std::fs::write(&path, toml::to_string_pretty(self)?)
             .with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// Whether to start PawShell's own X server (see `X11Config::server`).
+    pub fn x_server_wanted(&self) -> bool {
+        match self.x11.server {
+            Toggle::On => true,
+            Toggle::Off => false,
+            Toggle::Auto => !self.x11_wanted(),
+        }
     }
 
     pub fn x11_wanted(&self) -> bool {

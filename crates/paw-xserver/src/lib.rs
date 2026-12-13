@@ -1,0 +1,211 @@
+//! A minimal X11 server for platforms without one (Windows; later Wayland
+//! without Xwayland, macOS). Its windows are the platform's own: an X
+//! client listing the root window's children finds the native top-level
+//! windows, reads their names, classes and pixels, and moves, raises,
+//! minimizes or focuses them.
+//!
+//! Started by the shell when there is no X display; apps the shell starts
+//! then find it through `DISPLAY`. The core protocol and the extensions
+//! today's toolkits need (XKB, XInput 2, SYNC, Present): GPUI apps such as
+//! Zed run on it, here or over `ssh -X`.
+//! Windows X clients make are shown by the host: `ui` opens a GPUI window
+//! for each top-level and paints what the client drew (kept as primitives,
+//! see `draw`) with GPUI.
+
+mod atoms;
+pub mod draw;
+mod keymap;
+pub mod native;
+mod server;
+pub mod ui;
+
+pub use server::{CursorShape, HostEvent, Layer, ModState, Pointer, TopLevel};
+
+use std::io;
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use native::Native;
+
+/// A running server.
+#[derive(Clone)]
+pub struct Server {
+    shared: Arc<server::Shared>,
+    /// The display number (`:N`).
+    pub number: u16,
+    /// What `DISPLAY` should say for clients on this machine.
+    pub env: String,
+}
+
+impl Server {
+    /// Measures text the way the host draws it.
+    pub fn set_fonts(&self, fonts: Arc<dyn draw::Fonts>) {
+        self.shared.set_fonts(fonts);
+    }
+    /// What the host is told about top-level windows (one receiver).
+    pub fn host_events(&self) -> async_channel::Receiver<HostEvent> {
+        self.shared.host_events()
+    }
+    pub fn toplevel(&self, id: u32) -> Option<TopLevel> {
+        self.shared.toplevel(id)
+    }
+    /// What to paint for a top-level, bottom to top.
+    pub fn scene(&self, id: u32) -> Vec<Layer> {
+        self.shared.scene(id)
+    }
+    pub fn moved(&self, id: u32, x: i32, y: i32) {
+        self.shared.moved(id, x, y)
+    }
+    pub fn resized(&self, id: u32, width: u32, height: u32) {
+        self.shared.resized(id, width, height)
+    }
+    /// The host's close button; true when the window may go now.
+    pub fn close_requested(&self, id: u32) -> bool {
+        self.shared.close_requested(id)
+    }
+    pub fn pointer(&self, id: u32, input: Pointer, x: i32, y: i32, mods: ModState) {
+        self.shared.pointer(id, input, x, y, mods)
+    }
+    /// A key by the host's name for it ("a", "enter", "left"...).
+    /// The pointer's shape over a top-level.
+    pub fn cursor(&self, id: u32) -> CursorShape {
+        self.shared.cursor(id)
+    }
+
+    /// The host's handle (HWND on Windows) of the window showing a
+    /// top-level: GetImage reads it, ConfigureWindow moves it.
+    pub fn set_handle(&self, id: u32, handle: u64) {
+        self.shared.set_handle(id, handle);
+    }
+
+    /// The host activated a top-level (or it lost that).
+    pub fn activated(&self, id: u32, active: bool) {
+        self.shared.activated(id, active);
+    }
+
+    pub fn key(&self, id: u32, name: &str, press: bool, mods: ModState) {
+        self.shared.key(id, name, press, mods)
+    }
+}
+
+/// The highest display number tried.
+const LAST_DISPLAY: u16 = 63;
+
+/// Starts serving on the first free display number (TCP on this machine
+/// only, port 6000 + N; on Unix also the usual socket in /tmp/.X11-unix).
+/// Clients are served on threads of their own.
+pub fn start(native: Arc<dyn Native>) -> anyhow::Result<Server> {
+    let shared = Arc::new(server::Shared::new(native));
+    for number in 0..=LAST_DISPLAY {
+        #[cfg(unix)]
+        let Some(unix) = unix_socket(number) else {
+            continue;
+        };
+        let Ok(tcp) = TcpListener::bind(("127.0.0.1", 6000 + number)) else {
+            continue;
+        };
+        let clients = Arc::new(AtomicU32::new(1));
+        {
+            let (shared, clients) = (shared.clone(), clients.clone());
+            std::thread::Builder::new()
+                .name(format!("paw-x:{number}"))
+                .spawn(move || {
+                    for stream in tcp.incoming().flatten() {
+                        let _ = stream.set_nodelay(true);
+                        let (Ok(writer), Ok(closer)) = (stream.try_clone(), stream.try_clone())
+                        else {
+                            continue;
+                        };
+                        let close = move || {
+                            let _ = closer.shutdown(std::net::Shutdown::Both);
+                        };
+                        spawn_client(
+                            Box::new(stream),
+                            Box::new(writer),
+                            Box::new(close),
+                            &shared,
+                            &clients,
+                        );
+                    }
+                })?;
+        }
+        #[cfg(unix)]
+        {
+            let (shared, clients) = (shared.clone(), clients.clone());
+            std::thread::Builder::new()
+                .name(format!("paw-x:{number}-unix"))
+                .spawn(move || {
+                    for stream in unix.incoming().flatten() {
+                        let (Ok(writer), Ok(closer)) = (stream.try_clone(), stream.try_clone())
+                        else {
+                            continue;
+                        };
+                        let close = move || {
+                            let _ = closer.shutdown(std::net::Shutdown::Both);
+                        };
+                        spawn_client(
+                            Box::new(stream),
+                            Box::new(writer),
+                            Box::new(close),
+                            &shared,
+                            &clients,
+                        );
+                    }
+                })?;
+        }
+        let env = if cfg!(unix) {
+            format!(":{number}")
+        } else {
+            format!("127.0.0.1:{number}")
+        };
+        log::info!("X server on display {env}");
+        return Ok(Server {
+            shared,
+            number,
+            env,
+        });
+    }
+    anyhow::bail!("no free X display number up to :{LAST_DISPLAY}")
+}
+
+fn spawn_client(
+    reader: Box<dyn io::Read + Send>,
+    writer: Box<dyn io::Write + Send>,
+    close: Box<dyn Fn() + Send + Sync>,
+    shared: &Arc<server::Shared>,
+    clients: &AtomicU32,
+) {
+    let client = clients.fetch_add(1, Ordering::Relaxed);
+    let shared = shared.clone();
+    let _ = std::thread::Builder::new()
+        .name(format!("paw-x-client-{client}"))
+        .spawn(move || {
+            log::debug!("X client {client} connected");
+            if let Err(err) = server::serve(reader, writer, close, &shared, client) {
+                log::debug!("X client {client}: {err}");
+            }
+            log::debug!("X client {client} gone");
+        });
+}
+
+/// `/tmp/.X11-unix/XN`, when no other server has display N (its lock file
+/// or socket). The lock file is ours while we run.
+#[cfg(unix)]
+fn unix_socket(number: u16) -> Option<std::os::unix::net::UnixListener> {
+    use std::path::Path;
+    let lock = format!("/tmp/.X{number}-lock");
+    let socket = format!("/tmp/.X11-unix/X{number}");
+    if Path::new(&lock).exists() || Path::new(&socket).exists() {
+        return None;
+    }
+    let _ = std::fs::create_dir_all("/tmp/.X11-unix");
+    std::fs::write(&lock, format!("{:>10}\n", std::process::id())).ok()?;
+    match std::os::unix::net::UnixListener::bind(&socket) {
+        Ok(listener) => Some(listener),
+        Err(_) => {
+            let _ = std::fs::remove_file(&lock);
+            None
+        }
+    }
+}

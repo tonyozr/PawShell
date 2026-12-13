@@ -1,0 +1,655 @@
+//! Win32 top-level windows for X clients: the windows a taskbar would list.
+
+use std::ffi::c_void;
+
+use windows::Win32::Foundation::WPARAM;
+use windows::Win32::Foundation::{
+    CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, ClientToScreen, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HDC, HGDIOBJ,
+    ReleaseDC, SRCCOPY, SelectObject,
+};
+use windows::Win32::Graphics::Gdi::{CreateBitmap, HBITMAP};
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    SetClipboardData,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateIconIndirect, DestroyIcon, HICON, ICON_BIG, ICON_SMALL, ICONINFO, SM_CXICON, SM_CXSMICON,
+    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETICON,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetCursorPos,
+    GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP,
+    IsIconic, IsWindow, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOWPLACEMENT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+};
+use windows::core::{BOOL, PWSTR};
+
+use super::{Action, Native, NativeWindow, Rect};
+
+/// PrintWindow: draw DirectComposition/DirectX content too.
+const PW_RENDERFULLCONTENT: u32 = 2;
+/// PrintWindow: the client area only.
+const PW_CLIENTONLY: u32 = 1;
+
+pub(super) struct Win32Windows;
+
+/// The start of the AppUserModelID of X clients' windows (then their
+/// WM_CLASS); PawShell's dock reads it as the taskbar does.
+const X11_APP_PREFIX: &str = "PawShell.X11.";
+
+fn hwnd(id: u64) -> HWND {
+    HWND(id as usize as *mut c_void)
+}
+
+fn id_of(window: HWND) -> u64 {
+    window.0 as usize as u64
+}
+
+fn rect_of(r: RECT) -> Rect {
+    Rect {
+        x: r.left,
+        y: r.top,
+        w: (r.right - r.left).max(0) as u32,
+        h: (r.bottom - r.top).max(0) as u32,
+    }
+}
+
+/// The window's full rectangle and its visible frame (without the
+/// invisible resize borders of Windows 10 and later).
+fn bounds(window: HWND) -> Option<(RECT, RECT)> {
+    let mut full = RECT::default();
+    unsafe { GetWindowRect(window, &mut full) }.ok()?;
+    let mut visible = RECT::default();
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut visible as *mut RECT as *mut c_void,
+            size_of::<RECT>() as u32,
+        )
+    };
+    if ok.is_err() || visible.right <= visible.left {
+        visible = full;
+    }
+    Some((full, visible))
+}
+
+/// The taskbar's rules: visible, unowned, not a tool window, not cloaked.
+fn is_app_window(window: HWND) -> bool {
+    unsafe {
+        if !IsWindowVisible(window).as_bool() || GetAncestor(window, GA_ROOT) != window {
+            return false;
+        }
+        let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32);
+        let app_window = ex.contains(WS_EX_APPWINDOW);
+        if (ex.contains(WS_EX_TOOLWINDOW) || ex.contains(WS_EX_NOACTIVATE)) && !app_window {
+            return false;
+        }
+        let owner = GetWindow(window, GW_OWNER).unwrap_or_default();
+        if !owner.is_invalid() && !app_window {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+        );
+        cloaked == 0 && GetWindowTextLengthW(window) > 0
+    }
+}
+
+fn title(window: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(window, &mut buf) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+/// The program's file name without `.exe`.
+fn app_name(pid: u32) -> String {
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return String::new();
+    };
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    };
+    let _ = unsafe { CloseHandle(process) };
+    if ok.is_err() {
+        return String::new();
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    let file = path.rsplit(['\\', '/']).next().unwrap_or_default();
+    file.strip_suffix(".exe")
+        .or_else(|| file.strip_suffix(".EXE"))
+        .unwrap_or(file)
+        .to_string()
+}
+
+fn describe(window: HWND) -> Option<NativeWindow> {
+    let minimized = unsafe { IsIconic(window) }.as_bool();
+    let rect = if minimized {
+        // Parked far off screen: the place it comes back to instead.
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetWindowPlacement(window, &mut placement) }.ok()?;
+        rect_of(placement.rcNormalPosition)
+    } else {
+        rect_of(bounds(window)?.1)
+    };
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    // Our own windows (those of X clients among them) are not native ones.
+    if pid == std::process::id() {
+        return None;
+    }
+    Some(NativeWindow {
+        id: id_of(window),
+        title: title(window),
+        app: app_name(pid),
+        pid,
+        rect,
+        minimized,
+    })
+}
+
+unsafe extern "system" fn collect(window: HWND, list: LPARAM) -> BOOL {
+    let list = unsafe { &mut *(list.0 as *mut Vec<HWND>) };
+    if is_app_window(window) {
+        list.push(window);
+    }
+    BOOL(1)
+}
+
+/// A 32-bit top-down DIB selected into a memory DC; freed on drop.
+struct Canvas {
+    dc: HDC,
+    bitmap: HGDIOBJ,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    w: u32,
+    h: u32,
+}
+
+impl Canvas {
+    fn new(w: u32, h: u32) -> Option<Canvas> {
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+            else {
+                let _ = DeleteDC(dc);
+                return None;
+            };
+            let old = SelectObject(dc, bitmap.into());
+            Some(Canvas {
+                dc,
+                bitmap: bitmap.into(),
+                old,
+                bits: bits as *mut u8,
+                w,
+                h,
+            })
+        }
+    }
+
+    /// `rect` of the canvas (may stick out: black there), as BGRX rows.
+    fn crop(&self, rect: Rect) -> Vec<u8> {
+        let _ = unsafe { GdiFlush() };
+        let mut out = vec![0u8; rect.w as usize * rect.h as usize * 4];
+        // SAFETY: the DIB holds w*h 32-bit pixels while the canvas lives.
+        let src =
+            unsafe { std::slice::from_raw_parts(self.bits, self.w as usize * self.h as usize * 4) };
+        for row in 0..rect.h as i32 {
+            let sy = rect.y + row;
+            if sy < 0 || sy >= self.h as i32 {
+                continue;
+            }
+            let x0 = rect.x.max(0);
+            let x1 = (rect.x + rect.w as i32).min(self.w as i32);
+            if x1 <= x0 {
+                continue;
+            }
+            let from = (sy as usize * self.w as usize + x0 as usize) * 4;
+            let to = (row as usize * rect.w as usize + (x0 - rect.x) as usize) * 4;
+            let n = (x1 - x0) as usize * 4;
+            out[to..to + n].copy_from_slice(&src[from..from + n]);
+        }
+        out
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bitmap);
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+/// An icon from ARGB pixels (alpha as given).
+fn make_icon(w: u32, h: u32, argb: &[u32]) -> Option<HICON> {
+    let canvas = Canvas::new(w, h)?;
+    // The canvas is BGRA rows, top to bottom: ARGB little-endian is that.
+    unsafe {
+        std::ptr::copy_nonoverlapping(argb.as_ptr(), canvas.bits as *mut u32, argb.len());
+    }
+    let mask = unsafe { CreateBitmap(w as i32, h as i32, 1, 1, None) };
+    let info = ICONINFO {
+        fIcon: true.into(),
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask,
+        hbmColor: HBITMAP(canvas.bitmap.0),
+    };
+    let icon = unsafe { CreateIconIndirect(&info) }.ok();
+    let _ = unsafe { DeleteObject(HGDIOBJ(mask.0)) };
+    icon
+}
+
+impl Native for Win32Windows {
+    fn screen(&self) -> Rect {
+        unsafe {
+            Rect {
+                x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+                y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+                w: GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as u32,
+                h: GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as u32,
+            }
+        }
+    }
+
+    fn windows(&self) -> Vec<NativeWindow> {
+        let mut list: Vec<HWND> = Vec::new();
+        let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut list as *mut _ as isize)) };
+        // EnumWindows goes top to bottom; X stacks bottom to top.
+        list.into_iter().rev().filter_map(describe).collect()
+    }
+
+    fn window(&self, id: u64) -> Option<NativeWindow> {
+        let window = hwnd(id);
+        if !unsafe { IsWindow(Some(window)) }.as_bool() || !is_app_window(window) {
+            return None;
+        }
+        describe(window)
+    }
+
+    fn focused(&self) -> Option<u64> {
+        let window = unsafe { GetForegroundWindow() };
+        (!window.is_invalid()).then(|| id_of(window))
+    }
+
+    fn pointer(&self) -> (i32, i32) {
+        let mut p = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut p) };
+        (p.x, p.y)
+    }
+
+    fn capture(&self, window: Option<u64>, rect: Rect) -> Option<Vec<u8>> {
+        match window {
+            None => {
+                let canvas = Canvas::new(rect.w, rect.h)?;
+                unsafe {
+                    let screen = GetDC(None);
+                    let ok = BitBlt(
+                        canvas.dc,
+                        0,
+                        0,
+                        rect.w as i32,
+                        rect.h as i32,
+                        Some(screen),
+                        rect.x,
+                        rect.y,
+                        SRCCOPY | CAPTUREBLT,
+                    );
+                    ReleaseDC(None, screen);
+                    ok.ok()?;
+                }
+                Some(canvas.crop(Rect { x: 0, y: 0, ..rect }))
+            }
+            Some(id) => {
+                let window = hwnd(id);
+                let (full, visible) = bounds(window)?;
+                let full_rect = rect_of(full);
+                let canvas = Canvas::new(full_rect.w, full_rect.h)?;
+                // Drawn by the window itself: covered windows come out whole.
+                if !unsafe {
+                    PrintWindow(window, canvas.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT))
+                }
+                .as_bool()
+                {
+                    return None;
+                }
+                Some(canvas.crop(Rect {
+                    x: visible.left - full.left + rect.x,
+                    y: visible.top - full.top + rect.y,
+                    ..rect
+                }))
+            }
+        }
+    }
+
+    fn capture_own(&self, handle: u64, rect: Rect) -> Option<Vec<u8>> {
+        let window = hwnd(handle);
+        let mut client = RECT::default();
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(window, &mut client) }
+            .ok()?;
+        let canvas = Canvas::new(client.right.max(1) as u32, client.bottom.max(1) as u32)?;
+        let flags = PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT | PW_CLIENTONLY);
+        if !unsafe { PrintWindow(window, canvas.dc, flags) }.as_bool() {
+            return None;
+        }
+        Some(canvas.crop(rect))
+    }
+
+    fn place_own(&self, handle: u64, x: i32, y: i32) {
+        let window = hwnd(handle);
+        // Frameless: the window is its client area.
+        let mut origin = POINT::default();
+        let _ = unsafe { ClientToScreen(window, &mut origin) };
+        let Some((full, _)) = bounds(window) else {
+            return;
+        };
+        let (dx, dy) = (origin.x - full.left, origin.y - full.top);
+        let _ = unsafe {
+            SetWindowPos(
+                window,
+                None,
+                x - dx,
+                y - dy,
+                0,
+                0,
+                // Not waiting for the window's thread.
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            )
+        };
+    }
+
+    fn own_popup(&self, handle: u64, rect: Rect) {
+        let window = hwnd(handle);
+        unsafe {
+            // A plain popup: no frame, so no smallest size either.
+            let style = GetWindowLongPtrW(window, GWL_STYLE) as u32;
+            let popup = (style & WS_VISIBLE.0) | WS_POPUP.0;
+            SetWindowLongPtrW(window, GWL_STYLE, popup as isize);
+            let _ = SetWindowPos(
+                window,
+                None,
+                rect.x,
+                rect.y,
+                rect.w as i32,
+                rect.h as i32,
+                SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            );
+        }
+    }
+
+    fn set_own_icon(&self, handle: u64, icons: &[(u32, u32, Vec<u32>)]) {
+        let window = hwnd(handle);
+        // The size nearest each slot: small (title bar), big (Alt+Tab).
+        let small = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32;
+        let big = unsafe { GetSystemMetrics(SM_CXICON) }.max(32) as u32;
+        for (slot, want) in [(ICON_SMALL, small), (ICON_BIG, big)] {
+            let Some((w, h, pixels)) = icons
+                .iter()
+                .filter(|(w, h, p)| *w > 0 && *h > 0 && p.len() == (*w * *h) as usize)
+                .min_by_key(|(w, ..)| (*w as i64 - want as i64).abs() * 2 + (*w < want) as i64)
+            else {
+                return;
+            };
+            let Some(icon) = make_icon(*w, *h, pixels) else {
+                continue;
+            };
+            let mut old = 0usize;
+            let sent = unsafe {
+                SendMessageTimeoutW(
+                    window,
+                    WM_SETICON,
+                    WPARAM(slot as usize),
+                    LPARAM(icon.0 as isize),
+                    SMTO_ABORTIFHUNG,
+                    500,
+                    Some(&mut old),
+                )
+            };
+            if sent.0 != 0 && old != 0 {
+                let _ = unsafe { DestroyIcon(HICON(old as *mut c_void)) };
+            }
+        }
+    }
+
+    fn mark_own(&self, handle: u64, class: &str) {
+        use windows::Win32::Storage::EnhancedStorage::{
+            PKEY_AppUserModel_ID, PKEY_AppUserModel_PreventPinning,
+            PKEY_AppUserModel_RelaunchDisplayNameResource,
+        };
+        use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemAlloc};
+        use windows::Win32::System::Variant::{VT_BOOL, VT_LPWSTR};
+        use windows::Win32::UI::Accessibility::NotifyWinEvent;
+        use windows::Win32::UI::Shell::PropertiesSystem::{
+            IPropertyStore, SHGetPropertyStoreForWindow,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CHILDID_SELF, EVENT_OBJECT_NAMECHANGE, OBJID_WINDOW,
+        };
+        let window = hwnd(handle);
+        // An app of its own for the taskbar (and the shell's dock): its
+        // own button, with the icon the window has.
+        let id: String = class
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(100)
+            .collect();
+        // A PROPVARIANT owns its string (CoTaskMem; PropVariantClear frees it).
+        let text = |text: &str| -> Option<PROPVARIANT> {
+            let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            let mut value = PROPVARIANT::default();
+            unsafe {
+                let buffer = CoTaskMemAlloc(wide.len() * 2) as *mut u16;
+                if buffer.is_null() {
+                    return None;
+                }
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), buffer, wide.len());
+                let inner = &mut *value.Anonymous.Anonymous;
+                inner.vt = VT_LPWSTR;
+                inner.Anonymous.pwszVal = windows::core::PWSTR(buffer);
+            }
+            Some(value)
+        };
+        let mut yes = PROPVARIANT::default();
+        unsafe {
+            let inner = &mut *yes.Anonymous.Anonymous;
+            inner.vt = VT_BOOL;
+            inner.Anonymous.boolVal = windows::Win32::Foundation::VARIANT_TRUE;
+        }
+        unsafe {
+            // Client threads have no COM yet; the UI thread has it already.
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(window) else {
+                return;
+            };
+            let values = [
+                // Nothing to relaunch it with: not pinnable.
+                (PKEY_AppUserModel_PreventPinning, Some(yes)),
+                (PKEY_AppUserModel_RelaunchDisplayNameResource, text(class)),
+                (PKEY_AppUserModel_ID, text(&format!("{X11_APP_PREFIX}{id}"))),
+            ];
+            for (key, value) in values {
+                if let Some(mut value) = value {
+                    if let Err(err) = store.SetValue(&key, &value) {
+                        log::debug!("window property: {err}");
+                    }
+                    let _ = PropVariantClear(&mut value);
+                }
+            }
+            let _ = store.Commit();
+            // The shell's tracker looks at the window again.
+            NotifyWinEvent(
+                EVENT_OBJECT_NAMECHANGE,
+                window,
+                OBJID_WINDOW.0,
+                CHILDID_SELF as i32,
+            );
+        }
+    }
+
+    fn clipboard_text(&self) -> Option<String> {
+        unsafe {
+            IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).ok()?;
+            OpenClipboard(None).ok()?;
+            let text = (|| {
+                let data = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
+                let memory = HGLOBAL(data.0);
+                let p = GlobalLock(memory) as *const u16;
+                if p.is_null() {
+                    return None;
+                }
+                let mut len = 0;
+                while *p.add(len) != 0 {
+                    len += 1;
+                }
+                let text = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+                let _ = GlobalUnlock(memory);
+                Some(text)
+            })();
+            let _ = CloseClipboard();
+            text
+        }
+    }
+
+    fn set_clipboard_text(&self, text: &str) {
+        let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            if OpenClipboard(None).is_err() {
+                return;
+            }
+            let _ = EmptyClipboard();
+            if let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
+                let p = GlobalLock(memory) as *mut u16;
+                if !p.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+                    let _ = GlobalUnlock(memory);
+                    // The clipboard owns it now, unless it refused.
+                    if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(memory.0))).is_err() {
+                        let _ = GlobalFree(Some(memory));
+                    }
+                } else {
+                    let _ = GlobalFree(Some(memory));
+                }
+            }
+            let _ = CloseClipboard();
+        }
+    }
+
+    fn act(&self, id: u64, action: Action) {
+        let window = hwnd(id);
+        if !unsafe { IsWindow(Some(window)) }.as_bool() {
+            return;
+        }
+        unsafe {
+            match action {
+                Action::Configure { x, y, w, h } => {
+                    let Some((full, visible)) = bounds(window) else {
+                        return;
+                    };
+                    // The visible frame goes where asked; the invisible
+                    // borders around it follow.
+                    let (left, top) = (visible.left - full.left, visible.top - full.top);
+                    let (right, bottom) =
+                        (full.right - visible.right, full.bottom - visible.bottom);
+                    let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                    if x.is_none() && y.is_none() {
+                        flags |= SWP_NOMOVE;
+                    }
+                    if w.is_none() && h.is_none() {
+                        flags |= SWP_NOSIZE;
+                    }
+                    let vw = w.map_or(visible.right - visible.left, |w| w as i32);
+                    let vh = h.map_or(visible.bottom - visible.top, |h| h as i32);
+                    let _ = SetWindowPos(
+                        window,
+                        None,
+                        x.unwrap_or(visible.left) - left,
+                        y.unwrap_or(visible.top) - top,
+                        vw + left + right,
+                        vh + top + bottom,
+                        flags,
+                    );
+                }
+                Action::Raise => {
+                    let _ = SetWindowPos(
+                        window,
+                        Some(HWND_TOP),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                Action::Show => {
+                    if IsIconic(window).as_bool() {
+                        let _ = ShowWindow(window, SW_RESTORE);
+                    }
+                }
+                Action::Minimize => {
+                    let _ = ShowWindow(window, SW_MINIMIZE);
+                }
+                Action::Focus => {
+                    let _ = SetForegroundWindow(window);
+                }
+            }
+        }
+    }
+}

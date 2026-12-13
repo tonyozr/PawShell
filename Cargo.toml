@@ -16,6 +16,7 @@ paw-win32 = { path = "crates/paw-win32" }
 paw-x11 = { path = "crates/paw-x11" }
 paw-linux = { path = "crates/paw-linux" }
 paw-ui = { path = "crates/paw-ui" }
+paw-xserver = { path = "crates/paw-xserver" }
 
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
@@ -36,6 +37,7 @@ async-channel = "2"
 windows = "0.62"
 windows-core = "0.62"
 x11rb = "0.13.1"
+x11rb-protocol = "0.13.1"
 libc = "0.2"
 
 [profile.dev.package."*"]

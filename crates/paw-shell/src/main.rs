@@ -72,9 +72,26 @@ fn main() {
     let (events_tx, events_rx) = async_channel::unbounded();
     let mut backends = Backends::default();
 
+    // Decided before our own X server sets DISPLAY: the X11 backend is for
+    // a display that was there already.
+    let x11_wanted = config.x11_wanted();
+    let mut x_server = None;
+    if config.x_server_wanted() {
+        match paw_xserver::start(paw_xserver::native::platform()) {
+            Ok(server) => {
+                // Apps started from here find it. SAFETY: nothing reads the
+                // environment concurrently this early (the server's threads
+                // do not).
+                unsafe { std::env::set_var("DISPLAY", &server.env) };
+                x_server = Some(server);
+            }
+            Err(err) => log::warn!("X server not started: {err:#}"),
+        }
+    }
+
     // X11 first: when it is up, the Win32 backend hides the X server's own
     // mirror windows so X11 apps are not listed twice.
-    if config.x11_wanted() {
+    if x11_wanted {
         match paw_x11::start(
             config.x11.display.as_deref(),
             events_tx.clone(),
@@ -123,6 +140,10 @@ fn main() {
         .with_quit_mode(gpui::QuitMode::Explicit)
         .run(move |cx: &mut App| {
             cx.set_global(notify::MenuBarHeight(config.menubar.height));
+            // X clients' windows, drawn by GPUI.
+            if let Some(server) = x_server {
+                paw_xserver::ui::attach(server, cx);
+            }
             let state = cx.new(|cx| ShellState::new(config, backends, cx));
             if std::env::var_os("PAWSHELL_DEMO_CC_ITEMS").is_some() {
                 let icon = platform::file_icon(std::path::Path::new(r"C:\Windows\notepad.exe"), 32);

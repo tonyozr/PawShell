@@ -1,0 +1,50 @@
+[package]
+name = "paw-xserver"
+description = "A minimal X11 server whose windows are the platform's own: X clients see, capture and move native windows."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+default-run = "pawx"
+
+[dependencies]
+async-channel.workspace = true
+gpui.workspace = true
+image.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+raw-window-handle.workspace = true
+# Wire formats of the extensions modern clients need (XKB, XInput 2, SYNC,
+# Present): replies and events built from these match what clients parse.
+x11rb-protocol = { workspace = true, features = ["xkb", "xinput", "sync", "present"] }
+
+[target.'cfg(windows)'.dependencies]
+gpui_platform.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_EnhancedStorage",
+    "Win32_Storage_Xps",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(not(windows))'.dependencies]
+# Wayland without Xwayland is where this server is wanted there.
+gpui_platform = { workspace = true, features = ["x11", "wayland"] }
+
+[dev-dependencies]
+x11rb = { workspace = true, features = ["xkb", "xinput", "sync", "present", "dri3"] }
