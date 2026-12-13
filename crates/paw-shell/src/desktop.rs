@@ -242,10 +242,8 @@ impl DesktopView {
         if let Some((_, menu)) = self.open_menu.take() {
             menu.close(cx);
         }
+        // With no app active it is the Desktop's menu (and the paw's).
         let ctx = AppMenus::of(&self.state, cx);
-        if ctx.active.is_none() {
-            return;
-        }
         let items = ctx.as_one_menu();
         let origin = window.bounds().origin;
         let (runner, loader, finder) = (ctx.clone(), ctx.clone(), ctx.clone());
@@ -535,6 +533,12 @@ const APP_HIDE: u64 = 1;
 const APP_QUIT: u64 = 2;
 const APP_HIDE_OTHERS: u64 = 3;
 const APP_SHOW_ALL: u64 = 4;
+/// The Desktop's own menu (no app active).
+const DESKTOP_HIDE_ALL: u64 = 20;
+const DESKTOP_BACKGROUND: u64 = 21;
+/// Shown in bold when no app is active: the desktop is (the Finder's place
+/// on the Mac).
+const DESKTOP_NAME: &str = "Desktop";
 const APP_SHOW_IN_FOLDER: u64 = 5;
 const WINDOW_MINIMIZE: u64 = 1;
 const WINDOW_ZOOM: u64 = 2;
@@ -580,7 +584,10 @@ impl AppMenus {
             state: state.clone(),
             active,
             backend,
-            name: s.active_app_name().unwrap_or_default().to_string(),
+            name: s
+                .active_app_name()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| DESKTOP_NAME.into()),
             titles: s.menu_titles.clone(),
             extras,
             windows,
@@ -600,7 +607,13 @@ impl AppMenus {
                 .icon(paw_core::MenuIcon::Paw),
             MenuItem::submenu(self.name.clone(), tagged(self.app_menu(), FOUND_APP_MENU)),
         ];
-        for (title, kind) in bar_titles(&self.titles) {
+        // The Desktop has only its own menu.
+        let titles = if self.active.is_some() {
+            bar_titles(&self.titles)
+        } else {
+            Vec::new()
+        };
+        for (title, kind) in titles {
             let item = match kind {
                 Title::Window => MenuItem::submenu(
                     title.to_string(),
@@ -695,6 +708,14 @@ impl AppMenus {
     /// The menu under the app's name: what its taskbar button offers (jump
     /// list), hiding, quitting.
     fn app_menu(&self) -> Vec<MenuItem> {
+        if self.active.is_none() {
+            return vec![
+                MenuItem::command("Show All Windows", APP_SHOW_ALL),
+                MenuItem::command("Hide All Windows", DESKTOP_HIDE_ALL),
+                MenuItem::separator(),
+                MenuItem::command("Change Desktop Background…", DESKTOP_BACKGROUND),
+            ];
+        }
         let name = &self.name;
         let mut items = Vec::new();
         let extras = &self.extras;
@@ -768,7 +789,11 @@ impl AppMenus {
             (Some(id), Some(backend)) if !self.titles.is_empty() => backend.menu_search(id),
             _ => Vec::new(),
         };
-        let bar = bar_titles(&self.titles);
+        let bar = if self.active.is_some() {
+            bar_titles(&self.titles)
+        } else {
+            Vec::new()
+        };
         let mut ours = vec![(self.name.clone(), FOUND_APP_MENU, self.app_menu())];
         if bar.iter().any(|(_, t)| *t == Title::Window) {
             ours.push(("Window".into(), FOUND_WINDOW_MENU, self.window_menu()));
@@ -835,6 +860,23 @@ impl AppMenus {
         // above 32 bits: they go to the app whatever the menu.
         if command > u32::MAX as u64 {
             return self.to_app(command);
+        }
+        if self.active.is_none() && title == Title::App(usize::MAX) {
+            let s = self.state.read(cx);
+            match command {
+                APP_SHOW_ALL => {
+                    for w in s.minimized_windows() {
+                        if let Some(b) = s.backends.get(w.backend) {
+                            b.activate(w);
+                        }
+                    }
+                }
+                // With no app active, "other apps" are all of them.
+                DESKTOP_HIDE_ALL => s.minimize_windows(&s.other_apps_windows()),
+                DESKTOP_BACKGROUND => platform::open_background_settings(),
+                _ => {}
+            }
+            return;
         }
         let (Some(id), Some(backend)) = (self.active, self.backend.clone()) else {
             return;
@@ -998,8 +1040,13 @@ impl Render for DesktopView {
                 false,
             ));
 
-        if let Some(name) = state.active_app_name() {
-            bar = bar.child(menu_item(SLOT_APP, name.into_any_element(), true));
+        // No app active: the Desktop's own menu, as the Finder's on the Mac.
+        let desktop = state.active_app_name().is_none();
+        let name = state
+            .active_app_name()
+            .unwrap_or_else(|| DESKTOP_NAME.into());
+        bar = bar.child(menu_item(SLOT_APP, name.into_any_element(), true));
+        if !desktop {
             for (i, (title, _)) in bar_titles(&state.menu_titles).into_iter().enumerate() {
                 bar = bar.child(menu_item(
                     FIRST_TITLE_SLOT + i,
@@ -1285,6 +1332,8 @@ impl Render for DesktopView {
             .bg(rgb(state.wallpaper_for(self.monitor.as_deref()).0.color))
             // A click on the wallpaper (or empty menu bar) dismisses menus;
             // a right click shows the focused app's menu there.
+            // Never takes the focus from the app: the desktop shows as
+            // active only when nothing else is (see the tracker).
             .on_mouse_down(MouseButton::Left, |_, _, cx| menu::close_all(cx))
             .on_mouse_down(
                 MouseButton::Right,

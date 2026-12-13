@@ -68,11 +68,15 @@ unsafe fn method<T: Copy>(object: *mut c_void, index: usize) -> T {
 /// When it fails at startup, the immersive shell ends the process on
 /// purpose (twinui's critical failure handler; Explorer is then simply
 /// restarted). So a marker file in `state_dir` is written before starting
-/// and removed once it has run for a while: found at the next start, it
+/// and removed once it has run for a while (five minutes): found at the next start, it
 /// means the last attempt took the process down, and the immersive shell
 /// is skipped until a newer PawShell is installed. What the system's
 /// components report goes to `immersive-debug.log` there, written as it
 /// comes so that it survives such an end.
+/// How long the immersive shell must run without ending the process
+/// before it is started again next time.
+const IMMERSIVE_TRUSTED_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
+
 pub fn start(state_dir: std::path::PathBuf) {
     let marker = state_dir.join("immersive-starting");
     if let Ok(meta) = std::fs::metadata(&marker) {
@@ -119,16 +123,26 @@ pub fn start(state_dir: std::path::PathBuf) {
                 .map(|_| "yes".to_string())
                 .unwrap_or_else(|e| e.to_string())
             );
-            // Survived its start: no reason to skip it next time.
-            std::thread::sleep(std::time::Duration::from_secs(10));
-            drop(capture);
-            let _ = std::fs::remove_file(&marker);
-            match result {
+            match &result {
                 Ok(()) => log::info!("immersive shell started in {:?}", started.elapsed()),
-                Err(err) => {
-                    log::error!("immersive shell: {err:#}");
-                    return;
-                }
+                Err(err) => log::error!("immersive shell: {err:#}"),
+            }
+            // Its components can still end the process well after the
+            // start (a fail-fast in twinui about a minute later has been
+            // seen, at every start): only after a quiet while is it trusted
+            // for the next start. The marker and the debug capture stay
+            // until then, on a thread of their own (this one must pump).
+            std::thread::Builder::new()
+                .name("paw-immersive-watch".into())
+                .spawn(move || {
+                    std::thread::sleep(IMMERSIVE_TRUSTED_AFTER);
+                    drop(capture);
+                    let _ = std::fs::remove_file(&marker);
+                    log::info!("immersive shell stable for {IMMERSIVE_TRUSTED_AFTER:?}");
+                })
+                .ok();
+            if result.is_err() {
+                return;
             }
             // The thread that started it keeps pumping messages.
             let mut msg = MSG::default();
@@ -283,6 +297,9 @@ unsafe extern "system" fn taskman_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
 /// OutputDebugString raises DBG_PRINTEXCEPTION_(WIDE_)C, which a vectored
 /// handler sees first, debugger or not.
 struct DebugCapture(*mut c_void);
+
+// The handle of a process-wide vectored handler: removable from any thread.
+unsafe impl Send for DebugCapture {}
 
 static CAPTURED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const DBG_PRINTEXCEPTION_C: i32 = 0x4001_0006;

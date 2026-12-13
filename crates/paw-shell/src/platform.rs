@@ -522,6 +522,22 @@ pub fn open_sound_settings() {
     launch("ms-settings:sound", &[]);
 }
 
+/// Opens the system's desktop background settings.
+pub fn open_background_settings() {
+    #[cfg(windows)]
+    run_detached("paw-settings", || {
+        if let Err(err) = paw_win32::system::launch("ms-settings:personalization-background", &[]) {
+            log::info!("{err:#}; opening the Control Panel instead");
+            let _ = paw_win32::system::launch(
+                "control.exe",
+                &["/name".into(), "Microsoft.Personalization".into()],
+            );
+        }
+    });
+    #[cfg(not(windows))]
+    open_system_settings();
+}
+
 /// Opens the system settings. On Windows the Settings app is a UWP app,
 /// which cannot start while Explorer is not the shell: then the Control
 /// Panel opens instead.

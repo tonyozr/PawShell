@@ -195,6 +195,16 @@ unsafe extern "system" fn win_event(
             t.set_active(window);
         }
         EVENT_OBJECT_DESTROY => t.remove(window),
+        EVENT_SYSTEM_MINIMIZESTART => {
+            t.refresh(window);
+            // The active window went down: whatever is in front now (often
+            // nothing, or the desktop) is active.
+            if t.active
+                .is_some_and(|id| id.raw == window.0 as isize as u64)
+            {
+                t.set_active(unsafe { GetForegroundWindow() });
+            }
+        }
         _ => t.refresh(window),
     });
 }
@@ -255,6 +265,21 @@ impl Tracker {
     }
 
     fn set_active(&mut self, foreground: HWND) {
+        // The desktop in front (our shell window, or nothing at all, or a
+        // minimized window): no app is active, as when the Finder is.
+        let desktop = foreground.0.is_null()
+            || foreground == unsafe { GetShellWindow() }
+            || unsafe { IsIconic(foreground) }.as_bool();
+        if desktop {
+            if self.active.is_some() {
+                self.active = None;
+                self.send(ShellEvent::ActiveChanged {
+                    backend: BackendKind::Win32,
+                    window: None,
+                });
+            }
+            return;
+        }
         let mut candidate = foreground;
         if !self.windows.contains_key(&(candidate.0 as isize)) {
             candidate = unsafe { GetAncestor(foreground, GA_ROOTOWNER) };
