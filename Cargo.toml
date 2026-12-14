@@ -18,6 +18,7 @@ paw-linux = { path = "crates/paw-linux" }
 paw-ui = { path = "crates/paw-ui" }
 paw-xserver = { path = "crates/paw-xserver" }
 
+getrandom = "0.3"
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
 raw-window-handle = "0.6"

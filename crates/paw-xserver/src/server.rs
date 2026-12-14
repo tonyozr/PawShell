@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use crate::atoms::Atoms;
+use crate::auth;
 
 use crate::draw::{self, Bitmap, FontMetrics, FontSpec, Fonts, Op, Pen, Pixel};
 use crate::keymap;
@@ -705,6 +706,7 @@ pub(crate) struct Shared {
     fonts: OnceLock<Arc<dyn Fonts>>,
     bitmaps: AtomicU64,
     started: Instant,
+    cookie: [u8; auth::COOKIE_LEN],
 }
 
 /// Events to send once the state lock is let go: (client, event).
@@ -715,7 +717,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    pub(crate) fn new(native: Arc<dyn Native>) -> Shared {
+    pub(crate) fn new(native: Arc<dyn Native>, cookie: [u8; auth::COOKIE_LEN]) -> Shared {
         Shared {
             native,
             state: Mutex::new(State::default()),
@@ -725,6 +727,7 @@ impl Shared {
             fonts: OnceLock::new(),
             bitmaps: AtomicU64::new(1),
             started: Instant::now(),
+            cookie,
         }
     }
 
@@ -1930,9 +1933,22 @@ fn disconnect(shared: &Shared, client: u32) {
     }
 }
 
+/// The setup reply that says no.
+fn refuse(writer: &mut dyn Write, reason: &[u8]) -> io::Result<bool> {
+    let mut out = Out::default();
+    out.u8(0)
+        .u8(reason.len() as u8)
+        .u16(11)
+        .u16(0)
+        .u16((pad4(reason.len()) / 4) as u16)
+        .bytes(reason)
+        .pad();
+    writer.write_all(&out.0)?;
+    Ok(false)
+}
+
 /// The connection setup: little-endian clients only (every platform we run
-/// on); authorization is not checked (the server listens on this machine
-/// only).
+/// on); the client must present the server's MIT-MAGIC-COOKIE-1.
 fn setup(
     reader: &mut dyn Read,
     writer: &mut dyn Write,
@@ -1946,17 +1962,13 @@ fn setup(
     let mut auth = vec![0u8; pad4(name_len) + pad4(data_len)];
     reader.read_exact(&mut auth)?;
     if head[0] != b'l' {
-        let reason = b"PawShell's X server speaks little-endian only";
-        let mut out = Out::default();
-        out.u8(0)
-            .u8(reason.len() as u8)
-            .u16(11)
-            .u16(0)
-            .u16((pad4(reason.len()) / 4) as u16)
-            .bytes(reason)
-            .pad();
-        writer.write_all(&out.0)?;
-        return Ok(false);
+        return refuse(writer, b"PawShell's X server speaks little-endian only");
+    }
+    let name = &auth[..name_len];
+    let data = &auth[pad4(name_len)..pad4(name_len) + data_len];
+    if !auth::accepts(&shared.cookie, name, data) {
+        log::debug!("X client {client} refused: bad or missing authorization");
+        return refuse(writer, b"Authorization required: MIT-MAGIC-COOKIE-1");
     }
     let screen = shared.native.screen();
     let vendor = b"PawShell";
