@@ -43,12 +43,37 @@ use windows::core::{BOOL, PWSTR};
 
 use super::{Action, Native, NativeWindow, Rect};
 
+/// Popups (override-redirect windows) are clicked without being activated.
+unsafe extern "system" fn no_activate(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{MA_NOACTIVATE, WM_MOUSEACTIVATE};
+    if message == WM_MOUSEACTIVATE {
+        return windows::Win32::Foundation::LRESULT(MA_NOACTIVATE as isize);
+    }
+    unsafe { windows::Win32::UI::Shell::DefSubclassProc(window, message, wparam, lparam) }
+}
+
 /// PrintWindow: draw DirectComposition/DirectX content too.
 const PW_RENDERFULLCONTENT: u32 = 2;
 /// PrintWindow: the client area only.
 const PW_CLIENTONLY: u32 = 1;
 
 pub(super) struct Win32Windows;
+
+/// What to call an X app: its class, or of a reverse-DNS one (Flatpak
+/// style, `dev.zed.Zed`) the last part.
+fn x11_app_name(class: &str) -> &str {
+    match class.rsplit_once('.') {
+        Some((_, last)) if !last.is_empty() && !class.contains(' ') => last,
+        _ => class,
+    }
+}
 
 /// The start of the AppUserModelID of X clients' windows (then their
 /// WM_CLASS); PawShell's dock reads it as the taskbar does.
@@ -416,6 +441,12 @@ impl Native for Win32Windows {
             let style = GetWindowLongPtrW(window, GWL_STYLE) as u32;
             let popup = (style & WS_VISIBLE.0) | WS_POPUP.0;
             SetWindowLongPtrW(window, GWL_STYLE, popup as isize);
+            // Never the active window: a menu clicked so took the focus
+            // from its own window, and Chrome closed it. GPUI answers
+            // WM_MOUSEACTIVATE with "activate", so that is answered first.
+            let ex = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+            SetWindowLongPtrW(window, GWL_EXSTYLE, (ex | WS_EX_NOACTIVATE.0) as isize);
+            let _ = windows::Win32::UI::Shell::SetWindowSubclass(window, Some(no_activate), 1, 0);
             let _ = SetWindowPos(
                 window,
                 None,
@@ -522,7 +553,10 @@ impl Native for Win32Windows {
             let values = [
                 // Nothing to relaunch it with: not pinnable.
                 (PKEY_AppUserModel_PreventPinning, Some(yes)),
-                (PKEY_AppUserModel_RelaunchDisplayNameResource, text(class)),
+                (
+                    PKEY_AppUserModel_RelaunchDisplayNameResource,
+                    text(x11_app_name(class)),
+                ),
                 (PKEY_AppUserModel_ID, text(&format!("{X11_APP_PREFIX}{id}"))),
             ];
             for (key, value) in values {
@@ -651,5 +685,16 @@ impl Native for Win32Windows {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    #[test]
+    fn app_names() {
+        assert_eq!(super::x11_app_name("dev.zed.Zed"), "Zed");
+        assert_eq!(super::x11_app_name("org.gnome.TextEditor"), "TextEditor");
+        assert_eq!(super::x11_app_name("Grab"), "Grab");
+        assert_eq!(super::x11_app_name("Firefox"), "Firefox");
     }
 }

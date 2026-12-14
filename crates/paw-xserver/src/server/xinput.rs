@@ -71,28 +71,52 @@ pub(super) fn request(ctx: &mut Ctx, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             let window = r.u32();
             let count = r.u16();
             r.skip(2);
-            let mut mask = 0u32;
-            let mut replace = false;
+            // Each device's mask replaces only that device's: GPUI selects
+            // pointer events for all master devices, then hierarchy
+            // changes for all devices.
+            let mut masks = Vec::new();
             for _ in 0..count {
-                let (_device, len) = (r.u16(), r.u16());
-                replace = true;
+                let (device, len) = (r.u16(), r.u16());
+                let mut mask = 0u32;
                 for i in 0..len {
                     let m = r.u32();
                     if i == 0 {
-                        mask |= m;
+                        mask = m;
                     }
                 }
+                masks.push((device, mask));
             }
+            log::debug!(
+                "XISelectEvents client {} window {window:#x}: {masks:x?}",
+                ctx.client
+            );
             let mut state = ctx.shared.state();
             if let Some(w) = state.windows.get_mut(&window) {
-                if replace {
+                let selected = w.xi_masks.entry(ctx.client).or_default();
+                for (device, mask) in masks {
                     if mask == 0 {
-                        w.xi_masks.remove(&ctx.client);
+                        selected.remove(&device);
                     } else {
-                        w.xi_masks.insert(ctx.client, mask);
+                        selected.insert(device, mask);
                     }
                 }
-            } else if window != ROOT {
+                if selected.is_empty() {
+                    w.xi_masks.remove(&ctx.client);
+                }
+            } else if window == ROOT {
+                // The root: raw motion (xeyes), see `Shared::poll_pointer`.
+                let selected = state.root_xi.entry(ctx.client).or_default();
+                for (device, mask) in masks {
+                    if mask == 0 {
+                        selected.remove(&device);
+                    } else {
+                        selected.insert(device, mask);
+                    }
+                }
+                if selected.is_empty() {
+                    state.root_xi.remove(&ctx.client);
+                }
+            } else {
                 return ctx.error(super::BAD_WINDOW, window, XINPUT, minor);
             }
             None
@@ -156,10 +180,58 @@ pub(super) fn request(ctx: &mut Ctx, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             Some(reply(seq, 0, b.0))
         }
         // XIGrabDevice: granted (core grabs carry the pointer here).
+        // XIGrabDevice: the pointer's events go to the window (as its mask
+        // says); the keyboard's keys.
         51 => {
+            let window = r.u32();
+            let (_time, _cursor) = (r.u32(), r.u32());
+            let device = r.u16();
+            let (_mode, _paired_mode) = (r.u8(), r.u8());
+            let owner_events = r.u8() != 0;
+            r.skip(1);
+            let len = r.u16();
+            let mut mask = 0u32;
+            for i in 0..len {
+                let m = r.u32();
+                if i == 0 {
+                    mask = m;
+                }
+            }
+            let mut state = ctx.shared.state();
+            if !state.viewable(window) {
+                // GrabNotViewable
+                let mut b = Out::default();
+                b.u8(3);
+                return Some(reply(seq, 0, b.0));
+            }
+            if device != MASTER_KEYBOARD {
+                state.xi_device_grab = Some((window, ctx.client, mask, owner_events));
+                state.xi_grab = None;
+            }
+            if device == MASTER_KEYBOARD || device <= 1 {
+                state.keyboard_grab = Some((window, ctx.client));
+            }
             let mut b = Out::default();
             b.u8(0);
             Some(reply(seq, 0, b.0))
+        }
+        // XIUngrabDevice
+        52 => {
+            let (_time, device) = (r.u32(), r.u16());
+            let mut state = ctx.shared.state();
+            if device != MASTER_KEYBOARD
+                && state
+                    .xi_device_grab
+                    .is_some_and(|(_, c, ..)| c == ctx.client)
+            {
+                state.xi_device_grab = None;
+            }
+            if (device == MASTER_KEYBOARD || device <= 1)
+                && state.keyboard_grab.is_some_and(|(_, c)| c == ctx.client)
+            {
+                state.keyboard_grab = None;
+            }
+            None
         }
         // XIPassiveGrabDevice: no modifiers failed.
         54 => Some(reply(seq, 0, vec![0; 24])),
@@ -170,21 +242,19 @@ pub(super) fn request(ctx: &mut Ctx, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
         // XIGetSelectedEvents: the client's mask on the window.
         60 => {
             let window = r.u32();
-            let mask = ctx
+            let mut masks: Vec<(u16, u32)> = ctx
                 .shared
                 .state()
                 .windows
                 .get(&window)
                 .and_then(|w| w.xi_masks.get(&ctx.client))
-                .copied();
+                .map(|m| m.iter().map(|(&d, &m)| (d, m)).collect())
+                .unwrap_or_default();
+            masks.sort();
             let mut b = Out::default();
-            match mask {
-                Some(m) => {
-                    b.u16(1).zeros(22).u16(MASTER_POINTER).u16(1).u32(m);
-                }
-                None => {
-                    b.zeros(24);
-                }
+            b.u16(masks.len() as u16).zeros(22);
+            for (device, mask) in masks {
+                b.u16(device).u16(1).u32(mask);
             }
             Some(reply(seq, 0, b.0))
         }
@@ -224,9 +294,51 @@ pub(super) fn target(state: &State, path: &[u32], event: u16) -> Option<(u32, u3
         let w = state.windows.get(&id)?;
         w.xi_masks
             .iter()
-            .find(|(_, m)| *m & (1 << event) != 0)
+            .find(|(_, m)| union(m) & (1 << event) != 0)
             .map(|(&client, _)| (id, client))
     })
+}
+
+/// What a client selected on a window, for our only (master) devices:
+/// all its masks apply.
+fn union(masks: &std::collections::HashMap<u16, u32>) -> u32 {
+    masks.values().fold(0, |a, m| a | m)
+}
+
+const RAW_MOTION: u16 = 17;
+
+/// The clients that selected raw motion on the root.
+pub(super) fn raw_listeners(state: &State) -> Vec<u32> {
+    state
+        .root_xi
+        .iter()
+        .filter(|(_, m)| union(m) & (1 << RAW_MOTION) != 0)
+        .map(|(&c, _)| c)
+        .collect()
+}
+
+/// RawMotion of the master pointer: x and y moved by `delta`.
+pub(super) fn raw_motion(time: u32, delta: (i32, i32)) -> Vec<u8> {
+    let fp = |v: i32| wire::Fp3232 {
+        integral: v,
+        frac: 0,
+    };
+    let e = wire::RawMotionEvent {
+        response_type: super::GENERIC_EVENT,
+        extension: XINPUT,
+        sequence: 0,
+        length: 0,
+        event_type: RAW_MOTION,
+        deviceid: MASTER_POINTER,
+        time,
+        detail: 0,
+        sourceid: MASTER_POINTER,
+        flags: 0u32.into(),
+        valuator_mask: vec![0b11],
+        axisvalues: vec![fp(delta.0), fp(delta.1)],
+        axisvalues_raw: vec![fp(delta.0), fp(delta.1)],
+    };
+    sized(0, e.serialize())
 }
 
 /// Whether `client` selected `event` on `window`.
@@ -235,7 +347,7 @@ pub(super) fn selected(state: &State, window: u32, client: u32, event: u16) -> b
         .windows
         .get(&window)
         .and_then(|w| w.xi_masks.get(&client))
-        .is_some_and(|m| m & (1 << event) != 0)
+        .is_some_and(|m| union(m) & (1 << event) != 0)
 }
 
 /// The clients that selected `event` on `window` itself.
@@ -243,7 +355,7 @@ pub(super) fn listeners(state: &State, window: u32, event: u16) -> Vec<u32> {
     state.windows.get(&window).map_or(Vec::new(), |w| {
         w.xi_masks
             .iter()
-            .filter(|(_, m)| *m & (1 << event) != 0)
+            .filter(|(_, m)| union(m) & (1 << event) != 0)
             .map(|(&c, _)| c)
             .collect()
     })
@@ -299,7 +411,8 @@ pub(super) fn device_event(event: u16, detail: u32, window: u32, child: u32, at:
 }
 
 /// Enter or Leave.
-pub(super) fn crossing_event(event: u16, window: u32, at: &At) -> Vec<u8> {
+/// `focus`: the window is the focus window or inside it.
+pub(super) fn crossing_event(event: u16, window: u32, focus: bool, at: &At) -> Vec<u8> {
     let e = wire::EnterEvent {
         response_type: super::GENERIC_EVENT,
         extension: XINPUT,
@@ -319,7 +432,7 @@ pub(super) fn crossing_event(event: u16, window: u32, at: &At) -> Vec<u8> {
         event_x: at.local.0 << 16,
         event_y: at.local.1 << 16,
         same_screen: true,
-        focus: true,
+        focus,
         mods: mods(at.mods),
         group: group(at.group),
         buttons: vec![buttons(at.buttons)],
@@ -354,7 +467,7 @@ mod tests {
         assert_eq!((e.event_x >> 16, e.event_y >> 16), (20, 10));
         assert_eq!(e.valuator_mask, vec![3]);
         assert_eq!(e.button_mask, vec![0b10]);
-        let bytes = crossing_event(LEAVE, 0x20_0001, &at);
+        let bytes = crossing_event(LEAVE, 0x20_0001, true, &at);
         let (e, rest) = wire::EnterEvent::try_parse(&bytes).expect("parses");
         assert!(rest.is_empty());
         assert_eq!(e.buttons, vec![0b10]);

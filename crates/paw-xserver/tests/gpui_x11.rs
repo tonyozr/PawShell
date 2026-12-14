@@ -204,6 +204,53 @@ fn a_gpui_window() {
     .unwrap()
     .check()
     .unwrap();
+    // Then, as GPUI does, hierarchy changes for all devices: a second
+    // selection, for another device, that must not undo the first.
+    conn.xinput_xi_select_events(
+        window,
+        &[xinput::EventMask {
+            deviceid: 0,
+            mask: vec![xinput::XIEventMask::HIERARCHY | xinput::XIEventMask::DEVICE_CHANGED],
+        }],
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    let selected = conn
+        .xinput_xi_get_selected_events(window)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let devices: Vec<u16> = selected.masks.iter().map(|m| m.deviceid).collect();
+    assert_eq!(devices, [0, 1]);
+
+    // GPUI's refresh loop: started only once the window's screen
+    // resources and CRTC give a mode (else it draws one frame, ever).
+    use x11rb::protocol::randr::ConnectionExt as _;
+    let version = conn.randr_query_version(1, 6).unwrap().reply().unwrap();
+    assert_eq!((version.major_version, version.minor_version), (1, 5));
+    let monitors = conn
+        .randr_get_monitors(root, true)
+        .unwrap()
+        .reply()
+        .unwrap();
+    assert_eq!(
+        monitors.monitors[0].width_in_millimeters, 0,
+        "scale stays 1"
+    );
+    let resources = conn
+        .randr_get_screen_resources_current(window)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let crtc = conn
+        .randr_get_crtc_info(resources.crtcs[0], x11rb::CURRENT_TIME)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let mode = resources.modes.iter().find(|m| m.id == crtc.mode).unwrap();
+    let hz = mode.dot_clock as f64 / (mode.htotal as f64 * mode.vtotal as f64);
+    assert_eq!(hz, 60.0);
 
     // Mesa's software swapchain: Present, then the frame by PutImage.
     conn.present_query_version(1, 4).unwrap().reply().unwrap();
@@ -309,4 +356,37 @@ fn a_gpui_window() {
             "key 38 group 1"
         ]
     );
+
+    // GPUI's cursors: x11rb, from the resources' theme ("core": from the
+    // cursor font, with a shape index for a glyph, the font then closed).
+    let resources = x11rb::resource_manager::new_from_default(&conn).unwrap();
+    let cursors = x11rb::cursor::Handle::new(&conn, 0, &resources)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let load = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| cursors.load_cursor(&conn, name).unwrap())
+            .find(|&c| c != x11rb::NONE)
+            .expect("a cursor")
+    };
+    for (names, shape) in [
+        (&["text", "xterm"][..], paw_xserver::CursorShape::IBeam),
+        (
+            &["pointer", "hand", "hand2"][..],
+            paw_xserver::CursorShape::Hand,
+        ),
+        (&["left_ptr"][..], paw_xserver::CursorShape::Arrow),
+    ] {
+        let cursor = load(names);
+        conn.change_window_attributes(
+            window,
+            &xproto::ChangeWindowAttributesAux::new().cursor(cursor),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        assert_eq!(server.cursor(window), shape, "{names:?}");
+    }
 }

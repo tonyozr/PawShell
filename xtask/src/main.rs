@@ -133,6 +133,7 @@ fn install(root: &Path, rest: &[String]) -> anyhow::Result<()> {
                 .with_context(|| format!("cannot copy to {}", to.display()))?;
         }
     }
+    set_manifest(&dir.join("pawshell.exe"))?;
     println!("Installed to {}.", dir.display());
 
     if session {
@@ -189,6 +190,45 @@ fn clear_old_copies(dir: &Path) {
             }
         }
     }
+}
+
+/// PawShell's manifest (resources/windows/paw.manifest): GPUI's, which
+/// `gpui_platform` always embeds, with `maxversiontested` added. Without it
+/// Windows' XAML-based shell components hosted in pawshell.exe (the
+/// immersive shell's snap layouts flyout, for one) fail, and twinui then
+/// ends the process.
+#[cfg(windows)]
+const MANIFEST: &[u8] = include_bytes!("../../resources/windows/paw.manifest");
+
+/// Replaces an executable's manifest (resource 1, as GPUI's is embedded).
+#[cfg(windows)]
+fn set_manifest(exe: &Path) -> anyhow::Result<()> {
+    use windows::Win32::System::LibraryLoader::{
+        BeginUpdateResourceW, EndUpdateResourceW, UpdateResourceW,
+    };
+    use windows::core::{HSTRING, PCWSTR};
+    const RT_MANIFEST: u16 = 24;
+    const ENGLISH_US: u16 = 0x0409;
+    let path = HSTRING::from(exe.as_os_str());
+    unsafe {
+        let update = BeginUpdateResourceW(&path, false)
+            .with_context(|| format!("cannot open {} to update", exe.display()))?;
+        // MAKEINTRESOURCE: the type and the name as small integers.
+        let put = UpdateResourceW(
+            update,
+            PCWSTR(std::ptr::without_provenance(RT_MANIFEST as usize)),
+            PCWSTR(std::ptr::without_provenance(1)),
+            ENGLISH_US,
+            Some(MANIFEST.as_ptr() as *const _),
+            MANIFEST.len() as u32,
+        );
+        if let Err(err) = put {
+            let _ = EndUpdateResourceW(update, true);
+            return Err(err).context("cannot replace the manifest");
+        }
+        EndUpdateResourceW(update, false).context("cannot write the manifest")?;
+    }
+    Ok(())
 }
 
 /// A free name to move a file in use to: `pawshell.exe.old-1`, ...

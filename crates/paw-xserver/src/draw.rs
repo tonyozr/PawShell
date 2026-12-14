@@ -223,7 +223,257 @@ pub enum Op {
     Xor(Box<Op>),
 }
 
+/// Ids of images cut from others (apart from the server's own).
+static CROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 62);
+
+/// An area: x, y, width, height.
+pub type Area = (i32, i32, u32, u32);
+
+fn intersect(a: Area, b: Area) -> Option<Area> {
+    let (x0, y0) = (a.0.max(b.0), a.1.max(b.1));
+    let x1 = (a.0 + a.2 as i32).min(b.0 + b.2 as i32);
+    let y1 = (a.1 + a.3 as i32).min(b.1 + b.3 as i32);
+    (x1 > x0 && y1 > y0).then(|| (x0, y0, (x1 - x0) as u32, (y1 - y0) as u32))
+}
+
+/// What a draw list shows inside `area`, flat: copies opened up into what
+/// they copied (moved), nested clips into one, and what falls outside left
+/// out. A copy of a copy otherwise held the copy before it, and so on: a
+/// terminal scrolled a thousand lines drew all thousand every frame.
+pub fn flatten(ops: &[Op], area: Area) -> Vec<Op> {
+    let mut out = Vec::new();
+    for op in ops {
+        op.flatten_into((0, 0), area, &mut out);
+    }
+    hide_covered(&mut out);
+    out
+}
+
+/// Drops what something drawn later hides entirely.
+pub fn hide_covered(ops: &mut Vec<Op>) {
+    // The opaque areas drawn after each op (none inside another).
+    let mut covers: Vec<Area> = Vec::new();
+    let mut keep = vec![true; ops.len()];
+    for (i, op) in ops.iter().enumerate().rev() {
+        if let Some((x0, y0, x1, y1)) = op.bounds()
+            && covers
+                .iter()
+                .any(|c| x0 >= c.0 && y0 >= c.1 && x1 <= c.0 + c.2 as i32 && y1 <= c.1 + c.3 as i32)
+        {
+            keep[i] = false;
+            continue;
+        }
+        let opaque = op.hiding_area();
+        let inside = |a: &Area, b: &Area| {
+            a.0 >= b.0
+                && a.1 >= b.1
+                && a.0 + a.2 as i32 <= b.0 + b.2 as i32
+                && a.1 + a.3 as i32 <= b.1 + b.3 as i32
+        };
+        if let Some(area) = opaque
+            && !covers.iter().any(|c| inside(&area, c))
+        {
+            covers.retain(|c| !inside(c, &area));
+            covers.push(area);
+            if covers.len() > 256 {
+                covers.sort_by_key(|c| std::cmp::Reverse(c.2 as u64 * c.3 as u64));
+                covers.truncate(128);
+            }
+        }
+    }
+    let mut keep = keep.into_iter();
+    ops.retain(|_| keep.next().unwrap_or(true));
+}
+
 impl Op {
+    fn flatten_into(&self, (dx, dy): (i32, i32), clip: Area, out: &mut Vec<Op>) {
+        match self {
+            Op::Copy {
+                background,
+                ops,
+                from,
+                to,
+                size,
+            } => {
+                let dest = (to.0 + dx, to.1 + dy, size.0, size.1);
+                let Some(clip) = intersect(clip, dest) else {
+                    return;
+                };
+                if let Some(bg) = background.filter(|bg| bg >> 24 != 0) {
+                    let (x, y, w, h) = clip;
+                    out.push(Op::Fill {
+                        x,
+                        y,
+                        w,
+                        h,
+                        color: bg,
+                    });
+                }
+                let moved = (dx + to.0 - from.0, dy + to.1 - from.1);
+                for op in ops.iter() {
+                    op.flatten_into(moved, clip, out);
+                }
+            }
+            Op::Clipped { clip: own, ops } => {
+                let own = (own.0 + dx, own.1 + dy, own.2, own.3);
+                let Some(clip) = intersect(clip, own) else {
+                    return;
+                };
+                for op in ops {
+                    op.flatten_into((dx, dy), clip, out);
+                }
+            }
+            Op::Image { x, y, bitmap } => {
+                // Only what shows of it, when that is much less: a copy
+                // keeps it, and the drawable's picture goes on changing.
+                let (x, y) = (x + dx, y + dy);
+                let Some(part) = intersect(clip, (x, y, bitmap.width, bitmap.height)) else {
+                    return;
+                };
+                if part.2 as u64 * part.3 as u64 * 2 > bitmap.width as u64 * bitmap.height as u64 {
+                    out.push(Op::Clipped {
+                        clip: part,
+                        ops: vec![Op::Image {
+                            x,
+                            y,
+                            bitmap: bitmap.clone(),
+                        }],
+                    });
+                    return;
+                }
+                let (stride, row) = (bitmap.width as usize * 4, part.2 as usize * 4);
+                let mut bgra = Vec::with_capacity(row * part.3 as usize);
+                for i in 0..part.3 as usize {
+                    let at =
+                        (part.1 - y) as usize * stride + i * stride + (part.0 - x) as usize * 4;
+                    bgra.extend_from_slice(&bitmap.bgra[at..at + row]);
+                }
+                out.push(Op::Image {
+                    x: part.0,
+                    y: part.1,
+                    bitmap: Arc::new(Bitmap {
+                        id: CROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                        width: part.2,
+                        height: part.3,
+                        bgra,
+                    }),
+                });
+            }
+            _ => {
+                let op = self.shifted(dx, dy);
+                if let Some((x0, y0, x1, y1)) = op.bounds() {
+                    let (cx1, cy1) = (clip.0 + clip.2 as i32, clip.1 + clip.3 as i32);
+                    if x1 <= clip.0 || y1 <= clip.1 || x0 >= cx1 || y0 >= cy1 {
+                        return;
+                    }
+                    if x0 >= clip.0 && y0 >= clip.1 && x1 <= cx1 && y1 <= cy1 {
+                        out.push(op);
+                        return;
+                    }
+                }
+                out.push(Op::Clipped {
+                    clip,
+                    ops: vec![op],
+                });
+            }
+        }
+    }
+
+    /// The same, moved by (dx, dy).
+    pub fn shifted(&self, dx: i32, dy: i32) -> Op {
+        let fx = |points: &[(f32, f32)]| {
+            points
+                .iter()
+                .map(|&(x, y)| (x + dx as f32, y + dy as f32))
+                .collect()
+        };
+        match self {
+            Op::Fill { x, y, w, h, color } => Op::Fill {
+                x: x + dx,
+                y: y + dy,
+                w: *w,
+                h: *h,
+                color: *color,
+            },
+            Op::Stroke { points, pen } => Op::Stroke {
+                points: fx(points),
+                pen: pen.clone(),
+            },
+            Op::Polygon { points, color } => Op::Polygon {
+                points: fx(points),
+                color: *color,
+            },
+            Op::Text {
+                x,
+                y,
+                text,
+                font,
+                color,
+                background,
+            } => Op::Text {
+                x: x + dx,
+                y: y + dy,
+                text: text.clone(),
+                font: *font,
+                color: *color,
+                background: background.map(|(c, bx, by, bw, bh)| (c, bx + dx, by + dy, bw, bh)),
+            },
+            Op::Image { x, y, bitmap } => Op::Image {
+                x: x + dx,
+                y: y + dy,
+                bitmap: bitmap.clone(),
+            },
+            Op::Clipped { clip, ops } => Op::Clipped {
+                clip: (clip.0 + dx, clip.1 + dy, clip.2, clip.3),
+                ops: ops.iter().map(|o| o.shifted(dx, dy)).collect(),
+            },
+            Op::Copy {
+                background,
+                ops,
+                from,
+                to,
+                size,
+            } => Op::Copy {
+                background: *background,
+                ops: ops.clone(),
+                from: *from,
+                to: (to.0 + dx, to.1 + dy),
+                size: *size,
+            },
+            Op::Xor(op) => Op::Xor(Box::new(op.shifted(dx, dy))),
+        }
+    }
+
+    /// Where it hides what was drawn before: its opaque area, through its
+    /// clip.
+    pub fn hiding_area(&self) -> Option<Area> {
+        match self {
+            Op::Clipped { clip, ops } if ops.len() == 1 => {
+                ops[0].opaque_area().and_then(|a| intersect(a, *clip))
+            }
+            op => op.opaque_area(),
+        }
+    }
+
+    /// Where it sets every pixel, opaquely: what was drawn there before
+    /// it no longer shows.
+    pub fn opaque_area(&self) -> Option<Area> {
+        match self {
+            Op::Fill { x, y, w, h, color } if color >> 24 == 0xff => Some((*x, *y, *w, *h)),
+            Op::Copy {
+                background: Some(bg),
+                to,
+                size,
+                ..
+            } if bg >> 24 == 0xff => Some((to.0, to.1, size.0, size.1)),
+            Op::Text {
+                background: Some((bg, x, y, w, h)),
+                ..
+            } if bg >> 24 == 0xff => Some((*x, *y, *w, *h)),
+            _ => None,
+        }
+    }
+
     /// The area it may touch (x0, y0, x1, y1); None when not known.
     pub fn bounds(&self) -> Option<(i32, i32, i32, i32)> {
         let of_points = |points: &[(f32, f32)], grow: f32| {
@@ -245,6 +495,11 @@ impl Op {
             Op::Fill { x, y, w, h, .. } => rect(*x, *y, *w, *h),
             Op::Stroke { points, pen } => of_points(points, pen.width + 1.),
             Op::Polygon { points, .. } => of_points(points, 1.),
+            // ImageText: its box (the glyphs are drawn in it).
+            Op::Text {
+                background: Some((_, bx, by, bw, bh)),
+                ..
+            } => rect(*bx, *by, *bw, *bh),
             Op::Text {
                 x, y, text, font, ..
             } => {

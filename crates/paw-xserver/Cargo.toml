@@ -18,7 +18,7 @@ env_logger.workspace = true
 raw-window-handle.workspace = true
 # Wire formats of the extensions modern clients need (XKB, XInput 2, SYNC,
 # Present): replies and events built from these match what clients parse.
-x11rb-protocol = { workspace = true, features = ["xkb", "xinput", "sync", "present"] }
+x11rb-protocol = { workspace = true, features = ["xkb", "xinput", "sync", "present", "randr"] }
 
 [target.'cfg(windows)'.dependencies]
 gpui_platform.workspace = true
@@ -47,4 +47,4 @@ windows = { workspace = true, features = [
 gpui_platform = { workspace = true, features = ["x11", "wayland"] }
 
 [dev-dependencies]
-x11rb = { workspace = true, features = ["xkb", "xinput", "sync", "present", "dri3"] }
+x11rb = { workspace = true, features = ["xkb", "xinput", "sync", "present", "dri3", "randr", "cursor", "resource_manager", "glx"] }

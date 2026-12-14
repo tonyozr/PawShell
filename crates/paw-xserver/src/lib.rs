@@ -97,6 +97,18 @@ const LAST_DISPLAY: u16 = 63;
 /// Clients are served on threads of their own.
 pub fn start(native: Arc<dyn Native>) -> anyhow::Result<Server> {
     let shared = Arc::new(server::Shared::new(native));
+    {
+        // The pointer over everything, for clients following it (xeyes).
+        let shared = shared.clone();
+        std::thread::Builder::new()
+            .name("paw-x pointer".into())
+            .spawn(move || {
+                loop {
+                    shared.poll_pointer();
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            })?;
+    }
     for number in 0..=LAST_DISPLAY {
         #[cfg(unix)]
         let Some(unix) = unix_socket(number) else {

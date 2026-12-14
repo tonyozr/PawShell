@@ -6640,6 +6640,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "windows 0.62.2",
 ]
 
 [[package]]

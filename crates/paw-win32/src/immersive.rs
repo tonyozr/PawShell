@@ -70,7 +70,10 @@ unsafe fn method<T: Copy>(object: *mut c_void, index: usize) -> T {
 /// restarted). So a marker file in `state_dir` is written before starting
 /// and removed once it has run for a while (five minutes): found at the next start, it
 /// means the last attempt took the process down, and the immersive shell
-/// is skipped until a newer PawShell is installed. What the system's
+/// is skipped until Windows changes it (twinui.pcshell.dll, whose identity
+/// the marker keeps): what fails is in Windows, and a newer PawShell does
+/// not help (it took the X server and its clients down at every install).
+/// Deleting the marker tries again. What the system's
 /// components report goes to `immersive-debug.log` there, written as it
 /// comes so that it survives such an end.
 /// How long the immersive shell must run without ending the process
@@ -79,20 +82,22 @@ const IMMERSIVE_TRUSTED_AFTER: std::time::Duration = std::time::Duration::from_s
 
 pub fn start(state_dir: std::path::PathBuf) {
     let marker = state_dir.join("immersive-starting");
-    if let Ok(meta) = std::fs::metadata(&marker) {
-        let exe_newer = std::env::current_exe()
-            .and_then(std::fs::metadata)
-            .and_then(|exe| Ok(exe.modified()? > meta.modified()?))
-            .unwrap_or(false);
-        if !exe_newer {
+    let windows_part = twinui_identity();
+    if let Ok(failed_with) = std::fs::read_to_string(&marker) {
+        // Markers of older PawShells hold no identity (nothing, or a time):
+        // they count as failed with this Windows.
+        let failed_with = failed_with.trim();
+        if !failed_with.starts_with("twinui") || failed_with == windows_part {
             log::warn!(
-                "immersive shell skipped: its last start ended the process (see {})",
-                state_dir.join("immersive-debug.log").display()
+                "immersive shell skipped: it ended the process before, with this \
+                 Windows ({windows_part}; see {}; delete {} to try again)",
+                state_dir.join("immersive-debug.log").display(),
+                marker.display()
             );
             return;
         }
     }
-    let _ = std::fs::write(&marker, b"");
+    let _ = std::fs::write(&marker, &windows_part);
     let debug_log = state_dir.join("immersive-debug.log");
     std::thread::Builder::new()
         .name("paw-immersive".into())
@@ -154,6 +159,29 @@ pub fn start(state_dir: std::path::PathBuf) {
             }
         })
         .ok();
+}
+
+/// What identifies the Windows part that fails: twinui.pcshell.dll's size
+/// and modification time (an update replaces it).
+fn twinui_identity() -> String {
+    let system = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let dll = std::path::Path::new(&system)
+        .join("System32")
+        .join("twinui.pcshell.dll");
+    match std::fs::metadata(&dll) {
+        Ok(meta) => {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            format!(
+                "twinui.pcshell.dll {} bytes, modified {modified}",
+                meta.len()
+            )
+        }
+        Err(_) => "twinui.pcshell.dll missing".into(),
+    }
 }
 
 fn run() -> anyhow::Result<()> {

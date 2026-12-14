@@ -7,7 +7,9 @@
 //! know are ignored (or answered with BadImplementation when the client
 //! waits for a reply), so clients carry on instead of hanging.
 
+mod glx;
 mod present;
+mod randr;
 mod sync;
 mod xinput;
 mod xkb;
@@ -39,14 +41,23 @@ const XINPUT: u8 = 130;
 const SYNC: u8 = 131;
 const PRESENT: u8 = 132;
 const XGE: u8 = 133;
-/// Their first event codes (XInput 1 has 17 events, SYNC 2, XKB 1)...
+const RANDR: u8 = 134;
+const GLX: u8 = 135;
+/// Their first event codes (XInput 1 has 17 events, SYNC 2, XKB 1,
+/// RandR 2)...
 const XINPUT_EVENT: u8 = 66;
 const SYNC_EVENT: u8 = 83;
 const XKB_EVENT: u8 = 85;
-/// ...and first error codes (XInput 5, SYNC 3, XKB 1).
+const RANDR_EVENT: u8 = 86;
+/// GLX has 2.
+const GLX_EVENT: u8 = 88;
+/// ...and first error codes (XInput 5, SYNC 3, XKB 1, RandR 4).
 const XINPUT_ERROR: u8 = 129;
 const SYNC_ERROR: u8 = 134;
 const XKB_ERROR: u8 = 137;
+const RANDR_ERROR: u8 = 138;
+/// GLX has 14.
+const GLX_ERROR: u8 = 142;
 /// Extensions by name: major opcode, first event, first error.
 const EXTENSIONS: &[(&[u8], u8, u8, u8)] = &[
     (b"BIG-REQUESTS", BIG_REQUESTS, 0, 0),
@@ -55,6 +66,8 @@ const EXTENSIONS: &[(&[u8], u8, u8, u8)] = &[
     (b"SYNC", SYNC, SYNC_EVENT, SYNC_ERROR),
     (b"Present", PRESENT, 0, 0),
     (b"Generic Event Extension", XGE, 0, 0),
+    (b"RANDR", RANDR, RANDR_EVENT, RANDR_ERROR),
+    (b"GLX", GLX, GLX_EVENT, GLX_ERROR),
 ];
 /// Requests up to 16 MiB with BIG-REQUESTS.
 const BIG_REQUEST_UNITS: u32 = 4 << 20;
@@ -79,6 +92,10 @@ const ATOM_ATOM: u32 = 4;
 const ATOM_CARDINAL: u32 = 6;
 const ATOM_STRING: u32 = 31;
 const ATOM_WINDOW: u32 = 33;
+/// The root's RESOURCE_MANAGER: cursors from the cursor font (we have no
+/// RENDER for themes' image cursors; x11rb, GPUI's, makes none without it
+/// unless the theme is "core").
+const RESOURCES: &[u8] = b"Xcursor.theme:\tcore\n";
 
 // Event masks.
 const KEY_PRESS_MASK: u32 = 0x1;
@@ -238,8 +255,9 @@ struct ClientWindow {
     cursor: Option<u32>,
     /// Event masks by client.
     masks: HashMap<u32, u32>,
-    /// XInput 2 event masks by client (bit n: event type n).
-    xi_masks: HashMap<u32, u32>,
+    /// XInput 2 event masks (bit n: event type n), per client and per
+    /// device as selected (all, all master, one); first mask word only.
+    xi_masks: HashMap<u32, HashMap<u16, u32>>,
     /// Stacking among siblings: higher is above.
     order: u64,
     ops: Vec<Op>,
@@ -393,6 +411,10 @@ struct State {
     /// Fonts: owner, spec, whether it is the cursor font.
     fonts: HashMap<u32, (u32, FontSpec, bool)>,
     cursors: HashMap<u32, CursorShape>,
+    /// Cursors made from the cursor font while it is open: (font, the
+    /// character given). x11rb gives the shape's index, not its glyph
+    /// (half of it), and closes the font at once; Xlib keeps it open.
+    glyph_cursors: HashMap<u32, (u32, u16)>,
     /// Selection atom -> (owner window, owner client).
     selections: HashMap<u32, (u32, u32)>,
     metrics: HashMap<FontSpec, Arc<FontMetrics>>,
@@ -409,6 +431,15 @@ struct State {
     /// The client window with the input focus, and the top-level the host
     /// has active.
     focus: Option<u32>,
+    /// The focus window was told FocusOut (its host window went inactive)
+    /// and is told FocusIn when it is active again.
+    focus_suspended: bool,
+    /// GLX contexts (the clients render): their clients.
+    glx_contexts: HashMap<u32, u32>,
+    /// XInput 2 selections on the root: by client, by device.
+    root_xi: HashMap<u32, HashMap<u16, u32>>,
+    /// Where the pointer was last told to root listeners.
+    root_pointer: Option<(i32, i32)>,
     active: Option<u32>,
     /// The pointer's shape on each top-level.
     shapes: HashMap<u32, CursorShape>,
@@ -423,6 +454,9 @@ struct State {
     /// A press delivered as XInput 2: the window and client that get the
     /// pointer until the buttons are up.
     xi_grab: Option<(u32, u32)>,
+    /// XIGrabDevice of the pointer (menus): window, client, event mask,
+    /// owner events. Ends with XIUngrabDevice or when the window goes.
+    xi_device_grab: Option<(u32, u32, u32, bool)>,
     /// SYNC: counters (owner, value) and fences (owner, triggered).
     counters: HashMap<u32, (u32, i64)>,
     fences: HashMap<u32, (u32, bool)>,
@@ -538,6 +572,59 @@ impl State {
         Some((tx + ox, ty + oy))
     }
 
+    /// The topmost mapped override-redirect top-level other than `except`
+    /// at a root position, with its origin.
+    fn popup_at(&self, root: (i32, i32), except: u32) -> Option<(u32, i32, i32)> {
+        self.children(ROOT).into_iter().rev().find_map(|id| {
+            let w = self.windows.get(&id)?;
+            if id == except || !w.mapped || !w.override_redirect {
+                return None;
+            }
+            let (x, y) = self.root_origin(id)?;
+            let inside =
+                root.0 >= x && root.1 >= y && root.0 < x + w.w as i32 && root.1 < y + w.h as i32;
+            inside.then_some((id, x, y))
+        })
+    }
+
+    /// The largest mapped window inside `id` that a client takes `mask` on.
+    fn key_window(&self, id: u32, mask: u32) -> Option<u32> {
+        let mut best: Option<(u32, u32)> = None;
+        let mut stack = self.children(id);
+        while let Some(child) = stack.pop() {
+            let Some(w) = self.windows.get(&child) else {
+                continue;
+            };
+            if !w.mapped {
+                continue;
+            }
+            if w.masks.values().any(|m| m & mask != 0) {
+                let area = w.w as u32 * w.h as u32;
+                if best.is_none_or(|(a, _)| area > a) {
+                    best = Some((area, child));
+                }
+            }
+            stack.extend(self.children(child));
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// The windows from below `ancestor` down to `id`, top first.
+    fn path_between(&self, ancestor: u32, mut id: u32) -> Vec<u32> {
+        let mut path = Vec::new();
+        for _ in 0..64 {
+            if id == ancestor {
+                break;
+            }
+            path.insert(0, id);
+            match self.windows.get(&id) {
+                Some(w) => id = w.parent,
+                None => break,
+            }
+        }
+        path
+    }
+
     /// Whether `id` is `ancestor` or inside it.
     fn inside(&self, mut id: u32, ancestor: u32) -> bool {
         for _ in 0..64 {
@@ -618,6 +705,10 @@ pub(crate) struct Shared {
     fonts: OnceLock<Arc<dyn Fonts>>,
     bitmaps: AtomicU64,
     started: Instant,
+    /// Diagnostics (temporary): damage per top-level, logged each second.
+    damage_count: Mutex<HashMap<u32, (Instant, u32)>>,
+    /// Diagnostics (temporary): clients traced until then (a menu shown).
+    trace: Mutex<HashMap<u32, Instant>>,
 }
 
 /// Events to send once the state lock is let go: (client, event).
@@ -638,6 +729,8 @@ impl Shared {
             fonts: OnceLock::new(),
             bitmaps: AtomicU64::new(1),
             started: Instant::now(),
+            damage_count: Mutex::new(HashMap::new()),
+            trace: Mutex::new(HashMap::new()),
         }
     }
 
@@ -656,13 +749,112 @@ impl Shared {
     }
 
     fn damage(&self, top: u32) {
+        {
+            let mut counts = lock(&self.damage_count);
+            let (since, n) = counts.entry(top).or_insert((Instant::now(), 0));
+            *n += 1;
+            if since.elapsed().as_secs() >= 1 {
+                log::info!("window {top:#x}: {n} updates in {:?}", since.elapsed());
+                // Diagnostics (temporary): what a client drawing on and on
+                // asks, a third of a second, twice a minute at most.
+                static SAMPLED: Mutex<Option<Instant>> = Mutex::new(None);
+                let mut sampled = lock(&SAMPLED);
+                if *n >= 8 && sampled.is_none_or(|t| t.elapsed().as_secs() >= 30) {
+                    let owner = self
+                        .state
+                        .try_lock()
+                        .ok()
+                        .and_then(|state| state.windows.get(&top).map(|w| w.owner));
+                    if let Some(owner) = owner {
+                        *sampled = Some(Instant::now());
+                        lock(&self.trace).insert(
+                            owner,
+                            Instant::now() + std::time::Duration::from_millis(300),
+                        );
+                    }
+                }
+                *since = Instant::now();
+                *n = 0;
+            }
+        }
         if lock(&self.damaged).insert(top) {
             self.host(HostEvent::Damaged(top));
         }
     }
 
+    /// Diagnostics (temporary).
+    fn traced(&self, client: u32) -> bool {
+        lock(&self.trace)
+            .get(&client)
+            .is_some_and(|until| Instant::now() < *until)
+    }
+
+    /// The pointer anywhere on the screen (over other apps too), for
+    /// clients that follow it from the root with XInput 2 raw motion
+    /// (xeyes). Called a few dozen times a second.
+    pub(crate) fn poll_pointer(&self) {
+        let (px, py) = self.native.pointer();
+        let mut out = Outbox::new();
+        {
+            let mut state = self.state();
+            let clients = xinput::raw_listeners(&state);
+            if clients.is_empty() {
+                state.root_pointer = None;
+                return;
+            }
+            let at = (px, py);
+            let Some(old) = state.root_pointer.replace(at).filter(|old| *old != at) else {
+                return;
+            };
+            let e = xinput::raw_motion(self.time(), (px - old.0, py - old.1));
+            for client in clients {
+                out.push((client, e.clone()));
+            }
+        }
+        self.send(out);
+    }
+
     fn send(&self, events: Outbox) {
         for (client, mut event) in events {
+            if self.traced(client) {
+                let kind = if event[0] == GENERIC_EVENT && event.len() >= 52 {
+                    let w = |at: usize| {
+                        u32::from_le_bytes(event[at..at + 4].try_into().unwrap_or([0; 4]))
+                    };
+                    let kind = u16::from_le_bytes([event[8], event[9]]);
+                    let extra = if (4..=6).contains(&kind) && event.len() >= 84 {
+                        format!(" buttons {:x}", w(80))
+                    } else if kind == 7 || kind == 8 {
+                        format!(
+                            " mode {} detail {} focus {}",
+                            event[18], event[19], event[49]
+                        )
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "generic {}.{kind} win {:x} root {},{} at {},{} detail {}{extra}",
+                        event[1],
+                        w(24),
+                        (w(32) as i32) >> 16,
+                        (w(36) as i32) >> 16,
+                        (w(40) as i32) >> 16,
+                        (w(44) as i32) >> 16,
+                        w(16)
+                    )
+                } else if event[0] == GENERIC_EVENT {
+                    format!("generic {}", event[1])
+                } else {
+                    format!("{}", event[0] & 0x7f)
+                };
+                let word =
+                    |at: usize| u32::from_le_bytes(event[at..at + 4].try_into().unwrap_or([0; 4]));
+                log::info!(
+                    "trace c{client} event {kind} [{:x} {:x}]",
+                    word(4),
+                    word(12)
+                );
+            }
             let conn = lock(&self.conns).get(&client).cloned();
             if let Some(conn) = conn {
                 let seq = conn.seq.load(Ordering::Relaxed) as u16;
@@ -820,7 +1012,16 @@ impl Shared {
         let mut out = Outbox::new();
         {
             let mut state = self.state();
-            if !state.windows.contains_key(&top) {
+            // Diagnostics (temporary).
+            log::info!(
+                "host {} {top:#x} (override-redirect {:?}, focus {:x?})",
+                if active { "activated" } else { "deactivated" },
+                state.windows.get(&top).map(|w| w.override_redirect),
+                state.focus
+            );
+            // Override-redirect windows (menus) take no focus; whatever
+            // activated their host window, the focus stays.
+            if state.windows.get(&top).is_none_or(|w| w.override_redirect) {
                 return;
             }
             if active {
@@ -828,10 +1029,27 @@ impl Shared {
                 let keep = state.focus.is_some_and(|f| state.inside(f, top));
                 if !keep {
                     set_focus(&mut state, Some(top), &mut out);
+                } else if std::mem::take(&mut state.focus_suspended)
+                    && let Some(f) = state.focus
+                {
+                    // Told FocusOut when its window went inactive: now in.
+                    listeners(
+                        &state,
+                        f,
+                        FOCUS_CHANGE_MASK,
+                        focus_event(FOCUS_IN, f),
+                        &mut out,
+                    );
                 }
             } else if state.active == Some(top) {
                 state.active = None;
-                if let Some(f) = state.focus {
+                // Only the focus in this window loses it: a client may have
+                // moved it to its other window already (Chrome does, and
+                // took the FocusOut as its new window's).
+                if let Some(f) = state.focus.filter(|&f| state.inside(f, top))
+                    && !state.focus_suspended
+                {
+                    state.focus_suspended = true;
                     listeners(
                         &state,
                         f,
@@ -874,8 +1092,24 @@ impl Shared {
     }
 
     /// The host moved a top-level (root coordinates).
+    /// The host moved a top-level: the window moved, so a ConfigureNotify
+    /// (a real one: there is no frame window between it and the root).
+    /// Chrome places its menus by where it thinks its window is, and its
+    /// geometry cache takes no synthetic ones: not told, it put them where
+    /// its window had been.
     pub(crate) fn moved(&self, top: u32, x: i32, y: i32) {
-        self.state().positions.insert(top, (x, y));
+        let mut out = Outbox::new();
+        {
+            let mut state = self.state();
+            if !state.windows.contains_key(&top) {
+                return;
+            }
+            if state.positions.insert(top, (x, y)) == Some((x, y)) {
+                return;
+            }
+            configure_notify(&state, top, &mut out);
+        }
+        self.send(out);
     }
 
     /// The host resized a top-level: tell the client, which redraws.
@@ -957,9 +1191,15 @@ impl Shared {
             xkb::state_changed(&mut state, mods, group, time, &mut out);
             let (tx, ty) = state.root_origin(top).unwrap_or((0, 0));
             let root = (tx + x, ty + y);
+            // Over a popup (a menu), the pointer is in it, whichever host
+            // window reports it: the one pressed keeps the mouse until the
+            // release, which X gives the menu that opened meanwhile.
             let path = match input {
                 Pointer::Leave => Vec::new(),
-                _ => state.path_at(top, x, y),
+                _ => match state.popup_at(root, top) {
+                    Some((popup, px, py)) => state.path_at(popup, root.0 - px, root.1 - py),
+                    None => state.path_at(top, x, y),
+                },
             };
             let held = state.buttons;
             // Where the event is, for XInput 2 (buttons as before it).
@@ -976,21 +1216,31 @@ impl Shared {
             let deepest = path.last().copied();
             if state.grab.is_none() && state.xi_grab.is_none() && deepest != state.hovered {
                 let mods = mods | state.buttons;
+                // Whether the window is the focus window or inside it (a menu
+                // that took this for its own focus took the focus away).
+                let focused =
+                    |state: &State, w: u32| state.focus.is_some_and(|f| state.inside(w, f));
                 if let Some(old) = state.hovered.take() {
                     let local = local(&state, old, root);
-                    let e = event_bytes(LEAVE_NOTIFY, 0, old, 0, time, root, local, mods);
+                    let mut e = event_bytes(LEAVE_NOTIFY, 0, old, 0, time, root, local, mods);
+                    e[31] = 0x2 | u8::from(focused(&state, old));
                     listeners(&state, old, LEAVE_WINDOW_MASK, e, &mut out);
                     for client in xinput::listeners(&state, old, xinput::LEAVE) {
-                        let e = xinput::crossing_event(xinput::LEAVE, old, &xi_at(&state, old));
+                        let at = xi_at(&state, old);
+                        let e =
+                            xinput::crossing_event(xinput::LEAVE, old, focused(&state, old), &at);
                         out.push((client, e));
                     }
                 }
                 if let Some(new) = deepest {
                     let local = local(&state, new, root);
-                    let e = event_bytes(ENTER_NOTIFY, 0, new, 0, time, root, local, mods);
+                    let mut e = event_bytes(ENTER_NOTIFY, 0, new, 0, time, root, local, mods);
+                    e[31] = 0x2 | u8::from(focused(&state, new));
                     listeners(&state, new, ENTER_WINDOW_MASK, e, &mut out);
                     for client in xinput::listeners(&state, new, xinput::ENTER) {
-                        let e = xinput::crossing_event(xinput::ENTER, new, &xi_at(&state, new));
+                        let at = xi_at(&state, new);
+                        let e =
+                            xinput::crossing_event(xinput::ENTER, new, focused(&state, new), &at);
                         out.push((client, e));
                     }
                 }
@@ -1087,6 +1337,12 @@ impl Shared {
             // XInput 2, besides: GPUI takes the pointer only this way. A
             // press delivered so keeps the pointer for its window until
             // the buttons are up.
+            if state
+                .xi_device_grab
+                .is_some_and(|(w, ..)| !state.viewable(w))
+            {
+                state.xi_device_grab = None;
+            }
             if state.pointer_grab.is_none() {
                 let (event, detail) = match input {
                     Pointer::Leave => (None, 0),
@@ -1095,9 +1351,19 @@ impl Shared {
                     Pointer::Move => (Some(xinput::MOTION), 0),
                 };
                 if let Some(event) = event {
-                    let target = match state.xi_grab {
-                        Some((w, c)) => xinput::selected(&state, w, c, event).then_some((w, c)),
-                        None => xinput::target(&state, &path, event),
+                    let target = if let Some((w, c, mask, owner_events)) = state.xi_device_grab {
+                        // Grabbed: to the grab window, as its mask says (with
+                        // owner events, the client's own windows first).
+                        owner_events
+                            .then(|| xinput::target(&state, &path, event))
+                            .flatten()
+                            .filter(|&(_, client)| client == c)
+                            .or_else(|| (mask & (1 << event) != 0).then_some((w, c)))
+                    } else {
+                        match state.xi_grab {
+                            Some((w, c)) => xinput::selected(&state, w, c, event).then_some((w, c)),
+                            None => xinput::target(&state, &path, event),
+                        }
                     };
                     if let Some((window, client)) = target {
                         let child = child_below(&path, window);
@@ -1109,7 +1375,10 @@ impl Shared {
                             &xi_at(&state, window),
                         );
                         out.push((client, e));
-                        if event == xinput::BUTTON_PRESS && state.xi_grab.is_none() {
+                        if event == xinput::BUTTON_PRESS
+                            && state.xi_grab.is_none()
+                            && state.xi_device_grab.is_none()
+                        {
                             state.xi_grab = Some((window, client));
                         }
                     }
@@ -1120,6 +1389,7 @@ impl Shared {
             }
             reshaped = state.update_cursor();
         }
+        prefer_xi2(&mut out);
         self.send(out);
         if let Some(top) = reshaped {
             self.damage(top);
@@ -1132,9 +1402,18 @@ impl Shared {
         let time = self.time();
         let mut out = Outbox::new();
         {
+            let waited = Instant::now();
             let mut state = self.state();
+            if waited.elapsed().as_millis() > 30 {
+                log::info!("key waited {:?} for the server state", waited.elapsed());
+            }
             let Some(key) = keymap::press(name, state.group) else {
-                log::debug!("key {name:?}: not on the keyboard");
+                // Diagnostics (temporary): names, not typed characters.
+                if name.chars().count() > 1 {
+                    log::info!("key {name:?}: not on the keyboard");
+                } else {
+                    log::info!("a character key not on the keyboard");
+                }
                 return;
             };
             let keycode = key.code;
@@ -1154,6 +1433,17 @@ impl Shared {
                 };
                 mods | state.buttons | group
             };
+            // Diagnostics (temporary): what the client does after a key.
+            let traced = state.keyboard_grab.map(|(_, c)| c).or_else(|| {
+                state
+                    .focus
+                    .and_then(|f| state.windows.get(&f))
+                    .map(|w| w.owner)
+            });
+            if let Some(client) = traced {
+                lock(&self.trace)
+                    .insert(client, Instant::now() + std::time::Duration::from_secs(1));
+            }
             if let Some((window, client)) = state.keyboard_grab {
                 let root = state.root_origin(top).unwrap_or((0, 0));
                 let e = event_bytes(
@@ -1192,7 +1482,25 @@ impl Shared {
             } else {
                 KEY_RELEASE_MASK
             };
-            if let Some((window, client)) = propagate(&state, &path, mask) {
+            // Nobody takes keys there (xterm's shell window, with the
+            // pointer outside the window): its largest window that does
+            // (xterm's terminal). Under X the window manager's focus would
+            // have brought them there; here the host window has the keys
+            // whatever the pointer does.
+            let to = propagate(&state, &path, mask).or_else(|| {
+                let inner = state.key_window(start, mask)?;
+                let mut path = path.clone();
+                path.extend(state.path_between(start, inner));
+                propagate(&state, &path, mask)
+            });
+            if press {
+                // Diagnostics (temporary): where presses go, not which.
+                log::info!(
+                    "key press on {top:#x}: to {to:x?} (focus {:x?}, path {path:x?})",
+                    state.focus
+                );
+            }
+            if let Some((window, client)) = to {
                 let root = state.root_origin(top).unwrap_or((0, 0));
                 let e = event_bytes(
                     if press { KEY_PRESS } else { KEY_RELEASE },
@@ -1230,7 +1538,8 @@ fn set_focus(state: &mut State, focus: Option<u32>, out: &mut Outbox) {
     if state.focus == focus {
         return;
     }
-    if let Some(old) = state.focus {
+    let suspended = std::mem::take(&mut state.focus_suspended);
+    if let Some(old) = state.focus.filter(|_| !suspended) {
         listeners(
             state,
             old,
@@ -1277,6 +1586,24 @@ fn child_below(path: &[u32], window: u32) -> u32 {
         .and_then(|i| path.get(i + 1))
         .copied()
         .unwrap_or(0)
+}
+
+/// A client that takes an input event through XInput 2 does not get it in
+/// the core protocol as well (X delivers one or the other): Chrome took a
+/// press twice, opening its menu with one and closing it with the other.
+/// Key, button and motion events have the same numbers in both.
+fn prefer_xi2(out: &mut Outbox) {
+    let xi2: HashSet<(u32, u8)> = out
+        .iter()
+        .filter(|(_, e)| e.len() >= 10 && e[0] == GENERIC_EVENT && e[1] == XINPUT)
+        .filter_map(|(client, e)| {
+            let kind = u16::from_le_bytes([e[8], e[9]]);
+            (2..=6).contains(&kind).then_some((*client, kind as u8))
+        })
+        .collect();
+    if !xi2.is_empty() {
+        out.retain(|(client, e)| !xi2.contains(&(*client, e[0] & 0x7f)));
+    }
 }
 
 /// Key, button, motion, enter and leave events share this layout.
@@ -1350,7 +1677,14 @@ fn structure_event(state: &State, window: u32, build: impl Fn(u32) -> [u8; 32], 
 
 fn configure_notify(state: &State, window: u32, out: &mut Outbox) {
     let w = &state.windows[&window];
-    let (x, y, width, height, border, over) = (w.x, w.y, w.w, w.h, w.border, w.override_redirect);
+    let (mut x, mut y, width, height, border, over) =
+        (w.x, w.y, w.w, w.h, w.border, w.override_redirect);
+    // A top-level is where its host window is.
+    if w.parent == ROOT
+        && let Some(&(px, py)) = state.positions.get(&window)
+    {
+        (x, y) = (clamp16(px), clamp16(py));
+    }
     structure_event(
         state,
         window,
@@ -1607,7 +1941,29 @@ fn requests(
             damaged: None,
             big_requests: false,
         };
-        if let Some(bytes) = request(&mut ctx, major, header[1], &body) {
+        let traced = shared.traced(client);
+        let reply = request(&mut ctx, major, header[1], &body);
+        if traced {
+            // Diagnostics (temporary): the request, its first words.
+            let head: Vec<String> = body
+                .chunks(4)
+                .take(3)
+                .map(|w| format!("{:x}", u32::from_le_bytes(w.try_into().unwrap_or([0; 4]))))
+                .collect();
+            let answer = match reply.as_deref() {
+                Some([0, code, ..]) => format!("ERROR {code}"),
+                Some(r) if r.len() >= 12 => format!("reply {:02x?}", &r[8..12.min(r.len())]),
+                Some(_) => "reply".into(),
+                None => String::new(),
+            };
+            log::info!(
+                "trace c{client} #{seq} req {major}.{} len {} [{}] {answer}",
+                header[1],
+                body.len(),
+                head.join(" ")
+            );
+        }
+        if let Some(bytes) = reply {
             lock(&conn.writer).write_all(&bytes)?;
         }
         let Ctx {
@@ -1663,10 +2019,20 @@ fn disconnect(shared: &Shared, client: u32) {
         if state.xi_grab.is_some_and(|(_, c)| c == client) {
             state.xi_grab = None;
         }
+        if state.xi_device_grab.is_some_and(|(_, c, ..)| c == client) {
+            state.xi_device_grab = None;
+        }
+        state.glx_contexts.retain(|_, c| *c != client);
+        state.root_xi.remove(&client);
         state.root_masks.remove(&client);
         state.gcs.retain(|_, gc| gc.owner != client);
         state.pixmaps.retain(|_, p| p.owner != client);
         state.fonts.retain(|_, (owner, ..)| *owner != client);
+        let fonts = std::mem::take(&mut state.glyph_cursors);
+        state.glyph_cursors = fonts
+            .into_iter()
+            .filter(|(_, (font, _))| state.fonts.contains_key(font))
+            .collect();
         state.selections.retain(|_, (_, owner)| *owner != client);
         if state.pointer_grab.is_some_and(|(_, c, ..)| c == client) {
             state.pointer_grab = None;
@@ -1918,8 +2284,22 @@ impl Ctx<'_> {
             }
             if op.covers(w, h) {
                 list.clear();
+            } else if let Some(area) = op.hiding_area() {
+                // What it hides entirely is gone (a terminal's scrolled
+                // copies, each over the one before).
+                let (x1, y1) = (area.0 + area.2 as i32, area.1 + area.3 as i32);
+                list.retain(|o| {
+                    o.bounds().is_none_or(|(a, b, c, d)| {
+                        !(a >= area.0 && b >= area.1 && c <= x1 && d <= y1)
+                    })
+                });
             }
             list.push(op);
+        }
+        // And what several later things hide together, now and then: it
+        // walks the whole list.
+        if list.len() % 64 == 0 {
+            draw::hide_covered(list);
         }
         if list.len() > MAX_OPS {
             list.drain(..MAX_OPS / 2);
@@ -1933,13 +2313,13 @@ impl Ctx<'_> {
     /// PutImage of part of a drawable: into a picture of all of it, the
     /// last thing drawn there (made, see-through, when there is none). A
     /// frame sent in strips, or only where it changed, stays one image.
+    /// `pieces`: areas of the image (x, y, w, h in the drawable), all
+    /// copied or none (through a GC's clip rectangles, each a piece).
     fn put_into_canvas(
         &mut self,
         drawable: u32,
-        x: i32,
-        y: i32,
-        w: u32,
-        h: u32,
+        image: (i32, i32, u32, u32),
+        pieces: &[(i32, i32, u32, u32)],
         bgra: &[u8],
     ) -> bool {
         let id = self.shared.bitmaps.fetch_add(1, Ordering::Relaxed);
@@ -1953,7 +2333,11 @@ impl Ctx<'_> {
         } else {
             return false;
         };
-        if x < 0 || y < 0 || x as u32 + w > dw || y as u32 + h > dh || (w, h) == (dw, dh) {
+        let (ix, iy, iw, _) = image;
+        let fits = |&(x, y, w, h): &(i32, i32, u32, u32)| {
+            x >= 0 && y >= 0 && x as u32 + w <= dw && y as u32 + h <= dh && (w, h) != (dw, dh)
+        };
+        if pieces.is_empty() || !pieces.iter().all(fits) {
             // Outside, or all of it: an image of its own.
             return false;
         }
@@ -1980,10 +2364,18 @@ impl Ctx<'_> {
         // way, so the host makes a new texture.
         let bitmap = Arc::make_mut(bitmap);
         bitmap.id = id;
-        let (stride, row) = (dw as usize * 4, w as usize * 4);
-        for (i, line) in bgra.chunks_exact(row).take(h as usize).enumerate() {
-            let at = (y as usize + i) * stride + x as usize * 4;
-            bitmap.bgra[at..at + row].copy_from_slice(line);
+        let stride = dw as usize * 4;
+        let source = iw as usize * 4;
+        for &(x, y, w, h) in pieces {
+            let row = w as usize * 4;
+            for i in 0..h as usize {
+                let from = (y - iy) as usize * source + i * source + (x - ix) as usize * 4;
+                let Some(line) = bgra.get(from..from + row) else {
+                    break;
+                };
+                let at = (y as usize + i) * stride + x as usize * 4;
+                bitmap.bgra[at..at + row].copy_from_slice(line);
+            }
         }
         if state.windows.contains_key(&drawable) && state.viewable(drawable) {
             self.damaged = state.toplevel(drawable);
@@ -2113,6 +2505,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                 w.masks.insert(ctx.client, m);
             }
             if let Some(c) = values.cursor {
+                let w = state.windows.get_mut(&id).expect("looked up above");
                 w.cursor = (c != 0).then_some(c);
                 if let Some(top) = state.update_cursor() {
                     ctx.damaged = Some(top);
@@ -2167,6 +2560,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
         // DestroyWindow / DestroySubwindows: only clients' own windows.
         4 | 5 => {
             let id = r.u32();
+            log::info!("client {} destroys {id:#x}", ctx.client);
             let mut hosts = Vec::new();
             {
                 let mut state = shared.state();
@@ -2239,6 +2633,30 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
         8 | 10 => {
             let id = r.u32();
             let map = major == 8;
+            {
+                // Diagnostics (temporary): menus and other overlays.
+                let state = shared.state();
+                if let Some(w) = state.windows.get(&id)
+                    && w.override_redirect
+                    && w.parent == ROOT
+                {
+                    if map {
+                        lock(&shared.trace).insert(
+                            ctx.client,
+                            Instant::now() + std::time::Duration::from_secs(2),
+                        );
+                    }
+                    log::info!(
+                        "client {} {} override-redirect {id:#x} {}x{}+{}+{}",
+                        ctx.client,
+                        if map { "maps" } else { "unmaps" },
+                        w.w,
+                        w.h,
+                        w.x,
+                        w.y
+                    );
+                }
+            }
             match ctx.target(id) {
                 Some(Target::Native(w)) => {
                     native.act(w.id, if map { Action::Show } else { Action::Minimize })
@@ -2743,6 +3161,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             let cursor = r.u32();
             let mut state = shared.state();
             let shape = state.cursors.get(&cursor).copied();
+            log::info!("client {} GrabPointer {window:#x}", ctx.client);
             if state.windows.contains_key(&window) {
                 state.pointer_grab = Some((window, ctx.client, mask, shape));
                 if let Some(top) = state.update_cursor() {
@@ -2766,6 +3185,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
         // host's keyboard (menus and overlays are not focused otherwise).
         31 => {
             let window = r.u32();
+            log::info!("client {} GrabKeyboard {window:#x}", ctx.client);
             let top = {
                 let mut state = shared.state();
                 state.windows.contains_key(&window).then(|| {
@@ -2885,7 +3305,26 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
         // CloseFont
         46 => {
             let fid = r.u32();
-            shared.state().fonts.remove(&fid);
+            let mut state = shared.state();
+            if state
+                .fonts
+                .remove(&fid)
+                .is_some_and(|(_, _, cursor)| cursor)
+            {
+                // Closed right after making cursors: x11rb's, whose
+                // characters are shape indexes (see `glyph_cursors`).
+                let made: Vec<(u32, u16)> = state
+                    .glyph_cursors
+                    .iter()
+                    .filter(|(_, (font, _))| *font == fid)
+                    .map(|(&id, &(_, index))| (id, index))
+                    .collect();
+                for (id, index) in made {
+                    state.glyph_cursors.remove(&id);
+                    let shape = CursorShape::of_glyph(index.saturating_mul(2));
+                    state.cursors.insert(id, shape);
+                }
+            }
             None
         }
         // QueryFont
@@ -3197,19 +3636,35 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             };
             let source = {
                 let state = shared.state();
-                let visible = |ops: &[Op]| -> Vec<Op> {
-                    // Only what can show in the copied area is kept.
-                    let (x1, y1) = (sx + w as i32, sy + h as i32);
-                    ops.iter()
-                        .filter(|op| {
-                            op.bounds()
-                                .is_none_or(|(a, b, c, d)| a < x1 && b < y1 && c > sx && d > sy)
-                        })
-                        .cloned()
-                        .collect()
-                };
+                // Only what can show in the copied area (through the GC's
+                // clip) is kept, flat.
+                let mut area = (sx, sy, w, h);
+                if let Some(rects) = &gc.clip {
+                    let (ox, oy) = (gc.clip_origin.0 as i32, gc.clip_origin.1 as i32);
+                    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+                    for &(cx, cy, cw, ch) in rects {
+                        // In the source's coordinates.
+                        let (cx, cy) = (cx as i32 + ox - dx + sx, cy as i32 + oy - dy + sy);
+                        x0 = x0.min(cx);
+                        y0 = y0.min(cy);
+                        x1 = x1.max(cx + cw as i32);
+                        y1 = y1.max(cy + ch as i32);
+                    }
+                    let (ax0, ay0) = (x0.max(sx), y0.max(sy));
+                    let (ax1, ay1) = (x1.min(sx + w as i32), y1.min(sy + h as i32));
+                    area = (
+                        ax0,
+                        ay0,
+                        (ax1 - ax0).max(0) as u32,
+                        (ay1 - ay0).max(0) as u32,
+                    );
+                }
+                let visible = |ops: &[Op]| draw::flatten(ops, area);
                 if let Some(p) = state.pixmaps.get(&src) {
-                    Some((None, Arc::new(visible(&p.ops))))
+                    // A pixmap without alpha has every pixel (black where
+                    // nothing was drawn): what it copies over is hidden.
+                    let background = (p.depth != 32).then_some(0xff00_0000);
+                    Some((background, Arc::new(visible(&p.ops))))
                 } else {
                     state
                         .windows
@@ -3304,10 +3759,30 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                     px[3] = 255;
                 }
             }
-            if gc.clip.is_none()
-                && gc.function == 3
-                && ctx.put_into_canvas(drawable, x, y, w, h, &bgra)
-            {
+            // Into the drawable's picture: all of the image, or what its
+            // clip rectangles let through (else each clipped image stayed,
+            // and a browser drawing so piled up gigabytes).
+            let image = (x, y, w, h);
+            let pieces: Vec<(i32, i32, u32, u32)> = match &gc.clip {
+                None => vec![image],
+                Some(rects) => {
+                    let (ox, oy) = (gc.clip_origin.0 as i32, gc.clip_origin.1 as i32);
+                    rects
+                        .iter()
+                        .filter_map(|&(cx, cy, cw, ch)| {
+                            let (x0, y0) = ((cx as i32 + ox).max(x), (cy as i32 + oy).max(y));
+                            let x1 = (cx as i32 + ox + cw as i32).min(x + w as i32);
+                            let y1 = (cy as i32 + oy + ch as i32).min(y + h as i32);
+                            (x1 > x0 && y1 > y0)
+                                .then(|| (x0, y0, (x1 - x0) as u32, (y1 - y0) as u32))
+                        })
+                        .collect()
+                }
+            };
+            if gc.clip.is_some() && pieces.is_empty() {
+                return None;
+            }
+            if gc.function == 3 && ctx.put_into_canvas(drawable, image, &pieces, &bgra) {
                 return None;
             }
             let bitmap = Arc::new(Bitmap {
@@ -3527,7 +4002,10 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             let glyph = r.u16();
             let mut state = shared.state();
             let shape = match state.fonts.get(&font) {
-                Some((_, _, true)) => CursorShape::of_glyph(glyph),
+                Some((_, _, true)) => {
+                    state.glyph_cursors.insert(id, (font, glyph));
+                    CursorShape::of_glyph(glyph)
+                }
                 _ => CursorShape::Arrow,
             };
             state.cursors.insert(id, shape);
@@ -3536,7 +4014,9 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
         // FreeCursor
         95 => {
             let id = r.u32();
-            shared.state().cursors.remove(&id);
+            let mut state = shared.state();
+            state.cursors.remove(&id);
+            state.glyph_cursors.remove(&id);
             None
         }
         // QueryExtension
@@ -3563,6 +4043,8 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
         XINPUT => xinput::request(ctx, minor, body),
         SYNC => sync::request(ctx, minor, body),
         PRESENT => present::request(ctx, minor, body),
+        RANDR => randr::request(ctx, minor, body),
+        GLX => glx::request(ctx, minor, body),
         // XGE QueryVersion: 1.0.
         XGE => {
             let mut b = Out::default();
@@ -3839,6 +4321,7 @@ fn generated_atoms(shared: &Shared, target: &Target) -> Vec<u32> {
             "_NET_CLIENT_LIST",
             "_NET_CLIENT_LIST_STACKING",
             "_NET_ACTIVE_WINDOW",
+            "RESOURCE_MANAGER",
         ],
         Target::Native(_) => &[
             "WM_NAME",
@@ -3892,6 +4375,12 @@ fn property_of(shared: &Shared, target: &Target, window: u32, property: u32) -> 
             .map(|n| state.atoms.intern(n))
             .collect();
             Some((ATOM_ATOM, 32, atoms(&list)))
+        }
+        // Unless a client (xrdb) stored its own.
+        (Target::Root, "RESOURCE_MANAGER")
+            if !shared.state().properties.contains_key(&(window, property)) =>
+        {
+            Some((ATOM_STRING, 8, RESOURCES.to_vec()))
         }
         (Target::Native(w), "WM_NAME") => {
             // STRING is Latin-1: what does not fit becomes '?'.

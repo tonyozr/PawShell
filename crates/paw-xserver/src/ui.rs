@@ -263,9 +263,12 @@ impl XWindow {
             self.size = now;
             self.server.resized(self.id, now.0, now.1);
         }
+        // Override-redirect windows are where the client put them: their
+        // host window follows (a little later), not the other way round
+        // (a menu's place was put back to where it had been).
         let origin = window.bounds().origin;
         let place = at(origin);
-        if place != self.position {
+        if place != self.position && !self.override_redirect {
             self.position = place;
             self.server.moved(self.id, place.0, place.1);
         }
