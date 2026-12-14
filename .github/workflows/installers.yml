@@ -1,6 +1,7 @@
 # Installers: what `make install` does, as one file per platform.
 #   Windows: PawShell-<version>-x64.msi (for the user, no administrator)
 #   Linux:   pawshell-<version>-x86_64.run (a script and a zip archive)
+#   FreeBSD: pawshell-<version>.pkg (a pkg(8) package)
 # Built on every push to main and by hand; a tag v* also makes a release
 # with them.
 name: Installers
@@ -99,9 +100,43 @@ jobs:
           name: linux-run
           path: target/dist/*.run
 
+  freebsd:
+    # GitHub has no FreeBSD runners: a FreeBSD VM on a Linux one. The
+    # package is for FreeBSD 15.x (ABI FreeBSD:15:amd64).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the package, install, uninstall
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.0"
+          usesh: true
+          prepare: |
+            pkg install -y rustup-init pkgconf \
+              libxcb libxkbcommon vulkan-loader libglvnd \
+              dbus glib dconf openbox picom setxkbmap xdg-utils \
+              cantarell-fonts gnome-backgrounds
+          run: |
+            rustup-init -y --profile minimal --default-toolchain none
+            . "$HOME/.cargo/env"
+            export CARGO_BUILD_JOBS=2   # the VM's memory
+            cargo xtask dist
+            pkg=$(ls target/dist/*.pkg)
+            pkg info -F "$pkg"
+            pkg add "$pkg"
+            test -x /usr/local/bin/pawshell
+            test -x /usr/local/bin/pawshell-session
+            test -f /usr/local/share/xsessions/pawshell.desktop
+            pkg delete -y pawshell
+            test ! -e /usr/local/bin/pawshell
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freebsd-pkg
+          path: target/dist/*.pkg
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux]
+    needs: [windows, linux, freebsd]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -1,0 +1,31 @@
+[
+{ type: install
+  message: <<EOM
+PawShell is installed as an X11 session: pick "PawShell" in the display
+manager's session list (SDDM, LightDM, GDM), or start it with
+
+    startx /usr/local/bin/pawshell-session
+
+What the session needs from the system, in /etc/rc.conf:
+
+    dbus_enable="YES"       # the D-Bus system bus (settings, portals)
+    sddm_enable="YES"       # or another display manager
+
+Restart and Shut Down in the paw menu go through ConsoleKit2 and polkit,
+which allow them to the user of the active local session. Failing that
+they run shutdown(8), which FreeBSD allows to the operator group:
+
+    pw groupmod operator -m <user>
+
+The sound menu uses PulseAudio or PipeWire when one runs, else the
+kernel's OSS mixer: choosing the default output then needs root, or
+hw.snd.default_unit in /etc/sysctl.conf.
+
+Wi-Fi is shown from ifconfig(8); turning it on or off needs root, as
+configuring the network does (/etc/rc.conf, wpa_supplicant).
+
+Settings for the session: ~/.config/PawShell/session.env, and the shell
+itself: ~/.config/PawShell/config.toml.
+EOM
+}
+]

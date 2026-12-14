@@ -179,7 +179,12 @@ impl ShellState {
                 }
                 self.refresh_menu(cx);
             }
-            ShellEvent::AppearanceChanged => self.reload_appearance(cx),
+            ShellEvent::AppearanceChanged => {
+                self.reload_appearance(cx);
+                // Also sent when the X screen changes size: the desktop
+                // fits it when drawn, and the dock places itself again.
+                cx.refresh_windows();
+            }
             ShellEvent::TrayUpserted(icon) => {
                 let item = TrayItem {
                     id: icon.id,

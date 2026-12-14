@@ -93,7 +93,12 @@ pub fn start(
     conn.change_window_attributes(
         root,
         &ChangeWindowAttributesAux::new()
-            .event_mask(EventMask::PROPERTY_CHANGE | EventMask::SUBSTRUCTURE_NOTIFY),
+            // STRUCTURE_NOTIFY: the root's own ConfigureNotify, a new size.
+            .event_mask(
+                EventMask::PROPERTY_CHANGE
+                    | EventMask::SUBSTRUCTURE_NOTIFY
+                    | EventMask::STRUCTURE_NOTIFY,
+            ),
     )?;
     conn.flush()?;
 
@@ -203,6 +208,12 @@ impl Tracker {
                 }
                 Event::DestroyNotify(e) => self.remove(e.window),
                 Event::FocusIn(_) if !s.ewmh => self.refresh_active(),
+                // The screen changed size (a new display mode): the shell
+                // fits its windows and places the wallpaper again.
+                Event::ConfigureNotify(e) if e.window == s.root => {
+                    log::info!("X11: screen is now {}x{}", e.width, e.height);
+                    self.send(ShellEvent::AppearanceChanged);
+                }
                 _ => {}
             }
         }
@@ -426,7 +437,38 @@ fn exe_of(s: &Shared, w: Window) -> Option<std::path::PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/exe")).ok()
 }
 
-#[cfg(not(target_os = "linux"))]
+/// FreeBSD: the kernel's record of the image (`kern.proc.pathname.<pid>`);
+/// procfs is not mounted there by default.
+#[cfg(target_os = "freebsd")]
+fn exe_of(s: &Shared, w: Window) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let pid = *get_u32s(&s.conn, w, s.atoms._NET_WM_PID, AtomEnum::CARDINAL.into()).first()?;
+    let mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_PATHNAME,
+        pid as libc::c_int,
+    ];
+    let mut path = vec![0u8; libc::PATH_MAX as usize];
+    let mut len = path.len();
+    // SAFETY: the buffer and its length are ours; the kernel writes at
+    // most `len` bytes and reports how many.
+    let found = unsafe {
+        libc::sysctl(
+            mib.as_ptr(),
+            mib.len() as libc::c_uint,
+            path.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null(),
+            0,
+        )
+    } == 0;
+    // `len` counts the closing NUL.
+    path.truncate(len.saturating_sub(1));
+    (found && !path.is_empty()).then(|| std::ffi::OsString::from_vec(path).into())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn exe_of(_: &Shared, _: Window) -> Option<std::path::PathBuf> {
     None
 }

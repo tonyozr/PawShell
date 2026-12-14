@@ -55,11 +55,17 @@ pub(crate) fn path() -> io::Result<PathBuf> {
 }
 
 fn hostname() -> Vec<u8> {
+    // gethostname(3): the BSDs have neither /proc/sys nor /etc/hostname.
     #[cfg(unix)]
-    if let Ok(name) = std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .or_else(|_| std::fs::read_to_string("/etc/hostname"))
     {
-        return name.trim().as_bytes().to_vec();
+        let mut name = [0u8; 256];
+        // SAFETY: the buffer is ours and its length is passed.
+        if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } == 0 {
+            let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+            if len > 0 {
+                return name[..len].to_vec();
+            }
+        }
     }
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))

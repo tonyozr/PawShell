@@ -1,5 +1,8 @@
-//! The session: lock, sign out, restart, shut down, through logind
-//! (`loginctl`, `systemctl`), which lets the active local user do them.
+//! The session: lock, sign out, restart, shut down. With systemd, through
+//! logind (`loginctl`, `systemctl`), which lets the active local user do
+//! them. Without it (FreeBSD, Linux without systemd), through ConsoleKit2
+//! on the system bus, which asks polkit as logind does; failing that,
+//! shutdown(8), which FreeBSD lets members of the `operator` group run.
 
 use std::process::Command;
 
@@ -22,6 +25,10 @@ pub fn lock() -> anyhow::Result<()> {
             return crate::spawn(Command::new(program).args(args)).map_err(Into::into);
         }
     }
+    anyhow::ensure!(
+        crate::on_path("loginctl"),
+        "no screen locker found (install xsecurelock, i3lock, slock or xlockmore)"
+    );
     run("loginctl", &["lock-session"])
 }
 
@@ -29,15 +36,53 @@ pub fn lock() -> anyhow::Result<()> {
 /// PawShell; logind is asked too, so that anything left behind goes.
 pub fn sign_out() -> anyhow::Result<()> {
     match std::env::var("XDG_SESSION_ID") {
-        Ok(id) if !id.is_empty() => run("loginctl", &["terminate-session", &id]),
+        Ok(id) if !id.is_empty() && crate::on_path("loginctl") => {
+            run("loginctl", &["terminate-session", &id])
+        }
         _ => Ok(()),
     }
 }
 
 pub fn restart() -> anyhow::Result<()> {
-    run("systemctl", &["reboot"])
+    power("reboot", "Reboot", &["-r", "now"])
 }
 
 pub fn shut_down() -> anyhow::Result<()> {
-    run("systemctl", &["poweroff"])
+    // shutdown(8): FreeBSD powers off with -p; elsewhere -h halts and, as
+    // a rule, powers off.
+    let halt = if cfg!(target_os = "freebsd") {
+        "-p"
+    } else {
+        "-h"
+    };
+    power("poweroff", "PowerOff", &[halt, "now"])
+}
+
+/// systemd's `systemctl <verb>`, else ConsoleKit2's `<method>`, else
+/// `shutdown <args>`.
+fn power(verb: &str, method: &str, args: &[&str]) -> anyhow::Result<()> {
+    if crate::on_path("systemctl") {
+        return run("systemctl", &[verb]);
+    }
+    match consolekit(method) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            log::info!("ConsoleKit {method}: {err:#}; trying shutdown(8)");
+            run("shutdown", args)
+        }
+    }
+}
+
+/// Calls a ConsoleKit2 manager method that takes `interactive` (polkit may
+/// then ask for a password through the session's agent).
+fn consolekit(method: &str) -> anyhow::Result<()> {
+    let bus = zbus::blocking::Connection::system()?;
+    bus.call_method(
+        Some("org.freedesktop.ConsoleKit"),
+        "/org/freedesktop/ConsoleKit/Manager",
+        Some("org.freedesktop.ConsoleKit.Manager"),
+        method,
+        &(true,),
+    )?;
+    Ok(())
 }

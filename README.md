@@ -56,6 +56,8 @@ file, in `target/dist`; the *Installers* GitHub workflow builds both, and a
   appended. `sh pawshell-….run` installs (the options of
   `packaging/install.sh` apply, `--uninstall` too); `--extract [DIR]`,
   `unzip` or an archive manager unpacks it.
+- FreeBSD: `pawshell-<version>.pkg`, an ordinary pkg(8) package (see
+  *FreeBSD* below).
 
 ### Linux (X11)
 
@@ -103,6 +105,8 @@ Settings for the session go in `~/.config/PawShell/session.env`, one
 | `PAWSHELL_WM=xfwm4` | Another window manager instead of Openbox. |
 | `QT_QPA_PLATFORMTHEME=kde` | Qt apps with KDE's platform theme (needs `plasma-integration`) instead of the portal's. |
 | `PAWSHELL_COMPOSITOR=off` | No compositor (square windows), e.g. if picom misbehaves with your graphics driver. |
+| `PAWSHELL_PICOM_BACKEND=glx` | picom's backend. By default `xrender` unless `glxinfo` (mesa-demos) reports accelerated OpenGL: GLX on a software renderer (virtual machines) leaves windows black. |
+| `PAWSHELL_XRANDR="--output HDMI-1 --mode 2560x1440"` | Display modes at session start, as xrandr's arguments. Without it, KDE Plasma's saved display layout (KScreen) is applied when there is one. |
 
 In a virtual machine, turn on 3D acceleration for the display if you can:
 everything is drawn on the CPU otherwise, slowly.
@@ -120,6 +124,47 @@ DISPLAY=:5 GDK_BACKEND=x11 PATH=$PWD/target/release:$PATH \
 
 In Xephyr picom does not show windows opened after it starts, so the
 command above leaves it off.
+
+### FreeBSD
+
+The same X11 session as on Linux, with what FreeBSD has in place of
+Linux's services: ConsoleKit2 instead of logind (restart and shut down;
+shutdown(8) for the `operator` group otherwise), ifconfig(8) instead of
+NetworkManager, the kernel's OSS mixer when no PulseAudio or PipeWire
+server runs, `kern.proc.pathname` instead of procfs. Everything lives
+under `/usr/local`, as packages do.
+
+The FreeBSD way is a package, which pkg(8) tracks, updates and removes:
+
+```sh
+pkg install rustup-init pkgconf libxcb libxkbcommon vulkan-loader libglvnd \
+  dbus glib dconf openbox picom setxkbmap xdg-utils cantarell-fonts gnome-backgrounds
+rustup-init -y --profile minimal --default-toolchain none   # as yourself
+cargo xtask dist                         # = make dist: target/dist/pawshell-<version>.pkg
+pkg install ./target/dist/pawshell-*.pkg # as root; pkg delete pawshell removes it
+```
+
+A release build takes about 2 GB of memory per job: with less than that
+per CPU, limit the jobs (`export CARGO_BUILD_JOBS=4`), or rustc fails with
+"the compiler unexpectedly panicked" once swap runs out.
+
+The package needs from the system (the same text is shown after
+installing):
+
+```sh
+sysrc dbus_enable=YES                 # D-Bus system bus
+sysrc sddm_enable=YES                 # or lightdm, gdm, slim
+pw groupmod operator -m <user>        # shutdown(8) without ConsoleKit2
+pkg install xautolock i3lock          # optional: lock after ten idle minutes
+```
+
+Then pick **PawShell** in the login screen's session list, or run
+`startx /usr/local/bin/pawshell-session`. `cargo xtask install` (the
+`install.sh` route) works too, with `doas`, `sudo` or `su` for root, but
+pkg(8) does not know of what it installs.
+
+The port for the ports tree and poudriere is in `packaging/freebsd`; its
+README says how to build from it.
 
 ### Windows
 

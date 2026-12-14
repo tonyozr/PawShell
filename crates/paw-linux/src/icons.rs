@@ -1,6 +1,7 @@
 //! Icon themes (the XDG Icon Theme specification): finds an icon by name in
 //! the user's theme, the themes it inherits and `hicolor`, then
-//! `/usr/share/pixmaps`, and renders it (PNG, SVG) at the size asked for.
+//! `/usr/share/pixmaps`, and renders it (PNG, SVG, XPM) at the size asked
+//! for.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -130,7 +131,7 @@ fn load_theme(name: &str) -> Option<Theme> {
             for file in read.flatten() {
                 let path = file.path();
                 let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                if !matches!(ext, "png" | "svg") {
+                if !matches!(ext, "png" | "svg" | "xpm") {
                     continue;
                 }
                 let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
@@ -174,13 +175,39 @@ pub fn current_theme() -> String {
     .clone()
 }
 
+/// KDE Plasma's icon theme, for a user of it (`kdeglobals` exists): the
+/// `[Icons] Theme` it names, else Plasma's default, Breeze. KDE apps often
+/// name icons only Breeze has (on a FreeBSD desktop with KDE, GNOME's
+/// Adwaita has few of them).
+fn kde_theme() -> Option<String> {
+    static NAME: OnceLock<Option<String>> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let kdeglobals = dirs::config_dir()?.join("kdeglobals");
+        let text = std::fs::read_to_string(kdeglobals).ok()?;
+        let mut in_icons = false;
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('[') {
+                in_icons = line == "[Icons]";
+            } else if in_icons && let Some(name) = line.strip_prefix("Theme=") {
+                return Some(name.trim().to_string());
+            }
+        }
+        Some("breeze".into())
+    })
+    .clone()
+}
+
 /// The themes to search, in order: the user's, what it inherits
-/// (depth first), then `hicolor`.
+/// (depth first), KDE's for a KDE user (and what it inherits), then
+/// `hicolor`.
 fn theme_chain() -> Vec<Arc<Theme>> {
     let mut names = Vec::new();
-    let mut stack = vec![current_theme()];
+    // Taken from the end: the user's theme (and its parents) first.
+    let mut stack: Vec<String> = kde_theme().into_iter().collect();
+    stack.push(current_theme());
     while let Some(name) = stack.pop() {
-        if names.contains(&name) {
+        // Last, whoever inherits it.
+        if names.contains(&name) || name == "hicolor" {
             continue;
         }
         if let Some(t) = theme(&name) {
@@ -190,9 +217,7 @@ fn theme_chain() -> Vec<Arc<Theme>> {
         }
         names.push(name);
     }
-    if !names.iter().any(|n| n == "hicolor") {
-        names.push("hicolor".into());
-    }
+    names.push("hicolor".into());
     names.iter().filter_map(|n| theme(n)).collect()
 }
 
@@ -225,7 +250,7 @@ pub fn lookup(name: &str, size: u32) -> Option<PathBuf> {
         }
     }
     for dir in crate::data_dirs() {
-        for ext in ["png", "svg"] {
+        for ext in ["png", "svg", "xpm"] {
             let path = dir.join("pixmaps").join(format!("{name}.{ext}"));
             if path.is_file() {
                 return Some(path);
@@ -250,7 +275,11 @@ pub fn render(path: &Path, size: u32) -> Option<IconData> {
     if path.extension().is_some_and(|e| e == "svg" || e == "svgz") {
         return render_svg(path, size, size);
     }
-    let mut img = image::open(path).ok()?.into_rgba8();
+    let mut img = if path.extension().is_some_and(|e| e == "xpm") {
+        decode_xpm(&std::fs::read_to_string(path).ok()?)?
+    } else {
+        image::open(path).ok()?.into_rgba8()
+    };
     if img.width() > size * 2 || img.height() > size * 2 {
         let scale = size as f32 / img.width().max(img.height()) as f32;
         img = image::imageops::resize(
@@ -270,6 +299,80 @@ pub fn render(path: &Path, size: u32) -> Option<IconData> {
         height,
         bgra,
     })
+}
+
+/// Decodes an XPM (version 3) image: the format of classic X programs'
+/// icons (xterm's, in `pixmaps`), which `image` does not read. Colours
+/// are `#RGB` hex of any depth or `None`; a named colour (rare in icons)
+/// comes out grey.
+fn decode_xpm(text: &str) -> Option<image::RgbaImage> {
+    // The C strings, in order: values, colours, pixels.
+    let mut strings = text.split('"').skip(1).step_by(2);
+    let values: Vec<usize> = strings
+        .next()?
+        .split_whitespace()
+        .take(4)
+        .map(|v| v.parse().ok())
+        .collect::<Option<_>>()?;
+    let [width, height, colors, chars] = values[..] else {
+        return None;
+    };
+    if width == 0 || height == 0 || chars == 0 || width * height > 1 << 22 {
+        return None;
+    }
+    let mut palette: HashMap<&str, [u8; 4]> = HashMap::new();
+    for _ in 0..colors {
+        let line = strings.next()?;
+        let key = line.get(..chars)?;
+        // "<key> c #RRGGBB", maybe with other visuals (m, s, g) around.
+        let words: Vec<&str> = line.get(chars..)?.split_whitespace().collect();
+        let value = words
+            .iter()
+            .position(|w| *w == "c")
+            .and_then(|i| words.get(i + 1))
+            .copied()
+            .unwrap_or("None");
+        palette.insert(key, xpm_color(value));
+    }
+    let mut img = image::RgbaImage::new(width as u32, height as u32);
+    for y in 0..height {
+        let row = strings.next()?;
+        for x in 0..width {
+            let key = row.get(x * chars..(x + 1) * chars)?;
+            let rgba = palette.get(key).copied().unwrap_or([0; 4]);
+            img.put_pixel(x as u32, y as u32, image::Rgba(rgba));
+        }
+    }
+    Some(img)
+}
+
+/// An XPM colour: `None` (transparent), `#RGB`, `#RRGGBB`, `#RRRRGGGGBBBB`.
+fn xpm_color(value: &str) -> [u8; 4] {
+    if value.eq_ignore_ascii_case("none") {
+        return [0; 4];
+    }
+    let grey = [128, 128, 128, 255];
+    let Some(hex) = value.strip_prefix('#') else {
+        return match value.to_ascii_lowercase().as_str() {
+            "black" => [0, 0, 0, 255],
+            "white" => [255, 255, 255, 255],
+            _ => grey,
+        };
+    };
+    let digits = hex.len() / 3;
+    if !(1..=4).contains(&digits) || hex.len() % 3 != 0 || !hex.is_ascii() {
+        return grey;
+    }
+    let mut rgba = [255; 4];
+    for (i, channel) in rgba.iter_mut().take(3).enumerate() {
+        let Ok(v) = u32::from_str_radix(&hex[i * digits..(i + 1) * digits], 16) else {
+            return grey;
+        };
+        // To 8 bits, whatever the depth.
+        let max = (1u64 << (4 * digits)) - 1;
+        *channel = (v as u64 * 255 / max) as u8;
+    }
+    rgba
 }
 
 /// Renders an SVG to fit `width` × `height` px, keeping its proportions.
@@ -374,4 +477,25 @@ fn mime_of(path: &Path) -> Option<String> {
         _ => return None,
     };
     Some(mime.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn xpm() {
+        let text = r#"/* XPM */
+static char * icon_xpm[] = {
+"3 2 3 1",
+". c None",
+"r c #FF0000",
+"g c #0000FFFF0000",
+"r.g",
+"grr"};"#;
+        let img = super::decode_xpm(text).unwrap();
+        assert_eq!(img.dimensions(), (3, 2));
+        assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(img.get_pixel(1, 0).0, [0, 0, 0, 0]);
+        assert_eq!(img.get_pixel(2, 0).0, [0, 255, 0, 255]);
+        assert_eq!(img.get_pixel(0, 1).0, [0, 255, 0, 255]);
+    }
 }

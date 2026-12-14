@@ -451,12 +451,12 @@ differs is where the data comes from and how the shell talks to the system.
 | Apps window | Start menu's shortcuts and `shell:AppsFolder` | desktop entries |
 | Pins' and apps' icons | `IShellItemImageFactory` | icon theme, from the desktop entry |
 | Menus close on a click into another app | low-level mouse hook while open | XInput 2 raw button events while open |
-| Sound in the menu bar | Core Audio, `IPolicyConfig` | `pactl` |
-| Control Center: radios, network, now playing | `Windows.Devices.Radios`, `NetworkInformation`, media transport controls | `nmcli`, `rfkill`, MPRIS |
+| Sound in the menu bar | Core Audio, `IPolicyConfig` | `pactl`; FreeBSD without a PulseAudio server: OSS, `/dev/sndstat` and mixer(8) |
+| Control Center: radios, network, now playing | `Windows.Devices.Radios`, `NetworkInformation`, media transport controls | `nmcli`, `rfkill`, MPRIS; without NetworkManager (FreeBSD): ifconfig(8), wlan(4) interfaces |
 | Keyboard layout in the menu bar | `GetKeyboardLayout`, `WM_INPUTLANGCHANGEREQUEST` | XKB group and `_XKB_RULES_NAMES` |
 | Background | `HKCU\Control Panel\Desktop`, `IDesktopWallpaper` | `org.gnome.desktop.background` (JPEG XL and SVG converted) |
 | Light/dark, accent | registry (`Personalize`, `DWM`) | `org.gnome.desktop.interface` |
-| Lock, sign out, restart, shut down | `LockWorkStation`, `ExitWindowsEx` | screen locker or logind, `systemctl` |
+| Lock, sign out, restart, shut down | `LockWorkStation`, `ExitWindowsEx` | screen locker or logind, `systemctl`; without systemd (FreeBSD): ConsoleKit2, else shutdown(8) |
 | Small icons on a plate | shell's 128 px "small icon in a frame" is detected and its frame cut off | — (icon themes give real sizes) |
 | Folders in the dock: list (stack), icons in it | `std::fs` + shell icons (`IShellItemImageFactory`) | `std::fs` + icon theme by type (from the extension) |
 | Add a folder to the dock | system folder dialog (`IFileOpenDialog`) | `zenity` or `kdialog`; — XDG Desktop Portal `FileChooser` |

@@ -27,6 +27,17 @@ unset WAYLAND_DISPLAY
 have() { command -v "$1" >/dev/null 2>&1; }
 log() { echo "pawshell-session: $*" >&2; }
 
+# The user's runtime directory (sockets of D-Bus, PulseAudio, PipeWire,
+# the portals). logind makes it on Linux, ConsoleKit2 on FreeBSD
+# (/var/run/user/<uid>); started some other way (startx), make one as Qt
+# and GLib do when it is missing: private, the user's own.
+if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
+    XDG_RUNTIME_DIR="${TMPDIR:-/tmp}/runtime-$(id -u)"
+    (umask 077 && mkdir -p "$XDG_RUNTIME_DIR")
+    chmod 700 "$XDG_RUNTIME_DIR"
+    export XDG_RUNTIME_DIR
+fi
+
 # PawShell's files for the window manager and the compositor: installed
 # next to the binaries (share/pawshell), or in the source tree when run
 # from packaging/.
@@ -52,10 +63,11 @@ if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && have dbus-run-session; then
     exec dbus-run-session -- "$0" "$@"
 fi
 # Services started on demand (portals, the keyring) need to know the display.
+# (systemd's user manager too, where there is one.)
 if have dbus-update-activation-environment; then
-    dbus-update-activation-environment --systemd \
+    dbus-update-activation-environment $(have systemctl && echo --systemd) \
         DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE \
-        QT_QPA_PLATFORMTHEME \
+        XDG_RUNTIME_DIR QT_QPA_PLATFORMTHEME \
         2>/dev/null
 fi
 # The session's systemd target, for the user services of a graphical
@@ -63,6 +75,55 @@ fi
 # Stopped with the session, which stops those services too.
 if have systemctl && systemctl --user start pawshell-session.target 2>/dev/null; then
     trap 'systemctl --user stop pawshell-session.target; kill $(jobs -p) 2>/dev/null' EXIT
+fi
+
+# The displays as the user set them up: the X server starts in a mode of
+# its own choosing, and the desktop that saved the layout is not running
+# here to restore it. PAWSHELL_XRANDR (xrandr's arguments) in session.env,
+# else KScreen's saved layout (KDE Plasma's display settings).
+xrandr_args=${PAWSHELL_XRANDR:-}
+kscreen="${XDG_DATA_HOME:-$HOME/.local/share}/kscreen"
+if [ -z "$xrandr_args" ] && [ -d "$kscreen" ]; then
+    # The newest saved layout (one file per set of connected outputs).
+    layout=$(ls -t "$kscreen" 2>/dev/null | while read -r f; do
+        [ -f "$kscreen/$f" ] && echo "$kscreen/$f" && break
+    done)
+    # KScreen writes one JSON key per line: enough for awk.
+    [ -n "$layout" ] && xrandr_args=$(awk '
+        function flush() {
+            if (name == "") return
+            if (enabled == "false") printf " --output %s --off", name
+            else {
+                printf " --output %s --mode %sx%s --pos %sx%s", name, w, h, x, y
+                if (rate != "") printf " --rate %s", rate
+                printf " --rotate %s", (rotation == 2 ? "left" : rotation == 4 ? "inverted" : rotation == 8 ? "right" : "normal")
+                if (priority == 1) printf " --primary"
+            }
+            name = ""; enabled = ""; rate = ""; x = 0; y = 0; rotation = 1; priority = 0
+        }
+        BEGIN { x = 0; y = 0; rotation = 1 }
+        /^    \{/ { flush() }
+        {
+            line = $0
+            gsub(/[",]/, "", line)
+            split(line, kv, ":")
+            key = kv[1]; gsub(/ /, "", key)
+            value = kv[2]; gsub(/ /, "", value)
+        }
+        key == "enabled" { enabled = value }
+        key == "name" { name = value }
+        key == "width" { w = value }
+        key == "height" { h = value }
+        key == "x" { x = value }
+        key == "y" { y = value }
+        key == "refresh" { rate = value }
+        key == "rotation" { rotation = value }
+        key == "priority" { priority = value }
+        END { flush() }' "$layout")
+fi
+if [ -n "$xrandr_args" ] && have xrandr; then
+    # shellcheck disable=SC2086 # the arguments, split as written
+    xrandr $xrandr_args 2>/dev/null || log "xrandr $xrandr_args failed"
 fi
 
 # Keyboard layouts as GNOME Settings keeps them
@@ -86,8 +147,9 @@ if have gsettings && have setxkbmap; then
 fi
 
 # XSETTINGS for GTK apps: theme, dark style, fonts, scaling, from the same
-# GNOME settings PawShell follows.
-for xsettings in /usr/libexec/gsd-xsettings /usr/lib/gnome-settings-daemon/gsd-xsettings; do
+# GNOME settings PawShell follows. (/usr/local: the BSDs' packages.)
+for xsettings in /usr/libexec/gsd-xsettings /usr/lib/gnome-settings-daemon/gsd-xsettings \
+    /usr/local/libexec/gsd-xsettings; do
     if [ -x "$xsettings" ]; then
         "$xsettings" &
         break
@@ -98,7 +160,11 @@ done
 for agent in /usr/libexec/polkit-gnome-authentication-agent-1 \
     /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1 \
     /usr/libexec/polkit-mate-authentication-agent-1 \
-    /usr/libexec/xfce-polkit /usr/bin/lxpolkit; do
+    /usr/libexec/xfce-polkit /usr/bin/lxpolkit \
+    /usr/local/libexec/polkit-gnome-authentication-agent-1 \
+    /usr/local/libexec/polkit-mate-authentication-agent-1 \
+    /usr/local/lib/libexec/polkit-kde-authentication-agent-1 \
+    /usr/libexec/polkit-kde-authentication-agent-1 /usr/local/bin/lxpolkit; do
     if [ -x "$agent" ]; then
         "$agent" &
         break
@@ -112,7 +178,18 @@ if [ "${PAWSHELL_COMPOSITOR:-auto}" != off ]; then
     if have picom; then
         picom_conf="$config/picom.conf"
         [ -f "$picom_conf" ] || picom_conf="$share/picom.conf"
-        picom --config "$picom_conf" &
+        # Its GLX backend wants hardware OpenGL. On a software renderer
+        # (llvmpipe: virtual machines, drivers without 3D) it misses what
+        # windows draw: the desktop stays black, menus never show. The
+        # XRender backend draws there, so it is the one unless glxinfo (in
+        # mesa-demos) says the GL is accelerated. PAWSHELL_PICOM_BACKEND
+        # overrides.
+        backend=${PAWSHELL_PICOM_BACKEND:-}
+        if [ -z "$backend" ] && ! { have glxinfo &&
+            glxinfo -B 2>/dev/null | grep -q 'Accelerated: yes'; }; then
+            backend=xrender
+        fi
+        picom --config "$picom_conf" ${backend:+--backend "$backend"} &
     elif have xcompmgr; then
         xcompmgr -c &
     else
@@ -121,14 +198,16 @@ if [ "${PAWSHELL_COMPOSITOR:-auto}" != off ]; then
 fi
 
 # Lock the screen when logind asks (suspend, `loginctl lock-session`).
-if have xss-lock; then
-    for locker in xsecurelock i3lock slock; do
-        if have "$locker"; then
-            xss-lock -- "$locker" &
-            break
-        fi
-    done
-fi
+# Without logind (FreeBSD), xautolock locks after ten idle minutes.
+for locker in xsecurelock i3lock slock; do
+    have "$locker" || continue
+    if have xss-lock && have loginctl; then
+        xss-lock -- "$locker" &
+    elif have xautolock; then
+        xautolock -time 10 -locker "$locker" &
+    fi
+    break
+done
 
 # The window manager.
 wm=""
@@ -144,7 +223,9 @@ openbox_theme() {
     variant=Light
     [ "$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null)" = "'prefer-dark'" ] &&
         variant=Dark
-    sed -i -E "s/PawShell-(Dark|Light)/PawShell-$variant/" "$openbox_rc"
+    # Not `sed -i`: GNU and BSD sed take its argument differently.
+    sed -E "s/PawShell-(Dark|Light)/PawShell-$variant/" "$openbox_rc" >"$openbox_rc.new" &&
+        mv "$openbox_rc.new" "$openbox_rc"
 }
 if [ "$wm" = openbox ] && [ -f "$share/openbox/rc.xml" ]; then
     openbox_rc="$config/openbox/rc.xml"

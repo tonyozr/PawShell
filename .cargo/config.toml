@@ -1,3 +1,9 @@
 [alias]
 # Project tasks (the Rust way of `make install`): see xtask/src/main.rs.
 xtask = "run --quiet --package xtask --"
+
+# FreeBSD: packages' libraries (libxcb, libxkbcommon) are in /usr/local/lib,
+# which the linker does not search by itself. (The ports framework passes
+# it through RUSTFLAGS, which takes the place of this.)
+[target.'cfg(target_os = "freebsd")']
+rustflags = ["-L", "native=/usr/local/lib"]

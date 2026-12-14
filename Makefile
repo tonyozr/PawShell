@@ -5,7 +5,8 @@
 #   make release     release build and run
 #   make install     release build, installed and set up as a session
 #   make uninstall   back to the system's own shell
-#   make dist        an installer in target/dist (Windows MSI, Linux .run)
+#   make dist        an installer in target/dist (Windows MSI, Linux .run,
+#                    FreeBSD .pkg)
 #   make check       format check, clippy, tests
 
 CARGO ?= cargo

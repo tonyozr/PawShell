@@ -54,3 +54,9 @@ debug = "line-tables-only"
 # vendor/README.md); to drop once GPUI does it.
 [patch.crates-io]
 gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
+# FreeBSD: GPUI kept parts gpui_platform_linux uses for Linux alone (see
+# vendor/README.md). To drop once GPUI builds on FreeBSD as it is.
+gpui = { path = "vendor/gpui" }
+# X11: the screen size as it is now, not as it was at connection (see
+# vendor/README.md). To drop once GPUI does it.
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }

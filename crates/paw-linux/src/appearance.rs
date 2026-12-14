@@ -235,10 +235,26 @@ pub fn watch(changed: impl Fn() + Send + Sync + 'static) {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        // SAFETY: prctl is async-signal-safe; it ends the monitor with us.
+        // SAFETY: prctl and procctl are plain syscalls, async-signal-safe;
+        // they end the monitor with us.
+        #[cfg(target_os = "linux")]
         unsafe {
             command.pre_exec(|| {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+        // FreeBSD's equivalent: procctl(2) PROC_PDEATHSIG_CTL on itself.
+        #[cfg(target_os = "freebsd")]
+        unsafe {
+            command.pre_exec(|| {
+                let mut signal: libc::c_int = libc::SIGTERM;
+                libc::procctl(
+                    libc::P_PID,
+                    0,
+                    libc::PROC_PDEATHSIG_CTL,
+                    (&raw mut signal).cast(),
+                );
                 Ok(())
             });
         }

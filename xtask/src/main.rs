@@ -22,6 +22,8 @@
 //! - Linux: `pawshell-<version>-<arch>.run`, a script with a zip archive
 //!   appended (`packaging/linux/run-header.sh`): run, it installs; `unzip`
 //!   opens it. Needs `zip`.
+//! - FreeBSD: `pawshell-<version>.pkg`, a pkg(8) package with what the
+//!   port in `packaging/freebsd` installs; `pkg install ./pawshell-….pkg`.
 
 use std::path::Path;
 #[cfg(windows)]
@@ -287,7 +289,14 @@ fn dist(root: &Path) -> anyhow::Result<()> {
     let msi = dist.join(format!("PawShell-{VERSION}-x64.msi"));
     let wix = std::env::var_os("PAWSHELL_WIX").unwrap_or_else(|| "wix".into());
     let status = Command::new(&wix)
-        .args(["build", "-arch", "x64", "-ext", "WixToolset.UI.wixext", "-d"])
+        .args([
+            "build",
+            "-arch",
+            "x64",
+            "-ext",
+            "WixToolset.UI.wixext",
+            "-d",
+        ])
         .arg(format!("Version={VERSION}"))
         .arg("-d")
         .arg(format!("SourceDir={}", stage.display()))
@@ -310,7 +319,7 @@ fn dist(root: &Path) -> anyhow::Result<()> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "freebsd")))]
 fn dist(root: &Path) -> anyhow::Result<()> {
     run_cmd(Command::new(env!("CARGO")).args(["build", "--release", "-p", "paw-shell"]))?;
     let dist = root.join("target").join("dist");
@@ -348,8 +357,229 @@ fn dist(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// FreeBSD: a pkg(8) package, `pawshell-<version>.pkg`, with what the port
+/// (`packaging/freebsd`) puts in it: `install.sh` stages the files under
+/// `/usr/local`, and `pkg create` packs them, owned by root, with the
+/// port's description and post-install message. Its dependencies: the
+/// packages of the libraries `pawshell` links (as `ldd` finds them), and
+/// the programs the session runs; each as installed here, else as the
+/// repository has it. `pkg install ./pawshell-<version>.pkg` installs it
+/// and fetches what it depends on.
+#[cfg(target_os = "freebsd")]
+fn dist(root: &Path) -> anyhow::Result<()> {
+    const PREFIX: &str = "/usr/local";
+    run_cmd(Command::new(env!("CARGO")).args(["build", "--release", "-p", "paw-shell"]))?;
+    let dist = root.join("target").join("dist");
+    let work = dist.join("freebsd");
+    fresh_dir(&work)?;
+    let stage = work.join("root");
+    run_cmd(
+        Command::new("sh")
+            .arg(root.join("packaging/install.sh"))
+            .arg("--prebuilt")
+            .env("DESTDIR", &stage)
+            .env("PREFIX", PREFIX)
+            .env("SESSIONS", format!("{PREFIX}/share/xsessions")),
+    )?;
+
+    // Every file staged, relative to the prefix; root's, whoever builds.
+    let mut files = Vec::new();
+    list_files(&stage.join(&PREFIX[1..]), "", &mut files)?;
+    files.sort();
+    let plist = work.join("plist");
+    std::fs::write(
+        &plist,
+        format!("@owner root\n@group wheel\n{}\n", files.join("\n")),
+    )?;
+
+    let binary = stage.join(&PREFIX[1..]).join("bin/pawshell");
+    let mut deps = linked_packages(&binary)?;
+    // What the session runs (RUN_DEPENDS and the default options in the
+    // port's Makefile), and what GPUI loads at run time rather than links:
+    // Vulkan, and EGL (libglvnd) for its GL fallback.
+    for name in [
+        "dbus",
+        "glib",
+        "openbox",
+        "setxkbmap",
+        "xdg-utils",
+        "dconf",
+        "picom",
+        "vulkan-loader",
+        "libglvnd",
+        // The look GNOME's settings name by default: Cantarell, the
+        // Adwaita background.
+        "cantarell-fonts",
+        "gnome-backgrounds",
+    ] {
+        if !deps.iter().any(|(n, _, _)| n == name) {
+            deps.push(package(name)?);
+        }
+    }
+    deps.sort();
+
+    let freebsd = root.join("packaging/freebsd");
+    let descr = std::fs::read_to_string(freebsd.join("pkg-descr"))?;
+    let message = std::fs::read_to_string(freebsd.join("pkg-message"))?;
+    let abi = command_output(Command::new("pkg").args(["config", "abi"]))?;
+    // UCL, as the ports' manifests; the message is the port's pkg-message.
+    let mut manifest = String::new();
+    for (key, value) in [
+        ("name", "pawshell"),
+        ("version", VERSION),
+        ("origin", "x11/pawshell"),
+        (
+            "comment",
+            "Minimal desktop shell with a global menu bar and a dock",
+        ),
+        ("desc", descr.trim_end()),
+        ("maintainer", "tony.ozr@gmail.com"),
+        ("www", "https://github.com/tonyozr/PawShell"),
+        ("abi", abi.as_str()),
+        ("prefix", PREFIX),
+        ("licenselogic", "single"),
+    ] {
+        manifest.push_str(&format!("{key}: {}\n", ucl_string(value)));
+    }
+    manifest.push_str("categories: [\"x11\"]\nlicenses: [\"MIT\"]\ndeps: {\n");
+    for (name, origin, version) in &deps {
+        manifest.push_str(&format!(
+            "  {}: {{ origin: {}, version: {} }},\n",
+            ucl_string(name),
+            ucl_string(origin),
+            ucl_string(version)
+        ));
+    }
+    manifest.push_str("}\nmessages: ");
+    manifest.push_str(&message);
+    let manifest_path = work.join("manifest");
+    std::fs::write(&manifest_path, manifest)?;
+
+    run_cmd(
+        Command::new("pkg")
+            .arg("create")
+            .arg("-M")
+            .arg(&manifest_path)
+            .arg("-p")
+            .arg(&plist)
+            .arg("-r")
+            .arg(&stage)
+            .arg("-o")
+            .arg(&dist),
+    )?;
+    println!("{}", dist.join(format!("pawshell-{VERSION}.pkg")).display());
+    Ok(())
+}
+
+/// The files under `dir`, as paths relative to it (`bin/pawshell`).
+#[cfg(target_os = "freebsd")]
+fn list_files(dir: &Path, prefix: &str, files: &mut Vec<String>) -> anyhow::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+        if entry.file_type()?.is_dir() {
+            list_files(&entry.path(), &format!("{name}/"), files)?;
+        } else {
+            files.push(name);
+        }
+    }
+    Ok(())
+}
+
+/// The packages whose libraries `binary` links itself (its `NEEDED`
+/// entries, not what those pull in): (name, origin, version). The base
+/// system's own (/lib, /usr/lib) are no package's.
+#[cfg(target_os = "freebsd")]
+fn linked_packages(binary: &Path) -> anyhow::Result<Vec<(String, String, String)>> {
+    let dynamic = command_output(Command::new("readelf").arg("-d").arg(binary))?;
+    let needed: Vec<&str> = dynamic
+        .lines()
+        .filter(|l| l.contains("(NEEDED)"))
+        .filter_map(|l| l.split_once('[')?.1.split_once(']').map(|(n, _)| n))
+        .collect();
+    // Where each is found: `name => path`.
+    let found = command_output(Command::new("ldd").args(["-f", "%o %p\n"]).arg(binary))?;
+    let libraries = found.lines().filter_map(|l| {
+        let (name, path) = l.split_once(' ')?;
+        needed.contains(&name).then_some(path)
+    });
+    let mut deps: Vec<(String, String, String)> = Vec::new();
+    for library in libraries.filter(|l| l.starts_with("/usr/local/")) {
+        // `pkg which -q` names the owner as name-version.
+        let owner = command_output(Command::new("pkg").args(["which", "-q", library]))
+            .with_context(|| format!("no installed package has {library}"))?;
+        let dep = installed(&owner)?;
+        if !deps.contains(&dep) {
+            deps.push(dep);
+        }
+    }
+    Ok(deps)
+}
+
+/// A package by name, as installed, else as the repository has it.
+#[cfg(target_os = "freebsd")]
+fn package(name: &str) -> anyhow::Result<(String, String, String)> {
+    installed(name).or_else(|_| {
+        let line = command_output(Command::new("pkg").args(["rquery", "-U", "%n\t%o\t%v", name]))
+            .with_context(|| {
+            format!("package {name}: neither installed nor in a repository")
+        })?;
+        split_package(line.lines().next().unwrap_or_default(), name)
+    })
+}
+
+/// An installed package (`name` or `name-version`): (name, origin, version).
+#[cfg(target_os = "freebsd")]
+fn installed(name: &str) -> anyhow::Result<(String, String, String)> {
+    let line = command_output(Command::new("pkg").args(["query", "%n\t%o\t%v", name]))?;
+    split_package(&line, name)
+}
+
+#[cfg(target_os = "freebsd")]
+fn split_package(line: &str, name: &str) -> anyhow::Result<(String, String, String)> {
+    let mut fields = line.split('\t').map(str::to_string);
+    match (fields.next(), fields.next(), fields.next()) {
+        (Some(n), Some(o), Some(v)) if !n.is_empty() => Ok((n, o, v)),
+        _ => bail!("package {name}: unexpected pkg output {line:?}"),
+    }
+}
+
+/// A double-quoted UCL (JSON) string.
+#[cfg(target_os = "freebsd")]
+fn ucl_string(value: &str) -> String {
+    let mut out = String::from('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Runs a command and returns its standard output, trimmed; fails on a
+/// non-zero exit or no output.
+#[cfg(target_os = "freebsd")]
+fn command_output(cmd: &mut Command) -> anyhow::Result<String> {
+    let out = cmd
+        .output()
+        .with_context(|| format!("cannot run {cmd:?}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || text.is_empty() {
+        bail!(
+            "{cmd:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(text)
+}
+
 /// Copies a folder and everything in it.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "freebsd")))]
 fn copy_tree(from: &Path, to: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {

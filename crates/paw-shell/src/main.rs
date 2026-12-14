@@ -62,6 +62,19 @@ fn main() {
         // SAFETY: single-threaded at this point.
         unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
     }
+    // GPUI finds the system's fonts through fontdb, which reads fontconfig's
+    // /etc/fonts/fonts.conf. The BSDs keep it under /usr/local/etc: without
+    // this, fontdb would scan the font folders blind (no aliases, no
+    // sans-serif). The same file fontconfig itself reads, so the apps we
+    // start inherit no change.
+    #[cfg(not(any(windows, target_os = "linux")))]
+    if std::env::var_os("FONTCONFIG_FILE").is_none() {
+        let conf = std::path::Path::new("/usr/local/etc/fonts/fonts.conf");
+        if !std::path::Path::new("/etc/fonts/fonts.conf").exists() && conf.exists() {
+            // SAFETY: single-threaded at this point.
+            unsafe { std::env::set_var("FONTCONFIG_FILE", conf) };
+        }
+    }
 
     #[allow(unused_mut)]
     let mut config = Config::load_or_create();
