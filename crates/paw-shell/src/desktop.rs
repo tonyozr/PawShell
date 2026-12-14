@@ -52,6 +52,9 @@ pub struct DesktopView {
     /// The display this desktop is on (platform id): its background may be
     /// its own.
     monitor: Option<String>,
+    /// The frame last fitted to the display (physical px): the window
+    /// follows its display's size (a resolution or scale change).
+    frame: Option<(i32, i32, i32, i32)>,
 }
 
 /// Exit code asking the session supervisor (pawsession) to start PawShell
@@ -144,7 +147,9 @@ impl DesktopView {
             _clock: clock,
             _keyboard_poll: keyboard_poll,
             monitor: None,
+            frame: None,
         };
+        view.frame = view.display_frame(window, cx);
         // Every frame resampled before the first knead: none is drawn late.
         let pixels = (PAW_SIZE * window.scale_factor()).round() as u32;
         cx.background_spawn(async move {
@@ -1005,8 +1010,45 @@ impl DesktopView {
     }
 }
 
+impl DesktopView {
+    /// The whole display this desktop is on, in physical px.
+    fn display_frame(&self, window: &Window, cx: &App) -> Option<(i32, i32, i32, i32)> {
+        let screen = window.display(cx)?.bounds();
+        let scale = window.scale_factor();
+        Some((
+            (f32::from(screen.origin.x) * scale).round() as i32,
+            (f32::from(screen.origin.y) * scale).round() as i32,
+            (f32::from(screen.size.width) * scale).round() as i32,
+            (f32::from(screen.size.height) * scale).round() as i32,
+        ))
+    }
+
+    /// Opened at its display's size, the window keeps covering it when the
+    /// size changes; otherwise the menu bar's right end (tray, clock) is
+    /// left beyond a smaller screen. Moved outside of rendering: moving a
+    /// window sends it messages.
+    fn fit_display(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(frame) = self.display_frame(window, cx) else {
+            return;
+        };
+        if self.frame == Some(frame) {
+            return;
+        }
+        log::info!("desktop: display is now {frame:?}; fitting the window");
+        self.frame = Some(frame);
+        let handle = platform::native_handle(window);
+        cx.spawn(async move |_, cx| {
+            platform::set_frame(handle, frame.0, frame.1, frame.2, frame.3, 0);
+            // The dock places itself when drawn: at the new bottom now.
+            cx.update(|cx| cx.refresh_windows());
+        })
+        .detach();
+    }
+}
+
 impl Render for DesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.fit_display(window, cx);
         let unseen = crate::notify::history(cx).read(cx).unseen > 0;
         let state = self.state.read(cx);
         let bar_colors = MenuBarColors::over(state.bright_menubar);
