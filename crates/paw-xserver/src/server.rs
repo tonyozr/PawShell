@@ -705,10 +705,6 @@ pub(crate) struct Shared {
     fonts: OnceLock<Arc<dyn Fonts>>,
     bitmaps: AtomicU64,
     started: Instant,
-    /// Diagnostics (temporary): damage per top-level, logged each second.
-    damage_count: Mutex<HashMap<u32, (Instant, u32)>>,
-    /// Diagnostics (temporary): clients traced until then (a menu shown).
-    trace: Mutex<HashMap<u32, Instant>>,
 }
 
 /// Events to send once the state lock is let go: (client, event).
@@ -729,8 +725,6 @@ impl Shared {
             fonts: OnceLock::new(),
             bitmaps: AtomicU64::new(1),
             started: Instant::now(),
-            damage_count: Mutex::new(HashMap::new()),
-            trace: Mutex::new(HashMap::new()),
         }
     }
 
@@ -749,44 +743,9 @@ impl Shared {
     }
 
     fn damage(&self, top: u32) {
-        {
-            let mut counts = lock(&self.damage_count);
-            let (since, n) = counts.entry(top).or_insert((Instant::now(), 0));
-            *n += 1;
-            if since.elapsed().as_secs() >= 1 {
-                log::info!("window {top:#x}: {n} updates in {:?}", since.elapsed());
-                // Diagnostics (temporary): what a client drawing on and on
-                // asks, a third of a second, twice a minute at most.
-                static SAMPLED: Mutex<Option<Instant>> = Mutex::new(None);
-                let mut sampled = lock(&SAMPLED);
-                if *n >= 8 && sampled.is_none_or(|t| t.elapsed().as_secs() >= 30) {
-                    let owner = self
-                        .state
-                        .try_lock()
-                        .ok()
-                        .and_then(|state| state.windows.get(&top).map(|w| w.owner));
-                    if let Some(owner) = owner {
-                        *sampled = Some(Instant::now());
-                        lock(&self.trace).insert(
-                            owner,
-                            Instant::now() + std::time::Duration::from_millis(300),
-                        );
-                    }
-                }
-                *since = Instant::now();
-                *n = 0;
-            }
-        }
         if lock(&self.damaged).insert(top) {
             self.host(HostEvent::Damaged(top));
         }
-    }
-
-    /// Diagnostics (temporary).
-    fn traced(&self, client: u32) -> bool {
-        lock(&self.trace)
-            .get(&client)
-            .is_some_and(|until| Instant::now() < *until)
     }
 
     /// The pointer anywhere on the screen (over other apps too), for
@@ -816,45 +775,6 @@ impl Shared {
 
     fn send(&self, events: Outbox) {
         for (client, mut event) in events {
-            if self.traced(client) {
-                let kind = if event[0] == GENERIC_EVENT && event.len() >= 52 {
-                    let w = |at: usize| {
-                        u32::from_le_bytes(event[at..at + 4].try_into().unwrap_or([0; 4]))
-                    };
-                    let kind = u16::from_le_bytes([event[8], event[9]]);
-                    let extra = if (4..=6).contains(&kind) && event.len() >= 84 {
-                        format!(" buttons {:x}", w(80))
-                    } else if kind == 7 || kind == 8 {
-                        format!(
-                            " mode {} detail {} focus {}",
-                            event[18], event[19], event[49]
-                        )
-                    } else {
-                        String::new()
-                    };
-                    format!(
-                        "generic {}.{kind} win {:x} root {},{} at {},{} detail {}{extra}",
-                        event[1],
-                        w(24),
-                        (w(32) as i32) >> 16,
-                        (w(36) as i32) >> 16,
-                        (w(40) as i32) >> 16,
-                        (w(44) as i32) >> 16,
-                        w(16)
-                    )
-                } else if event[0] == GENERIC_EVENT {
-                    format!("generic {}", event[1])
-                } else {
-                    format!("{}", event[0] & 0x7f)
-                };
-                let word =
-                    |at: usize| u32::from_le_bytes(event[at..at + 4].try_into().unwrap_or([0; 4]));
-                log::info!(
-                    "trace c{client} event {kind} [{:x} {:x}]",
-                    word(4),
-                    word(12)
-                );
-            }
             let conn = lock(&self.conns).get(&client).cloned();
             if let Some(conn) = conn {
                 let seq = conn.seq.load(Ordering::Relaxed) as u16;
@@ -1012,13 +932,6 @@ impl Shared {
         let mut out = Outbox::new();
         {
             let mut state = self.state();
-            // Diagnostics (temporary).
-            log::info!(
-                "host {} {top:#x} (override-redirect {:?}, focus {:x?})",
-                if active { "activated" } else { "deactivated" },
-                state.windows.get(&top).map(|w| w.override_redirect),
-                state.focus
-            );
             // Override-redirect windows (menus) take no focus; whatever
             // activated their host window, the focus stays.
             if state.windows.get(&top).is_none_or(|w| w.override_redirect) {
@@ -1402,17 +1315,11 @@ impl Shared {
         let time = self.time();
         let mut out = Outbox::new();
         {
-            let waited = Instant::now();
             let mut state = self.state();
-            if waited.elapsed().as_millis() > 30 {
-                log::info!("key waited {:?} for the server state", waited.elapsed());
-            }
             let Some(key) = keymap::press(name, state.group) else {
-                // Diagnostics (temporary): names, not typed characters.
+                // Names only, never typed characters.
                 if name.chars().count() > 1 {
-                    log::info!("key {name:?}: not on the keyboard");
-                } else {
-                    log::info!("a character key not on the keyboard");
+                    log::debug!("key {name:?}: not on the keyboard");
                 }
                 return;
             };
@@ -1433,17 +1340,6 @@ impl Shared {
                 };
                 mods | state.buttons | group
             };
-            // Diagnostics (temporary): what the client does after a key.
-            let traced = state.keyboard_grab.map(|(_, c)| c).or_else(|| {
-                state
-                    .focus
-                    .and_then(|f| state.windows.get(&f))
-                    .map(|w| w.owner)
-            });
-            if let Some(client) = traced {
-                lock(&self.trace)
-                    .insert(client, Instant::now() + std::time::Duration::from_secs(1));
-            }
             if let Some((window, client)) = state.keyboard_grab {
                 let root = state.root_origin(top).unwrap_or((0, 0));
                 let e = event_bytes(
@@ -1493,13 +1389,6 @@ impl Shared {
                 path.extend(state.path_between(start, inner));
                 propagate(&state, &path, mask)
             });
-            if press {
-                // Diagnostics (temporary): where presses go, not which.
-                log::info!(
-                    "key press on {top:#x}: to {to:x?} (focus {:x?}, path {path:x?})",
-                    state.focus
-                );
-            }
             if let Some((window, client)) = to {
                 let root = state.root_origin(top).unwrap_or((0, 0));
                 let e = event_bytes(
@@ -1941,28 +1830,7 @@ fn requests(
             damaged: None,
             big_requests: false,
         };
-        let traced = shared.traced(client);
         let reply = request(&mut ctx, major, header[1], &body);
-        if traced {
-            // Diagnostics (temporary): the request, its first words.
-            let head: Vec<String> = body
-                .chunks(4)
-                .take(3)
-                .map(|w| format!("{:x}", u32::from_le_bytes(w.try_into().unwrap_or([0; 4]))))
-                .collect();
-            let answer = match reply.as_deref() {
-                Some([0, code, ..]) => format!("ERROR {code}"),
-                Some(r) if r.len() >= 12 => format!("reply {:02x?}", &r[8..12.min(r.len())]),
-                Some(_) => "reply".into(),
-                None => String::new(),
-            };
-            log::info!(
-                "trace c{client} #{seq} req {major}.{} len {} [{}] {answer}",
-                header[1],
-                body.len(),
-                head.join(" ")
-            );
-        }
         if let Some(bytes) = reply {
             lock(&conn.writer).write_all(&bytes)?;
         }
@@ -2560,7 +2428,6 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
         // DestroyWindow / DestroySubwindows: only clients' own windows.
         4 | 5 => {
             let id = r.u32();
-            log::info!("client {} destroys {id:#x}", ctx.client);
             let mut hosts = Vec::new();
             {
                 let mut state = shared.state();
@@ -2633,30 +2500,6 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
         8 | 10 => {
             let id = r.u32();
             let map = major == 8;
-            {
-                // Diagnostics (temporary): menus and other overlays.
-                let state = shared.state();
-                if let Some(w) = state.windows.get(&id)
-                    && w.override_redirect
-                    && w.parent == ROOT
-                {
-                    if map {
-                        lock(&shared.trace).insert(
-                            ctx.client,
-                            Instant::now() + std::time::Duration::from_secs(2),
-                        );
-                    }
-                    log::info!(
-                        "client {} {} override-redirect {id:#x} {}x{}+{}+{}",
-                        ctx.client,
-                        if map { "maps" } else { "unmaps" },
-                        w.w,
-                        w.h,
-                        w.x,
-                        w.y
-                    );
-                }
-            }
             match ctx.target(id) {
                 Some(Target::Native(w)) => {
                     native.act(w.id, if map { Action::Show } else { Action::Minimize })
@@ -3161,7 +3004,6 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             let cursor = r.u32();
             let mut state = shared.state();
             let shape = state.cursors.get(&cursor).copied();
-            log::info!("client {} GrabPointer {window:#x}", ctx.client);
             if state.windows.contains_key(&window) {
                 state.pointer_grab = Some((window, ctx.client, mask, shape));
                 if let Some(top) = state.update_cursor() {
@@ -3185,7 +3027,6 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
         // host's keyboard (menus and overlays are not focused otherwise).
         31 => {
             let window = r.u32();
-            log::info!("client {} GrabKeyboard {window:#x}", ctx.client);
             let top = {
                 let mut state = shared.state();
                 state.windows.contains_key(&window).then(|| {
