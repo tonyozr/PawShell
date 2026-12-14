@@ -683,6 +683,33 @@ pub fn next_keyboard_layout() {
     }
 }
 
+/// Opens the platform's on-screen keyboard.
+pub fn show_virtual_keyboard() {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", "osk.exe"])
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        const KEYBOARDS: &[&str] = &[
+            "onboard",
+            "florence",
+            "matchbox-keyboard",
+            "squeekboard",
+            "wvkbd-mobintl",
+            "xvkbd",
+        ];
+        for name in KEYBOARDS {
+            if paw_freedesktop::spawn(&mut std::process::Command::new(name)).is_ok() {
+                return;
+            }
+        }
+        log::warn!("no on-screen keyboard found");
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Power {
     Lock,

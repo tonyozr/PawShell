@@ -1295,7 +1295,12 @@ impl Render for DesktopView {
                                 .font_weight(FontWeight::BOLD)
                                 .child(layout.clone()),
                         )
-                        .on_click(|_, _, _| platform::next_keyboard_layout());
+                        .on_click(|_, _, _| platform::next_keyboard_layout())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                            menu::close_all(cx);
+                            platform::show_virtual_keyboard();
+                        });
                     (element, DragPreview::Text(layout))
                 }
             };
