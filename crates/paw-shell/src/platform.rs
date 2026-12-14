@@ -581,6 +581,16 @@ pub fn exiting() {
     paw_win32::immersive::exiting();
 }
 
+/// Ends the process with `code` (after `exiting`). Use it, not
+/// `std::process::exit`: on Windows the hosted immersive shell's DLLs hang a
+/// normal exit.
+pub fn exit(code: i32) -> ! {
+    #[cfg(windows)]
+    paw_win32::immersive::end_process(code);
+    #[cfg(not(windows))]
+    std::process::exit(code)
+}
+
 /// The next start tries the immersive shell again, whatever crashes came
 /// before.
 pub fn retry_immersive() {

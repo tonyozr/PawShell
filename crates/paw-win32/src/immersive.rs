@@ -91,6 +91,30 @@ const IMMERSIVE_TRUSTED_AFTER: std::time::Duration = std::time::Duration::from_s
 /// The marker of the running attempt, for `exiting`.
 static MARKER: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
+/// The immersive shell was started in this process: see `end_process`.
+static HOSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ends the process with `code`, without hanging in the immersive shell's
+/// teardown.
+///
+/// `ExitProcess` first ends every other thread, then runs the DLLs' detach
+/// code. SnapLayout.dll's (loaded by twinui) destroys a static tile
+/// collection whose destructor (TileDataRepository's
+/// `UnregisterForStateRepositoryEvents`) queues a task on the MTA pool and
+/// waits for it: no thread is left to run it, so the process hung forever
+/// in `LdrShutdownProcess` (seen on Restart PawShell). Once the immersive
+/// shell was hosted, the process is ended by `TerminateProcess`, which skips
+/// the detach code; the system frees what it held anyway.
+pub fn end_process(code: i32) -> ! {
+    exiting();
+    log::logger().flush();
+    if HOSTED.load(std::sync::atomic::Ordering::SeqCst) {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        let _ = unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+    }
+    std::process::exit(code)
+}
+
 /// Call when the process ends on its own (Restart PawShell, Quit): the
 /// immersive shell did not take it down, so it is started next time.
 pub fn exiting() {
@@ -218,6 +242,7 @@ pub fn start(state_dir: std::path::PathBuf) {
         }
     }
     let _ = std::fs::write(&marker, &windows_part);
+    HOSTED.store(true, std::sync::atomic::Ordering::SeqCst);
     *MARKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(marker.clone());
     no_widgets_prelaunch();
     let debug_log = state_dir.join("immersive-debug.log");

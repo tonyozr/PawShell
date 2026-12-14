@@ -250,6 +250,9 @@ fn main() {
                 cx.quit();
             }
         });
+    // Quit (or Restart without pawsession): end here, not by returning from
+    // main, whose ExitProcess can hang in the immersive shell's DLLs.
+    platform::exit(0);
 }
 
 fn open_surfaces(state: gpui::Entity<ShellState>, cx: &mut App) -> anyhow::Result<()> {

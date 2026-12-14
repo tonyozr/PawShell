@@ -472,8 +472,7 @@ fn run_shell_command(id: u64, state: &Entity<ShellState>, cx: &mut App) {
             platform::retry_immersive();
             if std::env::var_os("PAWSHELL_SUPERVISED").is_some() {
                 // pawsession starts us again.
-                platform::exiting();
-                std::process::exit(RESTART_EXIT_CODE);
+                platform::exit(RESTART_EXIT_CODE);
             }
             if let Ok(exe) = std::env::current_exe() {
                 let _ = std::process::Command::new(exe).spawn();
