@@ -22,6 +22,8 @@ jobs:
       - name: Rust (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: WiX
         run: dotnet tool install --global wix --version 5.0.2
       - name: Build the MSI
@@ -31,7 +33,11 @@ jobs:
         run: |
           $msi = Get-Item target/dist/*.msi
           $p = Start-Process msiexec -ArgumentList '/i', $msi.FullName, '/qn', '/l*v', 'install.log' -Wait -PassThru
-          if ($p.ExitCode -ne 0) { Get-Content install.log -Tail 60; exit $p.ExitCode }
+          if ($p.ExitCode -ne 0) {
+            # The failing action and what led to it.
+            Select-String -Path install.log -Pattern 'Return value 3' -Context 40,2 | Out-String -Width 400
+            exit $p.ExitCode
+          }
           $dir = Join-Path $env:LOCALAPPDATA 'Programs\PawShell'
           foreach ($f in 'pawshell.exe', 'pawsession.exe') {
             if (-not (Test-Path (Join-Path $dir $f))) { throw "$f not installed" }
@@ -62,6 +68,8 @@ jobs:
       - name: Rust (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Build the installer
         run: cargo xtask dist
       - name: Unpack, install, uninstall
