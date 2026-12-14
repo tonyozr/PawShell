@@ -13,6 +13,7 @@
 //! see `draw`) with GPUI.
 
 mod atoms;
+mod auth;
 pub mod draw;
 mod keymap;
 pub mod native;
@@ -37,6 +38,9 @@ pub struct Server {
     pub number: u16,
     /// What `DISPLAY` should say for clients on this machine.
     pub env: String,
+    /// The Xauthority file holding this server's cookie: clients need it as
+    /// `XAUTHORITY` (unless it is the default `~/.Xauthority`).
+    pub xauthority: std::path::PathBuf,
 }
 
 impl Server {
@@ -95,9 +99,13 @@ const LAST_DISPLAY: u16 = 63;
 
 /// Starts serving on the first free display number (TCP on this machine
 /// only, port 6000 + N; on Unix also the usual socket in /tmp/.X11-unix).
+/// Clients must present a MIT-MAGIC-COOKIE-1 made for the run, stored in
+/// the Xauthority file (`$XAUTHORITY`, else `~/.Xauthority`).
 /// Clients are served on threads of their own.
 pub fn start(native: Arc<dyn Native>) -> anyhow::Result<Server> {
-    let shared = Arc::new(server::Shared::new(native));
+    let cookie = auth::new_cookie()?;
+    let xauthority = auth::path()?;
+    let shared = Arc::new(server::Shared::new(native, cookie));
     shared.refresh_look();
     {
         let shared = shared.clone();
@@ -124,6 +132,14 @@ pub fn start(native: Arc<dyn Native>) -> anyhow::Result<Server> {
         let Ok(tcp) = TcpListener::bind(("127.0.0.1", 6000 + number)) else {
             continue;
         };
+        if let Err(err) = auth::store(&xauthority, number, &cookie) {
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{number}"));
+                let _ = std::fs::remove_file(format!("/tmp/.X{number}-lock"));
+            }
+            anyhow::bail!("cannot write {}: {err}", xauthority.display());
+        }
         let clients = Arc::new(AtomicU32::new(1));
         {
             let (shared, clients) = (shared.clone(), clients.clone());
@@ -183,6 +199,7 @@ pub fn start(native: Arc<dyn Native>) -> anyhow::Result<Server> {
             shared,
             number,
             env,
+            xauthority,
         });
     }
     anyhow::bail!("no free X display number up to :{LAST_DISPLAY}")

@@ -412,9 +412,13 @@ through `DISPLAY`. What sets it apart: its windows are the platform's own.
 - **Unknown requests**: ignored when they have no reply; with a reply,
   answered with BadImplementation so the client does not hang.
 - **Listening**: the first free display number, TCP on 127.0.0.1 (port
-  6000 + N); on Unix also `/tmp/.X11-unix/XN` with its lock file. No
-  authorization yet: anything on this machine may connect (and capture
-  windows, which it could do without us too).
+  6000 + N); on Unix also `/tmp/.X11-unix/XN` with its lock file.
+- **Authorization**: MIT-MAGIC-COOKIE-1 only. A random 16-byte cookie per
+  run is stored in the Xauthority file (`$XAUTHORITY`, else
+  `~/.Xauthority`; created 0600 on Unix, entries of other displays kept)
+  as Local (hostname), Internet 127.0.0.1 and Wild entries for display N.
+  `setup` refuses clients without it. The shell exports `XAUTHORITY` to
+  the apps it starts; `pawx` prints it. No SECURITY extension, no xhost.
 - **Trying it**: `cargo run -p paw-xserver` (prints `DISPLAY`), then
   `cargo run -p paw-xserver --example xclient` with that `DISPLAY` lists
   the windows; `move ID X Y [W H]`, `shot ID file.png`, `minimize`,

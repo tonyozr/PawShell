@@ -85,7 +85,10 @@ fn main() {
                 // Apps started from here find it. SAFETY: nothing reads the
                 // environment concurrently this early (the server's threads
                 // do not).
-                unsafe { std::env::set_var("DISPLAY", &server.env) };
+                unsafe {
+                    std::env::set_var("DISPLAY", &server.env);
+                    std::env::set_var("XAUTHORITY", &server.xauthority);
+                }
                 x_server = Some(server);
             }
             Err(err) => log::warn!("X server not started: {err:#}"),

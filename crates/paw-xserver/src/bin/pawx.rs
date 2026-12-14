@@ -6,6 +6,7 @@ fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let server = paw_xserver::start(paw_xserver::native::platform())?;
     println!("DISPLAY={}", server.env);
+    println!("XAUTHORITY={}", server.xauthority.display());
     gpui_platform::application()
         // No windows until a client makes one; stays until killed.
         .with_quit_mode(gpui::QuitMode::Explicit)
