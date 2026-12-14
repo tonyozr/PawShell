@@ -287,7 +287,7 @@ fn dist(root: &Path) -> anyhow::Result<()> {
     let msi = dist.join(format!("PawShell-{VERSION}-x64.msi"));
     let wix = std::env::var_os("PAWSHELL_WIX").unwrap_or_else(|| "wix".into());
     let status = Command::new(&wix)
-        .args(["build", "-arch", "x64", "-d"])
+        .args(["build", "-arch", "x64", "-ext", "WixToolset.UI.wixext", "-d"])
         .arg(format!("Version={VERSION}"))
         .arg("-d")
         .arg(format!("SourceDir={}", stage.display()))
@@ -303,7 +303,8 @@ fn dist(root: &Path) -> anyhow::Result<()> {
         Ok(s) => bail!("wix build failed: {s}"),
         Err(err) => bail!(
             "cannot run {} ({err}); install WiX 5: \
-             dotnet tool install --global wix --version 5.0.2",
+             dotnet tool install --global wix --version 5.0.2 && \
+             wix extension add --global WixToolset.UI.wixext/5.0.2",
             wix.to_string_lossy()
         ),
     }

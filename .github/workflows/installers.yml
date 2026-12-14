@@ -25,7 +25,9 @@ jobs:
         with:
           cache-on-failure: true
       - name: WiX
-        run: dotnet tool install --global wix --version 5.0.2
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add --global WixToolset.UI.wixext/5.0.2
       - name: Build the MSI
         run: cargo xtask dist
       - name: Install, check, uninstall

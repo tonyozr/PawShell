@@ -7,7 +7,8 @@
   session chooser this user's shell (from the next sign-in). Uninstalling
   gives the shell back to Explorer first.
 -->
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package
     Name="PawShell"
     Manufacturer="PawShell"
@@ -20,6 +21,11 @@
       DowngradeErrorMessage="A newer PawShell is already installed."
       Schedule="afterInstallInitialize" />
     <MediaTemplate EmbedCab="yes" />
+
+    <!-- One confirmation (license + Install button) before anything is
+         changed; silent installs (/qn) skip it. -->
+    <WixVariable Id="WixUILicenseRtf" Value="$(sys.SOURCEFILEDIR)License.rtf" />
+    <ui:WixUI Id="WixUI_Minimal" />
 
     <Property Id="ARPCOMMENTS" Value="A minimal desktop shell: replaces Explorer's taskbar and desktop." />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/tonyozr/PawShell" />
