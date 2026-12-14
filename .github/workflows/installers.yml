@@ -44,6 +44,14 @@ jobs:
           }
           $shell = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon').Shell
           if ($shell -notlike '*pawsession*') { throw "session not set: $shell" }
+          # Opened again (maintenance) and repaired: the programs stay.
+          foreach ($args in @('/i', '/f')) {
+            $p = Start-Process msiexec -ArgumentList $args, $msi.FullName, '/qn' -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "msiexec $args exited $($p.ExitCode)" }
+            foreach ($f in 'pawshell.exe', 'pawsession.exe') {
+              if (-not (Test-Path (Join-Path $dir $f))) { throw "$f gone after msiexec $args" }
+            }
+          }
           $p = Start-Process msiexec -ArgumentList '/x', $msi.FullName, '/qn' -Wait -PassThru
           if ($p.ExitCode -ne 0) { exit $p.ExitCode }
           if (Test-Path (Join-Path $dir 'pawshell.exe')) { throw 'not removed' }

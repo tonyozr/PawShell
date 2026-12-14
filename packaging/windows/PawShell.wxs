@@ -73,7 +73,10 @@
       <!-- Also over a copy `cargo xtask install` put there. -->
       <!-- Before the installation script: nothing may come between
            InstallInitialize and RemoveExistingProducts. -->
-      <Custom Action="MakeRoom" Before="InstallInitialize" Condition="NOT REMOVE" />
+      <!-- Only when files will be put in: a new install or an upgrade. In
+           maintenance (the same version opened again) nothing is replaced,
+           and moved files would be gone. -->
+      <Custom Action="MakeRoom" Before="InstallInitialize" Condition="NOT Installed AND NOT REMOVE" />
       <Custom Action="SessionInstall" After="InstallFiles" Condition="NOT REMOVE" />
       <Custom Action="SessionUninstall" Before="RemoveFiles"
         Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
