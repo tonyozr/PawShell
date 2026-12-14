@@ -42,6 +42,9 @@ fn main() {
     // Winlogon starts us in System32; what we start (startup programs,
     // PawShell) begins in the user's folder.
     let _ = std::env::set_current_dir(paw_win32::system::home());
+    if arg.is_none() {
+        clear_old_copies();
+    }
     let mut logger =
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
     // As the session, nobody sees stderr: log to a file.
@@ -62,6 +65,25 @@ fn main() {
         Some(other) => {
             eprintln!("unknown argument {other}; use --install, --uninstall or --preview");
             std::process::exit(2);
+        }
+    }
+}
+
+/// Programs an update moved aside while they ran (`pawshell.exe.old-1`):
+/// deleted once nothing runs them.
+#[cfg(windows)]
+fn clear_old_copies() {
+    let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.to_path_buf()))
+    else {
+        return;
+    };
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().contains(".old-") {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
 }

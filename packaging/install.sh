@@ -8,7 +8,20 @@
 #                                    binaries only, no root (start with
 #                                    `startx ~/.local/bin/pawshell-session`)
 #   packaging/install.sh --uninstall
+#   packaging/install.sh --prebuilt  no build: target/release/pawshell is
+#                                    there (the Linux installer's archive)
 set -eu
+
+# --prebuilt, wherever it is; the other option stays first.
+prebuilt=
+for arg in "$@"; do
+    shift
+    if [ "$arg" = --prebuilt ]; then
+        prebuilt=1
+    else
+        set -- "$@" "$arg"
+    fi
+done
 
 cd "$(dirname "$0")/.."
 PREFIX=${PREFIX:-/usr/local}
@@ -43,7 +56,9 @@ case "${1:-}" in
         ;;
 esac
 
-cargo build --release -p paw-shell
+if [ -z "$prebuilt" ]; then
+    cargo build --release -p paw-shell
+fi
 
 sudo_if_needed "$PREFIX/bin" install -Dm755 target/release/pawshell "$PREFIX/bin/pawshell"
 sudo_if_needed "$PREFIX/bin" install -Dm755 packaging/pawshell-session "$PREFIX/bin/pawshell-session"

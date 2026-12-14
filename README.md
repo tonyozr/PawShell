@@ -42,6 +42,21 @@ With make, the same as shortcuts: `make` / `make run` (debug), `make release`,
 - **Linux/BSD**: runs `packaging/install.sh` (see below; `PREFIX` and
   `--no-session` apply).
 
+### Installers
+
+`cargo xtask dist` (or `make dist`) makes what `make install` does into one
+file, in `target/dist`; the *Installers* GitHub workflow builds both, and a
+`v*` tag publishes them as a release:
+
+- Windows: `PawShell-<version>-x64.msi`, for the current user, no
+  administrator. Installs to `%LOCALAPPDATA%\Programs\PawShell` and makes
+  the session chooser the user's shell; removing it gives the shell back to
+  Explorer. Needs WiX 5 to build (`dotnet tool install --global wix --version 5.0.2`).
+- Linux: `pawshell-<version>-x86_64.run`, a shell script with a zip archive
+  appended. `sh pawshell-….run` installs (the options of
+  `packaging/install.sh` apply, `--uninstall` too); `--extract [DIR]`,
+  `unzip` or an archive manager unpacks it.
+
 ### Linux (X11)
 
 PawShell runs as an X11 session next to a window manager (Openbox by

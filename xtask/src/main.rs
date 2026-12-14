@@ -3,6 +3,7 @@
 //! ```text
 //! cargo xtask install [--no-session]   release build, installed for this user
 //! cargo xtask uninstall                back to the system's own shell
+//! cargo xtask dist                     an installer, in target/dist
 //! ```
 //!
 //! Windows: the programs go to `%LOCALAPPDATA%\Programs\PawShell` (no admin
@@ -14,6 +15,13 @@
 //!
 //! Linux and BSD: `packaging/install.sh` does the work (an X11 session for
 //! the display manager); its options and `PREFIX` apply.
+//!
+//! `dist` makes what `install` does into one file to hand out:
+//! - Windows: an MSI (`packaging/windows/PawShell.wxs`, WiX 5: `wix` on
+//!   PATH, or `WIX`), for this user, no administrator;
+//! - Linux: `pawshell-<version>-<arch>.run`, a script with a zip archive
+//!   appended (`packaging/linux/run-header.sh`): run, it installs; `unzip`
+//!   opens it. Needs `zip`.
 
 use std::path::Path;
 #[cfg(windows)]
@@ -42,8 +50,11 @@ fn run() -> anyhow::Result<()> {
     match task.as_str() {
         "install" => install(&root, &rest),
         "uninstall" => uninstall(&root, &rest),
+        "dist" => dist(&root),
         _ => {
-            eprintln!("usage:\n  cargo xtask install [--no-session]\n  cargo xtask uninstall");
+            eprintln!(
+                "usage:\n  cargo xtask install [--no-session]\n  cargo xtask uninstall\n  cargo xtask dist"
+            );
             std::process::exit(2);
         }
     }
@@ -238,4 +249,116 @@ fn aside_name(dir: &Path, file: &str) -> PathBuf {
         .map(|n| dir.join(format!("{file}.old-{n}")))
         .find(|p| !p.exists())
         .expect("a free name")
+}
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A clean folder in target/dist.
+fn fresh_dir(path: &Path) -> anyhow::Result<()> {
+    if path.exists() {
+        std::fs::remove_dir_all(path)
+            .with_context(|| format!("cannot clear {}", path.display()))?;
+    }
+    std::fs::create_dir_all(path)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn dist(root: &Path) -> anyhow::Result<()> {
+    run_cmd(Command::new(env!("CARGO")).args([
+        "build",
+        "--release",
+        "-p",
+        "paw-shell",
+        "-p",
+        "paw-session",
+    ]))?;
+    let dist = root.join("target").join("dist");
+    let stage = dist.join("windows");
+    fresh_dir(&stage)?;
+    let built = root.join("target").join("release");
+    for name in PROGRAMS {
+        for file in [format!("{name}.exe"), format!("{name}.pdb")] {
+            std::fs::copy(built.join(&file), stage.join(&file))
+                .with_context(|| format!("cannot copy {file}"))?;
+        }
+    }
+    set_manifest(&stage.join("pawshell.exe"))?;
+    let msi = dist.join(format!("PawShell-{VERSION}-x64.msi"));
+    let wix = std::env::var_os("WIX").unwrap_or_else(|| "wix".into());
+    let status = Command::new(&wix)
+        .args(["build", "-arch", "x64", "-d"])
+        .arg(format!("Version={VERSION}"))
+        .arg("-d")
+        .arg(format!("SourceDir={}", stage.display()))
+        .arg("-o")
+        .arg(&msi)
+        .arg(root.join("packaging").join("windows").join("PawShell.wxs"))
+        .status();
+    match status {
+        Ok(s) if s.success() => {
+            println!("{}", msi.display());
+            Ok(())
+        }
+        Ok(s) => bail!("wix build failed: {s}"),
+        Err(err) => bail!(
+            "cannot run {} ({err}); install WiX 5: \
+             dotnet tool install --global wix --version 5.0.2",
+            wix.to_string_lossy()
+        ),
+    }
+}
+
+#[cfg(unix)]
+fn dist(root: &Path) -> anyhow::Result<()> {
+    run_cmd(Command::new(env!("CARGO")).args(["build", "--release", "-p", "paw-shell"]))?;
+    let dist = root.join("target").join("dist");
+    let stage = dist.join("linux");
+    fresh_dir(&stage)?;
+    // As in the sources: install.sh finds target/release/pawshell.
+    std::fs::create_dir_all(stage.join("target/release"))?;
+    std::fs::copy(
+        root.join("target/release/pawshell"),
+        stage.join("target/release/pawshell"),
+    )?;
+    copy_tree(&root.join("packaging"), &stage.join("packaging"))?;
+    let name = format!("pawshell-{VERSION}-{}", std::env::consts::ARCH);
+    let zip = dist.join(format!("{name}.zip"));
+    let _ = std::fs::remove_file(&zip);
+    run_cmd(
+        Command::new("zip")
+            .current_dir(&stage)
+            .args(["-qr", "-X"])
+            .arg(&zip)
+            .args(["target", "packaging"]),
+    )?;
+    let header = std::fs::read_to_string(root.join("packaging/linux/run-header.sh"))?
+        .replace("@NAME@", &name);
+    let run = dist.join(format!("{name}.run"));
+    let mut bytes = header.into_bytes();
+    bytes.extend(std::fs::read(&zip)?);
+    std::fs::write(&run, bytes)?;
+    std::fs::remove_file(&zip)?;
+    // The archive's offsets made right for the script before it.
+    run_cmd(Command::new("zip").arg("-qA").arg(&run))?;
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755))?;
+    println!("{}", run.display());
+    Ok(())
+}
+
+/// Copies a folder and everything in it.
+#[cfg(unix)]
+fn copy_tree(from: &Path, to: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }

@@ -1,0 +1,100 @@
+# Installers: what `make install` does, as one file per platform.
+#   Windows: PawShell-<version>-x64.msi (for the user, no administrator)
+#   Linux:   pawshell-<version>-x86_64.run (a script and a zip archive)
+# Built on every push to main and by hand; a tag v* also makes a release
+# with them.
+name: Installers
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: WiX
+        run: dotnet tool install --global wix --version 5.0.2
+      - name: Build the MSI
+        run: cargo xtask dist
+      - name: Install, check, uninstall
+        shell: pwsh
+        run: |
+          $msi = Get-Item target/dist/*.msi
+          $p = Start-Process msiexec -ArgumentList '/i', $msi.FullName, '/qn', '/l*v', 'install.log' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content install.log -Tail 60; exit $p.ExitCode }
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\PawShell'
+          foreach ($f in 'pawshell.exe', 'pawsession.exe') {
+            if (-not (Test-Path (Join-Path $dir $f))) { throw "$f not installed" }
+          }
+          $shell = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon').Shell
+          if ($shell -notlike '*pawsession*') { throw "session not set: $shell" }
+          $p = Start-Process msiexec -ArgumentList '/x', $msi.FullName, '/qn' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+          if (Test-Path (Join-Path $dir 'pawshell.exe')) { throw 'not removed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-msi
+          path: target/dist/*.msi
+
+  linux:
+    # The oldest supported runner: the binary runs on systems with this
+    # glibc or newer.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zip pkg-config cmake clang \
+            libxcb1-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libfontconfig-dev libfreetype-dev libwayland-dev libvulkan-dev \
+            libasound2-dev libssl-dev libzstd-dev
+      - name: Rust (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the installer
+        run: cargo xtask dist
+      - name: Unpack, install, uninstall
+        run: |
+          run=$(ls target/dist/*.run)
+          unzip -l "$run" | grep -q packaging/install.sh
+          sh "$run" --extract "$RUNNER_TEMP/unpacked"
+          test -x "$RUNNER_TEMP/unpacked/target/release/pawshell"
+          export PREFIX="$HOME/.local"
+          sh "$run" --no-session
+          test -x "$PREFIX/bin/pawshell"
+          test -x "$PREFIX/bin/pawshell-session"
+          sh "$run" --uninstall
+          test ! -e "$PREFIX/bin/pawshell"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-run
+          path: target/dist/*.run
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "PawShell $GITHUB_REF_NAME" --generate-notes
