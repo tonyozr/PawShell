@@ -61,7 +61,7 @@
          a running program. pawsession clears them at its next start. -->
     <CustomAction Id="MakeRoom" Directory="INSTALLFOLDER"
       ExeCommand="[SystemFolder]cmd.exe /d /c &quot;for %f in (pawshell.exe pawsession.exe pawshell.pdb pawsession.pdb) do if exist %f move /y %f %f.old-%random%&quot;"
-      Execute="deferred" Impersonate="yes" Return="ignore" />
+      Execute="immediate" Return="ignore" />
 
     <!-- The session: made this user's shell; Explorer again on removal
          (not when an upgrade removes the older version). -->
@@ -71,7 +71,9 @@
       Execute="deferred" Impersonate="yes" Return="ignore" />
     <InstallExecuteSequence>
       <!-- Also over a copy `cargo xtask install` put there. -->
-      <Custom Action="MakeRoom" Before="RemoveExistingProducts" Condition="NOT REMOVE" />
+      <!-- Before the installation script: nothing may come between
+           InstallInitialize and RemoveExistingProducts. -->
+      <Custom Action="MakeRoom" Before="InstallInitialize" Condition="NOT REMOVE" />
       <Custom Action="SessionInstall" After="InstallFiles" Condition="NOT REMOVE" />
       <Custom Action="SessionUninstall" Before="RemoveFiles"
         Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
