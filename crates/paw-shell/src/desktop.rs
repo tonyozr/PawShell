@@ -655,7 +655,44 @@ impl AppMenus {
             };
             items.push(item);
         }
+        if self.active.is_some() {
+            items.push(MenuItem::submenu(
+                DESKTOP_NAME,
+                tagged(self.desktop_menu(), FOUND_DESKTOP_MENU),
+            ));
+        }
         items
+    }
+
+    /// The Desktop's own menu, last in the main menu of any app.
+    fn desktop_menu(&self) -> Vec<MenuItem> {
+        vec![
+            MenuItem::command("Show All Windows", APP_SHOW_ALL),
+            MenuItem::command("Hide All Windows", DESKTOP_HIDE_ALL),
+            MenuItem::separator(),
+            MenuItem::command("Change Desktop Background…", DESKTOP_BACKGROUND),
+        ]
+    }
+
+    fn run_desktop(&self, command: u64, cx: &mut App) {
+        let s = self.state.read(cx);
+        match command {
+            APP_SHOW_ALL => {
+                for w in s.minimized_windows() {
+                    if let Some(b) = s.backends.get(w.backend) {
+                        b.activate(w);
+                    }
+                }
+            }
+            // "Other apps" are all of them from the Desktop.
+            DESKTOP_HIDE_ALL => {
+                let mut all = s.other_apps_windows();
+                all.extend(self.windows.iter().map(|(w, _)| *w));
+                s.minimize_windows(&all)
+            }
+            DESKTOP_BACKGROUND => platform::open_background_settings(),
+            _ => {}
+        }
     }
 }
 
@@ -684,6 +721,7 @@ const FOUND_APP_MENU: u64 = 1 << 16;
 const FOUND_WINDOW_MENU: u64 = 2 << 16;
 const FOUND_HELP_MENU: u64 = 3 << 16;
 const FOUND_PAW_MENU: u64 = 4 << 16;
+const FOUND_DESKTOP_MENU: u64 = 5 << 16;
 
 impl AppMenus {
     fn has_own_window_menu(&self) -> bool {
@@ -820,6 +858,9 @@ impl AppMenus {
         } else if let Some(about) = self.about_menu() {
             ours.push(("Help".into(), FOUND_HELP_MENU, vec![about]));
         }
+        if self.active.is_some() {
+            ours.push((DESKTOP_NAME.into(), FOUND_DESKTOP_MENU, self.desktop_menu()));
+        }
         for (title, tag, items) in ours {
             let mut found = Vec::new();
             paw_core::menu::collect_search_entries(&items, &mut vec![title], &mut found);
@@ -845,6 +886,9 @@ impl AppMenus {
             let id = command & 0xFFFF;
             if command & 0xFF_0000 == FOUND_PAW_MENU {
                 return run_shell_command(id, &self.state, cx);
+            }
+            if command & 0xFF_0000 == FOUND_DESKTOP_MENU {
+                return self.run_desktop(id, cx);
             }
             let title = match command & 0xFF_0000 {
                 FOUND_APP_MENU => Title::App(usize::MAX),
@@ -879,21 +923,7 @@ impl AppMenus {
             return self.to_app(command);
         }
         if self.active.is_none() && title == Title::App(usize::MAX) {
-            let s = self.state.read(cx);
-            match command {
-                APP_SHOW_ALL => {
-                    for w in s.minimized_windows() {
-                        if let Some(b) = s.backends.get(w.backend) {
-                            b.activate(w);
-                        }
-                    }
-                }
-                // With no app active, "other apps" are all of them.
-                DESKTOP_HIDE_ALL => s.minimize_windows(&s.other_apps_windows()),
-                DESKTOP_BACKGROUND => platform::open_background_settings(),
-                _ => {}
-            }
-            return;
+            return self.run_desktop(command, cx);
         }
         let (Some(id), Some(backend)) = (self.active, self.backend.clone()) else {
             return;
