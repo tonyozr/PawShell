@@ -18,7 +18,7 @@
 //!
 //! `dist` makes what `install` does into one file to hand out:
 //! - Windows: an MSI (`packaging/windows/PawShell.wxs`, WiX 5: `wix` on
-//!   PATH, or `WIX`), for this user, no administrator;
+//!   PATH, or `PAWSHELL_WIX`: GitHub's runners set `WIX` to WiX 3), for this user, no administrator;
 //! - Linux: `pawshell-<version>-<arch>.run`, a script with a zip archive
 //!   appended (`packaging/linux/run-header.sh`): run, it installs; `unzip`
 //!   opens it. Needs `zip`.
@@ -285,7 +285,7 @@ fn dist(root: &Path) -> anyhow::Result<()> {
     }
     set_manifest(&stage.join("pawshell.exe"))?;
     let msi = dist.join(format!("PawShell-{VERSION}-x64.msi"));
-    let wix = std::env::var_os("WIX").unwrap_or_else(|| "wix".into());
+    let wix = std::env::var_os("PAWSHELL_WIX").unwrap_or_else(|| "wix".into());
     let status = Command::new(&wix)
         .args(["build", "-arch", "x64", "-d"])
         .arg(format!("Version={VERSION}"))
