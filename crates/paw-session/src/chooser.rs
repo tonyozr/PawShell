@@ -155,6 +155,12 @@ fn start_pawshell(cx: &mut App) {
                     log::error!("PawShell crash report: {}", report.display());
                 }
                 let code = status.ok().and_then(|s| s.code());
+                if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+                    paw_win32::immersive::judge_exit(
+                        &std::path::PathBuf::from(dir).join("PawShell"),
+                        code,
+                    );
+                }
                 cx.update(|cx| {
                     if code == Some(RESTART_EXIT_CODE) {
                         start_pawshell(cx);

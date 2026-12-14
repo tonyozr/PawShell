@@ -35,7 +35,19 @@ enum IconSlot {
     Ready(Arc<RenderImage>),
     /// Nothing found; `true` if a running window was tried too.
     Missing(bool),
+    /// Nothing found from a running window yet, tried this many times: a
+    /// window just opened may not tell yet (a Store app's frame before its
+    /// app is in it), so it is tried again a few times: `due` once the
+    /// wait is over.
+    Retrying {
+        tries: u8,
+        due: bool,
+    },
 }
+
+/// How often, and how far apart, a running window's missing icon is tried.
+const ICON_TRIES: u8 = 5;
+const ICON_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// One icon in the dock.
 #[derive(Clone)]
@@ -529,12 +541,13 @@ impl ShellState {
     fn ensure_icons(&mut self, cx: &mut Context<Self>) {
         for item in self.dock_items() {
             let has_windows = !item.windows.is_empty();
-            match self.icons.get(&item.app) {
-                None => {}
+            let tries = match self.icons.get(&item.app) {
+                None => 0,
                 // A pin that was not running may have a window icon now.
-                Some(IconSlot::Missing(false)) if has_windows => {}
+                Some(IconSlot::Missing(false)) if has_windows => 0,
+                Some(IconSlot::Retrying { tries, due: true }) if has_windows => *tries,
                 Some(_) => continue,
-            }
+            };
             let pin = item.pin.map(|i| self.config.dock.pinned[i].clone());
             let first_window = item.windows.first().copied();
             let backend = first_window.and_then(|w| self.backends.get(w.backend).cloned());
@@ -550,12 +563,31 @@ impl ShellState {
                     .await;
                 let slot = match icon.and_then(paw_ui::render_image) {
                     Some(image) => IconSlot::Ready(image),
-                    None => IconSlot::Missing(first_window.is_some()),
+                    None if first_window.is_some() && tries + 1 < ICON_TRIES => {
+                        IconSlot::Retrying {
+                            tries: tries + 1,
+                            due: false,
+                        }
+                    }
+                    None => {
+                        log::info!("no icon for {}", key.0);
+                        IconSlot::Missing(first_window.is_some())
+                    }
                 };
+                let retry = matches!(slot, IconSlot::Retrying { .. });
                 let _ = this.update(cx, |state, cx| {
-                    state.icons.insert(key, slot);
+                    state.icons.insert(key.clone(), slot);
                     cx.notify();
                 });
+                if retry {
+                    cx.background_executor().timer(ICON_RETRY_AFTER).await;
+                    let _ = this.update(cx, |state, cx| {
+                        if let Some(IconSlot::Retrying { due, .. }) = state.icons.get_mut(&key) {
+                            *due = true;
+                        }
+                        state.ensure_icons(cx);
+                    });
+                }
             })
             .detach();
         }

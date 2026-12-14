@@ -255,6 +255,23 @@ impl Tracker {
         for h in dead {
             self.remove(HWND(h as *mut _));
         }
+        // A Store app's frame shown before its app is in it (Settings, for
+        // a second or so) was taken for ApplicationFrameHost's own: nothing
+        // tells when the app moves in, so look again.
+        let frames: Vec<isize> = self
+            .windows
+            .iter()
+            .filter(|(_, info)| {
+                info.exe_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
+            })
+            .map(|(&h, _)| h)
+            .collect();
+        for h in frames {
+            self.refresh(HWND(h as *mut _));
+        }
         let live: HashSet<u32> = self
             .windows
             .keys()

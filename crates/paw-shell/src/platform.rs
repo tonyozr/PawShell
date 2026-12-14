@@ -581,6 +581,15 @@ pub fn exiting() {
     paw_win32::immersive::exiting();
 }
 
+/// The next start tries the immersive shell again, whatever crashes came
+/// before.
+pub fn retry_immersive() {
+    #[cfg(windows)]
+    if let Some(dir) = dirs_state() {
+        paw_win32::immersive::forget_failures(&dir);
+    }
+}
+
 pub fn tray_click(id: u64, kind: paw_core::TrayClick) {
     #[cfg(windows)]
     paw_win32::tray::click(id, kind);

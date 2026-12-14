@@ -67,20 +67,25 @@ unsafe fn method<T: Copy>(object: *mut c_void, index: usize) -> T {
 ///
 /// When it fails at startup, the immersive shell ends the process on
 /// purpose (twinui's critical failure handler; Explorer is then simply
-/// restarted). So a marker file in `state_dir` is written before starting
-/// and removed once it has run for a while (two minutes) or the process
-/// ends on its own (`exiting`): found at the next start, it
-/// means the last attempt took the process down, and the immersive shell
-/// is skipped until Windows changes it (twinui.pcshell.dll, whose identity
-/// the marker keeps) or PawShell works around more (`WORKAROUNDS`): a
-/// retry at every install took the X server and its clients down.
-/// Deleting the marker tries again. What the system's
+/// restarted). So a marker file in `state_dir`, `immersive-starting`, is
+/// written before starting and removed once it has run for a while (two
+/// minutes) or the process ends on its own (`exiting`). Only pawsession,
+/// which sees how the process ended, judges it (`judge_exit`): a crash
+/// (an NTSTATUS error, as a fail-fast gives) while the marker was there
+/// is counted in `immersive-failed`, and the immersive shell is skipped
+/// for a while that grows with each crash in a row (`backoff`): a retry at
+/// every start took the X server and its clients down each time. It is
+/// tried again sooner when Windows changes it (twinui.pcshell.dll, whose
+/// identity the record keeps) or PawShell works around more
+/// (`WORKAROUNDS`); a start that lasts clears the record. Any other end
+/// (signing out, a restart, the process killed) counts for nothing.
+/// Restarting PawShell by hand (`forget_failures`) or deleting
+/// `immersive-failed` tries again at once. What the system's
 /// components report goes to `immersive-debug.log` there, written as it
 /// comes so that it survives such an end.
 /// How long the immersive shell must run without ending the process
 /// before it is started again next time.
-/// (Its known fail-fast came 65 s after the start; signing out sooner
-/// than this still counts as a failure, so it is not much longer.)
+/// (Its known fail-fast came 65 s after the start.)
 const IMMERSIVE_TRUSTED_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The marker of the running attempt, for `exiting`.
@@ -94,21 +99,122 @@ pub fn exiting() {
     }
 }
 
+/// Called by pawsession when PawShell has ended, with its exit code: a
+/// crash during the immersive shell's start (the marker still there)
+/// marks it failed; any other end clears the marker.
+pub fn judge_exit(state_dir: &std::path::Path, code: Option<i32>) {
+    let marker = state_dir.join("immersive-starting");
+    if !marker.exists() {
+        return;
+    }
+    // NTSTATUS errors: 0xC0000409, 0xC000027B (fail-fast), 0xC0000005...
+    let crashed = code.is_some_and(|c| (c as u32) & 0xF000_0000 == 0xC000_0000);
+    if crashed {
+        let failed = state_dir.join(FAILED);
+        let windows_part = std::fs::read_to_string(&marker).unwrap_or_default();
+        let crashes = Failures::read(&failed)
+            .filter(|f| f.windows_part == windows_part.trim())
+            .map_or(1, |f| f.crashes + 1);
+        let record = Failures {
+            windows_part: windows_part.trim().to_string(),
+            crashes,
+            last: now_secs(),
+        };
+        let _ = std::fs::write(&failed, record.to_string());
+        log::warn!(
+            "PawShell crashed while the immersive shell was starting ({crashes} in a row): \
+             it is skipped for {:?}",
+            backoff(crashes)
+        );
+    }
+    let _ = std::fs::remove_file(&marker);
+}
+
+/// The record of starts that took the process down.
+const FAILED: &str = "immersive-failed";
+
+/// Forgets the crashes: the next start tries the immersive shell (Restart
+/// PawShell by hand).
+pub fn forget_failures(state_dir: &std::path::Path) {
+    let _ = std::fs::remove_file(state_dir.join(FAILED));
+}
+
+/// How long the immersive shell is skipped after `crashes` crashes in a
+/// row: ten minutes, then an hour, then a day.
+fn backoff(crashes: u32) -> std::time::Duration {
+    let minutes = match crashes {
+        0 => 0,
+        1 => 10,
+        2 => 60,
+        _ => 24 * 60,
+    };
+    std::time::Duration::from_secs(minutes * 60)
+}
+
+/// What `immersive-failed` holds: the Windows part it crashed with, how
+/// many crashes in a row, and when the last was (Unix seconds).
+struct Failures {
+    windows_part: String,
+    crashes: u32,
+    last: u64,
+}
+
+impl Failures {
+    fn read(path: &std::path::Path) -> Option<Self> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut lines = text.lines();
+        Some(Self {
+            windows_part: lines.next()?.trim().to_string(),
+            crashes: lines
+                .next()
+                .and_then(|l| l.trim().parse().ok())
+                .unwrap_or(1),
+            last: lines
+                .next()
+                .and_then(|l| l.trim().parse().ok())
+                .unwrap_or(0),
+        })
+    }
+}
+
+impl std::fmt::Display for Failures {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        writeln!(f, "{}\n{}\n{}", self.windows_part, self.crashes, self.last)
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 pub fn start(state_dir: std::path::PathBuf) {
     let marker = state_dir.join("immersive-starting");
+    let failed = state_dir.join(FAILED);
     let windows_part = twinui_identity();
-    if let Ok(failed_with) = std::fs::read_to_string(&marker) {
-        // Markers of older PawShells hold no identity (nothing, or a time):
-        // they count as failed with this Windows.
-        let failed_with = failed_with.trim();
-        if !failed_with.starts_with("twinui") || failed_with == windows_part {
-            log::warn!(
-                "immersive shell skipped: it ended the process before, with this \
-                 Windows ({windows_part}; see {}; delete {} to try again)",
-                state_dir.join("immersive-debug.log").display(),
-                marker.display()
+    if let Some(record) = Failures::read(&failed) {
+        if record.windows_part != windows_part {
+            // Windows or PawShell changed since: a fresh start.
+            let _ = std::fs::remove_file(&failed);
+        } else {
+            let wait = backoff(record.crashes).as_secs();
+            let since = now_secs().saturating_sub(record.last);
+            if since < wait {
+                log::warn!(
+                    "immersive shell skipped for {} more min: it ended the process \
+                     {} time(s) in a row ({windows_part}; see {}; delete {} to try now)",
+                    (wait - since).div_ceil(60),
+                    record.crashes,
+                    state_dir.join("immersive-debug.log").display(),
+                    failed.display()
+                );
+                return;
+            }
+            log::info!(
+                "immersive shell tried again after {} crash(es)",
+                record.crashes
             );
-            return;
         }
     }
     let _ = std::fs::write(&marker, &windows_part);
@@ -159,6 +265,7 @@ pub fn start(state_dir: std::path::PathBuf) {
                     std::thread::sleep(IMMERSIVE_TRUSTED_AFTER);
                     drop(capture);
                     let _ = std::fs::remove_file(&marker);
+                    let _ = std::fs::remove_file(&failed);
                     log::info!("immersive shell stable for {IMMERSIVE_TRUSTED_AFTER:?}");
                 })
                 .ok();
@@ -481,4 +588,38 @@ fn no_widgets_prelaunch() {
         )
     };
     log::info!("widgets prelaunch turned off (it ends the process without Explorer): {written:?}");
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    #[test]
+    fn crashes_count_up_and_a_lasting_end_counts_nothing() {
+        let dir = std::env::temp_dir().join(format!("paw-immersive-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("immersive-starting");
+        let failed = dir.join(FAILED);
+        let _ = std::fs::remove_file(&failed);
+        // Killed or signed out: nothing recorded.
+        std::fs::write(&marker, "twinui x").unwrap();
+        judge_exit(&dir, Some(-1));
+        assert!(!marker.exists() && !failed.exists());
+        // Two fail-fasts in a row with the same Windows part.
+        for n in 1..=2 {
+            std::fs::write(&marker, "twinui x").unwrap();
+            judge_exit(&dir, Some(0xC000_027Bu32 as i32));
+            let record = Failures::read(&failed).unwrap();
+            assert_eq!(
+                (record.windows_part.as_str(), record.crashes),
+                ("twinui x", n)
+            );
+        }
+        // Another Windows part starts the count again.
+        std::fs::write(&marker, "twinui y").unwrap();
+        judge_exit(&dir, Some(0xC000_0409u32 as i32));
+        assert_eq!(Failures::read(&failed).unwrap().crashes, 1);
+        assert!(backoff(1) < backoff(2) && backoff(2) < backoff(3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

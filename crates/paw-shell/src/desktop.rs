@@ -468,6 +468,8 @@ fn run_shell_command(id: u64, state: &Entity<ShellState>, cx: &mut App) {
         CMD_RESTART => platform::power(platform::Power::Restart),
         CMD_SHUT_DOWN => platform::power(platform::Power::ShutDown),
         CMD_RESTART_SHELL => {
+            // Restarting by hand is also how to try what failed again.
+            platform::retry_immersive();
             if std::env::var_os("PAWSHELL_SUPERVISED").is_some() {
                 // pawsession starts us again.
                 platform::exiting();
