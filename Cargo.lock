@@ -4033,6 +4033,8 @@ dependencies = [
  "gpui_platform",
  "image",
  "log",
+ "paw-core",
+ "paw-win32",
  "raw-window-handle",
  "windows 0.62.2",
  "x11rb",

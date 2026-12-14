@@ -25,6 +25,7 @@ use crate::atoms::Atoms;
 use crate::draw::{self, Bitmap, FontMetrics, FontSpec, Fonts, Op, Pen, Pixel};
 use crate::keymap;
 use crate::native::{Action, Native, NativeWindow, Rect};
+use crate::xsettings::{self, Look};
 
 // Server-owned resource ids (clients get their own ranges, see `setup`).
 pub(crate) const ROOT: u32 = 0x100;
@@ -92,10 +93,6 @@ const ATOM_ATOM: u32 = 4;
 const ATOM_CARDINAL: u32 = 6;
 const ATOM_STRING: u32 = 31;
 const ATOM_WINDOW: u32 = 33;
-/// The root's RESOURCE_MANAGER: cursors from the cursor font (we have no
-/// RENDER for themes' image cursors; x11rb, GPUI's, makes none without it
-/// unless the theme is "core").
-const RESOURCES: &[u8] = b"Xcursor.theme:\tcore\n";
 
 // Event masks.
 const KEY_PRESS_MASK: u32 = 0x1;
@@ -417,6 +414,10 @@ struct State {
     glyph_cursors: HashMap<u32, (u32, u16)>,
     /// Selection atom -> (owner window, owner client).
     selections: HashMap<u32, (u32, u32)>,
+    /// What the XSETTINGS and RESOURCE_MANAGER say now, and the serial of
+    /// the former.
+    look: Option<Look>,
+    xsettings_serial: u32,
     metrics: HashMap<FontSpec, Arc<FontMetrics>>,
     /// Where the host put each top-level (root coordinates).
     positions: HashMap<u32, (i32, i32)>,
@@ -795,6 +796,48 @@ impl Shared {
         let metrics = Arc::new(fonts.metrics(&font));
         state.metrics.insert(font, metrics.clone());
         metrics
+    }
+
+    pub(crate) fn native_watch(&self, changed: Box<dyn Fn() + Send + Sync>) {
+        self.native.watch_look(changed);
+    }
+
+    /// Reads the host's look; when it differs from what clients were
+    /// told, publishes it: `_XSETTINGS_SETTINGS` on our manager window
+    /// (serial up, PropertyNotify to those watching it) and the root's
+    /// RESOURCE_MANAGER.
+    pub(crate) fn refresh_look(&self) {
+        let look = self.native.look();
+        let mut out = Outbox::new();
+        {
+            let mut state = self.state();
+            if state.look == Some(look) {
+                return;
+            }
+            let first = state.look.replace(look).is_none();
+            let time = self.time();
+            let selection = state.atoms.intern("_XSETTINGS_S0");
+            let settings = state.atoms.intern("_XSETTINGS_SETTINGS");
+            if first {
+                state.windows.insert(SERVER_WINDOW, manager_window());
+                state.selections.insert(selection, (SERVER_WINDOW, 0));
+            } else {
+                state.xsettings_serial += 1;
+            }
+            // Another manager (xsettingsd) took the selection: its to tell.
+            if state.selections.get(&selection) == Some(&(SERVER_WINDOW, 0)) {
+                let data = xsettings::encode(&look, state.xsettings_serial);
+                state
+                    .properties
+                    .insert((SERVER_WINDOW, settings), (settings, 8, data));
+                property_notify(&state, SERVER_WINDOW, settings, 0, time, &mut out);
+            }
+            let resources = state.atoms.intern("RESOURCE_MANAGER");
+            if !first && !state.properties.contains_key(&(ROOT, resources)) {
+                property_notify(&state, ROOT, resources, 0, time, &mut out);
+            }
+        }
+        self.send(out);
     }
 
     pub(crate) fn set_fonts(&self, fonts: Arc<dyn Fonts>) {
@@ -1939,6 +1982,7 @@ fn setup(
     shared: &Shared,
     client: u32,
 ) -> io::Result<bool> {
+    let dpi = shared.state().look.map_or(96, |l| l.dpi).max(1) as u32;
     let mut head = [0u8; 12];
     reader.read_exact(&mut head)?;
     let name_len = u16::from_le_bytes([head[6], head[7]]) as usize;
@@ -1989,8 +2033,8 @@ fn setup(
         .u32(0) // current input masks
         .u16(clamp_u16(screen.w))
         .u16(clamp_u16(screen.h))
-        .u16(clamp_u16(screen.w * 254 / 960)) // 96 dpi, in mm
-        .u16(clamp_u16(screen.h * 254 / 960))
+        .u16(clamp_u16(screen.w * 254 / (dpi * 10))) // in mm
+        .u16(clamp_u16(screen.h * 254 / (dpi * 10)))
         .u16(1)
         .u16(1)
         .u32(VISUAL)
@@ -2778,7 +2822,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                 }
                 _ => {}
             }
-            if window == SERVER_WINDOW {
+            if window == SERVER_WINDOW && name.as_deref() == Some("_PAW_CLIPBOARD") {
                 // An X client's CLIPBOARD, sent to us: to the host.
                 let text = shared
                     .state()
@@ -3997,6 +4041,28 @@ fn icons(data: &[u8]) -> Vec<(u32, u32, Vec<u32>)> {
     out
 }
 
+/// The window that owns `_XSETTINGS_S0`: not on the screen (no parent).
+fn manager_window() -> ClientWindow {
+    ClientWindow {
+        owner: 0,
+        parent: 0,
+        x: 0,
+        y: 0,
+        w: 1,
+        h: 1,
+        border: 0,
+        mapped: false,
+        override_redirect: true,
+        background: None,
+        argb: false,
+        cursor: None,
+        masks: HashMap::new(),
+        xi_masks: HashMap::new(),
+        order: 0,
+        ops: Vec::new(),
+    }
+}
+
 /// 16-bit text (CHAR2B, big-endian) as Unicode.
 fn text16(bytes: &[u8]) -> String {
     bytes
@@ -4221,7 +4287,8 @@ fn property_of(shared: &Shared, target: &Target, window: u32, property: u32) -> 
         (Target::Root, "RESOURCE_MANAGER")
             if !shared.state().properties.contains_key(&(window, property)) =>
         {
-            Some((ATOM_STRING, 8, RESOURCES.to_vec()))
+            let look = shared.state().look.unwrap_or_default();
+            Some((ATOM_STRING, 8, xsettings::resources(&look)))
         }
         (Target::Native(w), "WM_NAME") => {
             // STRING is Latin-1: what does not fit becomes '?'.

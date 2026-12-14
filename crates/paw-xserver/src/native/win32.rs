@@ -41,7 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PWSTR};
 
-use super::{Action, Native, NativeWindow, Rect};
+use super::{Action, Native, NativeWindow, Rect, look};
+use crate::xsettings::Look;
 
 /// Popups (override-redirect windows) are clicked without being activated.
 unsafe extern "system" fn no_activate(
@@ -576,6 +577,14 @@ impl Native for Win32Windows {
                 CHILDID_SELF as i32,
             );
         }
+    }
+
+    fn look(&self) -> Look {
+        look::current()
+    }
+
+    fn watch_look(&self, changed: Box<dyn Fn() + Send + Sync>) {
+        look::watch(changed);
     }
 
     fn clipboard_text(&self) -> Option<String> {

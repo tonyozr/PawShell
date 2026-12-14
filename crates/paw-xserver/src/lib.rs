@@ -18,6 +18,7 @@ mod keymap;
 pub mod native;
 mod server;
 pub mod ui;
+pub mod xsettings;
 
 pub use server::{CursorShape, HostEvent, Layer, ModState, Pointer, TopLevel};
 
@@ -97,6 +98,12 @@ const LAST_DISPLAY: u16 = 63;
 /// Clients are served on threads of their own.
 pub fn start(native: Arc<dyn Native>) -> anyhow::Result<Server> {
     let shared = Arc::new(server::Shared::new(native));
+    shared.refresh_look();
+    {
+        let shared = shared.clone();
+        let watched = shared.clone();
+        watched.native_watch(Box::new(move || shared.refresh_look()));
+    }
     {
         // The pointer over everything, for clients following it (xeyes).
         let shared = shared.clone();
