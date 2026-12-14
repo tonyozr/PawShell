@@ -68,17 +68,31 @@ unsafe fn method<T: Copy>(object: *mut c_void, index: usize) -> T {
 /// When it fails at startup, the immersive shell ends the process on
 /// purpose (twinui's critical failure handler; Explorer is then simply
 /// restarted). So a marker file in `state_dir` is written before starting
-/// and removed once it has run for a while (five minutes): found at the next start, it
+/// and removed once it has run for a while (two minutes) or the process
+/// ends on its own (`exiting`): found at the next start, it
 /// means the last attempt took the process down, and the immersive shell
 /// is skipped until Windows changes it (twinui.pcshell.dll, whose identity
-/// the marker keeps): what fails is in Windows, and a newer PawShell does
-/// not help (it took the X server and its clients down at every install).
+/// the marker keeps) or PawShell works around more (`WORKAROUNDS`): a
+/// retry at every install took the X server and its clients down.
 /// Deleting the marker tries again. What the system's
 /// components report goes to `immersive-debug.log` there, written as it
 /// comes so that it survives such an end.
 /// How long the immersive shell must run without ending the process
 /// before it is started again next time.
-const IMMERSIVE_TRUSTED_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
+/// (Its known fail-fast came 65 s after the start; signing out sooner
+/// than this still counts as a failure, so it is not much longer.)
+const IMMERSIVE_TRUSTED_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The marker of the running attempt, for `exiting`.
+static MARKER: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Call when the process ends on its own (Restart PawShell, Quit): the
+/// immersive shell did not take it down, so it is started next time.
+pub fn exiting() {
+    if let Some(marker) = MARKER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = std::fs::remove_file(marker);
+    }
+}
 
 pub fn start(state_dir: std::path::PathBuf) {
     let marker = state_dir.join("immersive-starting");
@@ -98,6 +112,8 @@ pub fn start(state_dir: std::path::PathBuf) {
         }
     }
     let _ = std::fs::write(&marker, &windows_part);
+    *MARKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(marker.clone());
+    no_widgets_prelaunch();
     let debug_log = state_dir.join("immersive-debug.log");
     std::thread::Builder::new()
         .name("paw-immersive".into())
@@ -163,6 +179,10 @@ pub fn start(state_dir: std::path::PathBuf) {
 
 /// What identifies the Windows part that fails: twinui.pcshell.dll's size
 /// and modification time (an update replaces it).
+/// Raised when PawShell works around a cause of the immersive shell ending
+/// the process: an attempt that failed with an older one is tried again.
+const WORKAROUNDS: u32 = 2;
+
 fn twinui_identity() -> String {
     let system = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     let dll = std::path::Path::new(&system)
@@ -176,7 +196,7 @@ fn twinui_identity() -> String {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_secs());
             format!(
-                "twinui.pcshell.dll {} bytes, modified {modified}",
+                "twinui.pcshell.dll {} bytes, modified {modified}; workarounds {WORKAROUNDS}",
                 meta.len()
             )
         }
@@ -417,4 +437,48 @@ unsafe extern "system" fn debug_output(info: *mut EXCEPTION_POINTERS) -> i32 {
 /// too); returns how many imports were redirected. For checks.
 pub fn redirect_window_bands() -> usize {
     crate::window_bands::redirect()
+}
+
+/// The widgets board (twinui's DashboardManager) prelaunches its app a
+/// minute after the desktop is ready (`Dsh\PrelaunchDelay`), first asking
+/// the taskbar, Explorer's, for the monitors. Without Explorer that never
+/// answers, the request fails, and twinui ends the process (a fail-fast
+/// from a `fire_and_forget` coroutine, `VerifyAndActivateAppAsync`): seen
+/// in every crash dump. Prelaunch off, it is not tried; the board still
+/// opens when asked, only a little slower.
+fn no_widgets_prelaunch() {
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD, RegGetValueW, RegSetKeyValueW,
+    };
+    use windows::core::w;
+    let key = w!(r"Software\Microsoft\Windows\CurrentVersion\Dsh");
+    let name = w!("IsPrelaunchEnabled");
+    let mut value = 0u32;
+    let mut len = 4u32;
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            name,
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut _),
+            Some(&mut len),
+        )
+    };
+    if read.is_ok() && value == 0 {
+        return;
+    }
+    let zero = 0u32.to_le_bytes();
+    let written = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key,
+            name,
+            REG_DWORD.0,
+            Some(zero.as_ptr() as *const _),
+            4,
+        )
+    };
+    log::info!("widgets prelaunch turned off (it ends the process without Explorer): {written:?}");
 }

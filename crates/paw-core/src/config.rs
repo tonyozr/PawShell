@@ -46,6 +46,11 @@ pub struct SessionConfig {
     pub timeout_secs: u32,
     /// Make the session picked last time the default.
     pub remember_last: bool,
+    /// Programs never started at sign-in, whatever the system says (file
+    /// names, as `steam.exe`). What does start is set the system's way
+    /// (on Windows the Startup folder, `Run` keys, Task Manager's switch).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub startup_blocked: Vec<String>,
 }
 
 impl Default for SessionConfig {
@@ -54,6 +59,7 @@ impl Default for SessionConfig {
             default: SessionKind::PawShell,
             timeout_secs: 3,
             remember_last: true,
+            startup_blocked: Vec::new(),
         }
     }
 }

@@ -547,6 +547,49 @@ fn icon_key(exe: Option<&std::path::Path>, guid: Option<[u8; 16]>, uid: u32) -> 
     }
 }
 
+/// Quits the app behind a tray icon: asked to close its windows (hidden
+/// ones too: tray apps keep theirs hidden), ended if it is still there a
+/// few seconds later. Blocks: call off the UI thread.
+pub fn quit_owner(id: u64) {
+    use windows::Win32::Foundation::{CloseHandle, LPARAM, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, WM_CLOSE};
+    let Some(owner) = OWNERS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|o| o.get(&id).copied())
+    else {
+        return;
+    };
+    let pid = crate::process::window_pid(crate::hwnd(owner.hwnd as u64));
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    unsafe extern "system" fn close(window: HWND, pid: LPARAM) -> windows::core::BOOL {
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
+        if owner == pid.0 as u32 {
+            let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+        true.into()
+    }
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+            return;
+        };
+        let _ = EnumWindows(Some(close), LPARAM(pid as isize));
+        let ended = WaitForSingleObject(process, 4000) == WAIT_OBJECT_0;
+        let _ = CloseHandle(process);
+        if !ended {
+            log::info!("tray: {pid} did not close; ending it");
+            crate::process::terminate(pid);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

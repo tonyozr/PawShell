@@ -11,6 +11,9 @@ pub struct MenuItem {
     pub kind: MenuItemKind,
     /// A picture before the label (where the check mark goes).
     pub icon: Option<MenuIcon>,
+    /// Shown in its place while Alt (Option) is held: Quit becomes Force
+    /// Quit, as on the Mac.
+    pub alternate: Option<Box<MenuItem>>,
 }
 
 /// Pictures a menu row can show: the UI knows how to draw them.
@@ -39,6 +42,7 @@ impl MenuItem {
             checked: false,
             kind: MenuItemKind::Command(id),
             icon: None,
+            alternate: None,
         }
     }
 
@@ -50,6 +54,7 @@ impl MenuItem {
             checked: false,
             kind: MenuItemKind::Submenu(items),
             icon: None,
+            alternate: None,
         }
     }
 
@@ -61,6 +66,7 @@ impl MenuItem {
             checked: false,
             kind: MenuItemKind::Separator,
             icon: None,
+            alternate: None,
         }
     }
 
@@ -82,6 +88,19 @@ impl MenuItem {
     pub fn shortcut(mut self, shortcut: impl Into<String>) -> Self {
         self.shortcut = Some(shortcut.into());
         self
+    }
+
+    pub fn alternate(mut self, alternate: MenuItem) -> Self {
+        self.alternate = Some(Box::new(alternate));
+        self
+    }
+
+    /// Puts the alternate in its place (and itself as the alternate).
+    pub fn swap_alternate(&mut self) {
+        if let Some(alternate) = self.alternate.take() {
+            let original = std::mem::replace(self, *alternate);
+            self.alternate = Some(Box::new(original));
+        }
     }
 
     pub fn is_selectable(&self) -> bool {

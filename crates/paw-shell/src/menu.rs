@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, FocusHandle, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, WindowAppearance,
+    IntoElement, KeyDownEvent, ModifiersChangedEvent, ParentElement, Pixels, Point, Render,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, font, hsla, point,
     prelude::FluentBuilder, px, size,
 };
@@ -524,13 +524,15 @@ struct MenuView {
     /// Row whose submenu is open.
     child: Option<usize>,
     focus: FocusHandle,
+    /// Alt is held: rows with an alternate show it.
+    alt: bool,
     _activation: Subscription,
 }
 
 impl MenuView {
     fn new(
         session: MenuHandle,
-        items: Vec<MenuItem>,
+        mut items: Vec<MenuItem>,
         level: usize,
         selected: Option<usize>,
         window: &mut Window,
@@ -538,6 +540,13 @@ impl MenuView {
     ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // Opened with Alt held: the alternates show from the start.
+        let alt = crate::platform::alt_held();
+        if alt {
+            for item in &mut items {
+                item.swap_alternate();
+            }
+        }
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 let session = this.session.clone();
@@ -561,6 +570,7 @@ impl MenuView {
             selected,
             child: None,
             focus,
+            alt,
             _activation: activation,
         }
     }
@@ -977,6 +987,15 @@ impl Render for MenuView {
         let frame = div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            .on_modifiers_changed(cx.listener(|view, event: &ModifiersChangedEvent, _, cx| {
+                if event.modifiers.alt != view.alt {
+                    view.alt = event.modifiers.alt;
+                    for item in &mut view.items {
+                        item.swap_alternate();
+                    }
+                    cx.notify();
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()

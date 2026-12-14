@@ -15,7 +15,9 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
 };
 use windows::Win32::System::Shutdown::{EWX_LOGOFF, ExitWindowsEx, SHTDN_REASON_FLAG_PLANNED};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 use windows::core::{HSTRING, w};
 
@@ -119,9 +121,17 @@ pub fn sign_out() -> anyhow::Result<()> {
     unsafe { ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_FLAG_PLANNED) }.context("ExitWindowsEx")
 }
 
-/// Is Shift held right now? (Shows the chooser even when it is set to skip.)
-pub fn shift_held() -> bool {
-    unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000 != 0 }
+/// Is Alt held right now?
+pub fn alt_held() -> bool {
+    unsafe { GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000 != 0 }
+}
+
+/// Is Shift, Ctrl or Alt held right now? (Shows the chooser even when
+/// it is set to skip.)
+pub fn modifier_held() -> bool {
+    [VK_SHIFT, VK_CONTROL, VK_MENU]
+        .iter()
+        .any(|vk| unsafe { GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000 != 0 })
 }
 
 /// Locks the workstation (same as Win+L).
@@ -168,5 +178,58 @@ fn power_off(how: windows::Win32::System::Shutdown::EXIT_WINDOWS_FLAGS) -> anyho
             .context("AdjustTokenPrivileges")?;
         let _ = windows::Win32::Foundation::CloseHandle(token);
         ExitWindowsEx(how, SHTDN_REASON_FLAG_PLANNED).context("ExitWindowsEx")
+    }
+}
+
+/// Takes this process's environment afresh from the registry (the user's
+/// and the machine's variables), as Explorer does when told the
+/// environment changed: a variable set after sign-in reaches the programs
+/// started from now on. Variables not in the registry (ours, like
+/// DISPLAY) are kept.
+pub fn refresh_environment() {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::TOKEN_QUERY;
+    use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut fresh = Vec::new();
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return;
+        }
+        let mut block = std::ptr::null_mut();
+        let made = CreateEnvironmentBlock(&mut block, Some(token), false);
+        let _ = CloseHandle(token);
+        if made.is_err() || block.is_null() {
+            return;
+        }
+        // NUL-separated `name=value` strings, ended by an empty one.
+        let mut at = block as *const u16;
+        loop {
+            let len = (0..).take_while(|&i| *at.add(i) != 0).count();
+            if len == 0 {
+                break;
+            }
+            let entry = String::from_utf16_lossy(std::slice::from_raw_parts(at, len));
+            // Skip `=C:=C:\…`, the per-drive directories.
+            if let Some((name, value)) = entry[1..].split_once('=') {
+                fresh.push((format!("{}{name}", &entry[..1]), value.to_string()));
+            }
+            at = at.add(len + 1);
+        }
+        let _ = DestroyEnvironmentBlock(block);
+    }
+    let mut changed = 0;
+    for (name, value) in fresh {
+        if name.starts_with('=') || std::env::var(&name).ok().as_deref() == Some(&value) {
+            continue;
+        }
+        // SAFETY: on Windows the environment is the OS's, which locks it;
+        // std's own lock is taken too.
+        unsafe { std::env::set_var(&name, &value) };
+        changed += 1;
+    }
+    if changed > 0 {
+        log::info!("environment: {changed} variables taken from the registry");
     }
 }

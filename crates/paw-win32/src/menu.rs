@@ -198,6 +198,7 @@ fn read_with(
             checked: info.fState.contains(MFS_CHECKED),
             kind,
             icon: None,
+            alternate: None,
         });
     }
     if matches!(items.last().map(|i| &i.kind), Some(MenuItemKind::Separator)) {

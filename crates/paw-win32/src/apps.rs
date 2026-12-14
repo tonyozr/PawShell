@@ -286,7 +286,7 @@ pub fn executable_of(target: &Path) -> Option<PathBuf> {
 }
 
 /// Install folder of the (first) package of a package family.
-fn package_path(family: &str) -> Option<PathBuf> {
+pub(crate) fn package_path(family: &str) -> Option<PathBuf> {
     use windows::Win32::Storage::Packaging::Appx::{
         GetPackagePathByFullName, GetPackagesByPackageFamily,
     };
@@ -325,7 +325,7 @@ fn package_path(family: &str) -> Option<PathBuf> {
 }
 
 /// The `Executable` of `<Application Id="app" …>` in a package manifest.
-fn manifest_executable(manifest: &str, app: &str) -> Option<String> {
+pub(crate) fn manifest_executable(manifest: &str, app: &str) -> Option<String> {
     let attribute = |tag: &str, name: &str| -> Option<String> {
         let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
         let end = tag[at..].find('"')?;

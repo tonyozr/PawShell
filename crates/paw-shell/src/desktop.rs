@@ -470,14 +470,19 @@ fn run_shell_command(id: u64, state: &Entity<ShellState>, cx: &mut App) {
         CMD_RESTART_SHELL => {
             if std::env::var_os("PAWSHELL_SUPERVISED").is_some() {
                 // pawsession starts us again.
+                platform::exiting();
                 std::process::exit(RESTART_EXIT_CODE);
             }
             if let Ok(exe) = std::env::current_exe() {
                 let _ = std::process::Command::new(exe).spawn();
             }
+            platform::exiting();
             cx.quit();
         }
-        CMD_QUIT_SHELL => cx.quit(),
+        CMD_QUIT_SHELL => {
+            platform::exiting();
+            cx.quit();
+        }
         _ => {}
     }
 }
@@ -987,6 +992,18 @@ fn track_bounds(store: &Rc<RefCell<Vec<Bounds<Pixels>>>>, slot: usize) -> impl I
     .size_full()
 }
 
+impl DesktopView {
+    /// Lights the dock's Trash, or not.
+    fn light_trash(&mut self, lit: bool, cx: &mut Context<Self>) {
+        if self.state.read(cx).trash_lit != lit {
+            self.state.update(cx, |state, cx| {
+                state.trash_lit = lit;
+                cx.notify();
+            });
+        }
+    }
+}
+
 impl Render for DesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let unseen = crate::notify::history(cx).read(cx).unseen > 0;
@@ -1348,6 +1365,60 @@ impl Render for DesktopView {
                     view.show_main_menu(event.position, window, cx);
                 }),
             )
+            // A tray icon dropped on the dock's Trash: its app no longer
+            // starts at sign-in, and quits now.
+            // While one is carried: the Trash lights up under it.
+            .on_drag_move::<DraggedStatus>(cx.listener(
+                |view, event: &gpui::DragMoveEvent<DraggedStatus>, window, cx| {
+                    let tray = event.drag(cx).key.contains('#');
+                    let at = window.bounds().origin + event.event.position;
+                    let lit = tray && crate::dock::over_trash(at);
+                    view.light_trash(lit, cx);
+                },
+            ))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| view.light_trash(false, cx)),
+            )
+            .on_drop(cx.listener(|view, dragged: &DraggedStatus, window, cx| {
+                view.light_trash(false, cx);
+                let at = window.bounds().origin + window.mouse_position();
+                if !crate::dock::over_trash(at) {
+                    return;
+                }
+                let Some((program, _)) = dragged.key.split_once('#') else {
+                    return;
+                };
+                if program == "unknown" || program.is_empty() {
+                    return;
+                }
+                let program = program.to_string();
+                let app = view
+                    .state
+                    .read(cx)
+                    .tray
+                    .iter()
+                    .find(|t| t.key == dragged.key)
+                    .map(|t| t.app.to_string())
+                    .filter(|a| !a.is_empty())
+                    .unwrap_or_else(|| program.clone());
+                view.state
+                    .update(cx, |state, cx| state.set_login_blocked(&program, true, cx));
+                // Said so: the icon only disappears once the app has quit.
+                crate::notify::show(
+                    paw_core::Notification {
+                        app: "PawShell".into(),
+                        title: format!("{app} won't open at login"),
+                        body: "Moved to the Trash: it quits now. To let it start again, \
+                               use Options in its Dock menu, or session.startup_blocked \
+                               in config.toml."
+                            .into(),
+                        icon: None,
+                        target: paw_core::NotificationTarget::None,
+                    },
+                    cx,
+                );
+            }))
             .when_some(
                 wallpaper_layer(state, self.monitor.as_deref(), window, cx),
                 |d, layer| d.child(layer),

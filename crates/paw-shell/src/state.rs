@@ -84,6 +84,8 @@ pub struct ShellState {
     pub bright_menubar: bool,
     /// Status (tray) icons, in order of appearance.
     pub tray: Vec<TrayItem>,
+    /// A tray icon is held over the dock's Trash: it lights up.
+    pub trash_lit: bool,
 }
 
 #[derive(Clone)]
@@ -119,6 +121,7 @@ impl ShellState {
             wallpaper_sampled: None,
             desktop_color: 0,
             tray: Vec::new(),
+            trash_lit: false,
             bright_menubar: false,
         };
         state.reload_appearance(cx);
@@ -635,6 +638,77 @@ impl ShellState {
         platform::launch(&pin.command, &pin.args);
     }
 
+    /// The program a dock item starts, and its arguments: its pin's, else
+    /// its first window's.
+    pub fn program_of(&self, item: &DockItem) -> Option<(PathBuf, Vec<String>)> {
+        if let Some(pin) = item.pin.and_then(|i| self.config.dock.pinned.get(i))
+            && let Some(exe) = platform::executable_path(&pin.command)
+        {
+            return Some((exe, pin.args.clone()));
+        }
+        let (id, info) = item
+            .windows
+            .iter()
+            .find_map(|id| Some((id, self.windows.get(id)?)))?;
+        let exe = info.exe_path.clone()?;
+        let args = match id.backend {
+            BackendKind::Win32 => platform::relaunch_args(id.raw, &exe),
+            _ => Vec::new(),
+        };
+        Some((exe, args))
+    }
+
+    /// Whether a program is kept from starting at sign-in by the shell.
+    pub fn login_blocked(&self, exe: &std::path::Path) -> bool {
+        let name = platform::program_name(exe);
+        self.config
+            .session
+            .startup_blocked
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(&name))
+    }
+
+    /// Keeps a program (by its file name) from starting at sign-in, or
+    /// lets it again. Kept from it, a program in the tray quits now.
+    pub fn set_login_blocked(&mut self, name: &str, blocked: bool, cx: &mut Context<Self>) {
+        let name = name.to_lowercase();
+        let update = |list: &mut Vec<String>| {
+            list.retain(|b| !b.eq_ignore_ascii_case(&name));
+            if blocked {
+                list.push(name.clone());
+            }
+        };
+        update(&mut self.config.session.startup_blocked);
+        let mut on_disk = Config::load_or_create();
+        update(&mut on_disk.session.startup_blocked);
+        if let Err(err) = on_disk.save() {
+            log::error!("saving programs kept from sign-in: {err:#}");
+        }
+        log::info!(
+            "{name}: {} at sign-in",
+            if blocked {
+                "never started"
+            } else {
+                "may start"
+            }
+        );
+        if blocked {
+            let prefix = format!("{name}#");
+            let mut quit: Vec<u64> = self
+                .tray
+                .iter()
+                .filter(|t| t.key.to_lowercase().starts_with(&prefix))
+                .map(|t| t.id)
+                .collect();
+            // One app, one quit (it may have several icons).
+            quit.truncate(1);
+            for id in quit {
+                platform::quit_tray_app(id);
+            }
+        }
+        cx.notify();
+    }
+
     pub fn window_title(&self, id: WindowId) -> Option<&str> {
         self.windows.get(&id).map(|w| w.title.as_str())
     }
@@ -695,7 +769,7 @@ impl ShellState {
             (Some(exe), BackendKind::Win32) => PinnedApp {
                 name: info.app_name.clone(),
                 command: exe.to_string_lossy().into_owned(),
-                args: Vec::new(),
+                args: platform::relaunch_args(info.id.raw, exe),
                 app_id: None,
                 icon: None,
             },

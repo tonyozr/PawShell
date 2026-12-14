@@ -51,6 +51,19 @@ pub fn launch(command: &str, args: &[String]) -> anyhow::Result<()> {
                 | windows::Win32::System::Com::COINIT_DISABLE_OLE1DDE,
         );
     }
+    // A Store app (`shell:AppsFolder\<family>!<app>`): through the
+    // activation manager. ShellExecute of it needs Explorer for some apps
+    // ("Class not registered").
+    if args.is_empty()
+        && let Some(id) = command.get(17..).filter(|id| {
+            command[..17].eq_ignore_ascii_case("shell:AppsFolder\\") && id.contains('!')
+        })
+    {
+        match activate(id) {
+            Ok(()) => return Ok(()),
+            Err(err) => log::warn!("activating {id}: {err}; trying ShellExecute"),
+        }
+    }
     let params = args
         .iter()
         .map(|a| {
@@ -69,17 +82,42 @@ pub fn launch(command: &str, args: &[String]) -> anyhow::Result<()> {
     };
     let file = HSTRING::from(command);
     let params = HSTRING::from(params);
+    // Programs start in the user's folder, as from Explorer (a shortcut's
+    // own folder still wins), not in ours (System32 at sign-in).
+    let directory = HSTRING::from(home().to_string_lossy().as_ref());
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
         lpVerb: w!("open"),
         lpFile: windows::core::PCWSTR(file.as_ptr()),
         lpParameters: windows::core::PCWSTR(params.as_ptr()),
+        lpDirectory: windows::core::PCWSTR(directory.as_ptr()),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
     unsafe { ShellExecuteExW(&mut info) }
         .map_err(|err| anyhow::anyhow!("ShellExecuteEx({command}): {err}"))
+}
+
+/// The user's folder (`%USERPROFILE%`).
+pub fn home() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\"))
+}
+
+/// Starts a Store app by its id (`<family>!<app>`).
+fn activate(id: &str) -> windows::core::Result<()> {
+    use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::{
+        AO_NONE, ApplicationActivationManager, IApplicationActivationManager,
+    };
+    unsafe {
+        let manager: IApplicationActivationManager =
+            CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
+        manager.ActivateApplication(&HSTRING::from(id), &HSTRING::new(), AO_NONE)?;
+    }
+    Ok(())
 }
 
 /// Full path of an executable given by path or by name on `PATH`.
@@ -270,4 +308,121 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     let mut at = windows::Win32::Foundation::POINT::default();
     unsafe { GetCursorPos(&mut at).ok()? };
     Some((at.x, at.y))
+}
+
+/// The arguments to start a window's program with again, for pinning it:
+/// its relaunch command when it sets one for its own program (as the
+/// taskbar takes it), else those it was started with. Files and URLs among
+/// them are left out: a pin starts the program, not a document.
+/// (`mintty -`, a login shell, keeps its `-`.)
+pub fn relaunch_args(window: u64, exe: &Path) -> Vec<String> {
+    let hwnd = HWND(window as *mut _);
+    let same_program = |argv: &[String]| {
+        let Some(first) = argv.first() else {
+            return false;
+        };
+        let first = Path::new(first.trim_matches('"'));
+        first == exe
+            || first
+                .file_name()
+                .zip(exe.file_name())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    };
+    let argv = relaunch_command(hwnd)
+        .map(|c| split_command_line(&c))
+        .filter(|argv| same_program(argv))
+        .or_else(|| {
+            process_command_line(hwnd)
+                .map(|c| split_command_line(&c))
+                .filter(|argv| same_program(argv))
+        })
+        .unwrap_or_default();
+    argv.into_iter()
+        .skip(1)
+        .filter(|a| !a.contains("://") && !Path::new(a).exists())
+        .collect()
+}
+
+fn relaunch_command(window: HWND) -> Option<String> {
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_RelaunchCommand;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+    use windows::Win32::UI::Shell::PropertiesSystem::{
+        IPropertyStore, SHGetPropertyStoreForWindow,
+    };
+    unsafe {
+        let store = SHGetPropertyStoreForWindow::<IPropertyStore>(window).ok()?;
+        let value = store.GetValue(&PKEY_AppUserModel_RelaunchCommand).ok()?;
+        let text = PropVariantToStringAlloc(&value).ok()?;
+        let out = text.to_string().ok();
+        CoTaskMemFree(Some(text.0 as *const _));
+        out.filter(|s| !s.trim().is_empty())
+    }
+}
+
+/// The command line a window's process was started with.
+fn process_command_line(window: HWND) -> Option<String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(
+            process: HANDLE,
+            class: u32,
+            info: *mut u8,
+            len: u32,
+            returned: *mut u32,
+        ) -> i32;
+    }
+    /// ProcessCommandLineInformation: a UNICODE_STRING and its text.
+    const COMMAND_LINE: u32 = 60;
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        // Pointer-aligned, for the UNICODE_STRING at its start.
+        let mut buffer = vec![0u64; 8192];
+        let mut returned = 0u32;
+        let status = NtQueryInformationProcess(
+            process,
+            COMMAND_LINE,
+            buffer.as_mut_ptr() as *mut u8,
+            (buffer.len() * 8) as u32,
+            &mut returned,
+        );
+        let _ = CloseHandle(process);
+        if status < 0 {
+            return None;
+        }
+        // UNICODE_STRING: length in bytes (u16), capacity (u16), pointer.
+        let length = *(buffer.as_ptr() as *const u16) as usize / 2;
+        let text = *(buffer.as_ptr().add(1) as *const *const u16);
+        if text.is_null() {
+            return None;
+        }
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+            text, length,
+        )))
+    }
+}
+
+/// A command line split as programs see it.
+pub(crate) fn split_command_line(line: &str) -> Vec<String> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::UI::Shell::CommandLineToArgvW;
+    let mut count = 0;
+    unsafe {
+        let argv = CommandLineToArgvW(&HSTRING::from(line), &mut count);
+        if argv.is_null() {
+            return Vec::new();
+        }
+        let out = (0..count as usize)
+            .filter_map(|i| (*argv.add(i)).to_string().ok())
+            .collect();
+        let _ = LocalFree(Some(HLOCAL(argv as *mut _)));
+        out
+    }
 }

@@ -822,11 +822,13 @@ impl DockView {
             Hide,
             Quit,
             ForceQuit,
+            OpenAtLogin(bool),
+            NeverAtLogin(bool),
         }
         // As on the Mac: holding Alt (Option) turns Quit into Force Quit,
         // and an app that stopped answering offers it anyway.
         let hung = state.read(cx).any_hung(&item.windows);
-        let force = hung || event.modifiers.alt;
+        let force = hung;
         let mut items = Vec::new();
         if hung {
             let mut note = MenuItem::command("Application Not Responding", u64::MAX);
@@ -868,13 +870,46 @@ impl DockView {
             "Keep in Dock"
         };
         add(&mut items, label.into(), Action::TogglePin);
+        // As on the Mac: Options ▸ Open at Login; and, the shell's own,
+        // never at login, whatever the system says.
+        let program = state.read(cx).program_of(&item);
+        if let Some((exe, _)) = &program
+            && let Some(opens) = platform::opens_at_login(exe)
+        {
+            let blocked = state.read(cx).login_blocked(exe);
+            let mut options = Vec::new();
+            add(
+                &mut options,
+                "Open at Login".into(),
+                Action::OpenAtLogin(!(opens && !blocked)),
+            );
+            if let Some(row) = options.last_mut() {
+                *row = row.clone().checked(opens && !blocked);
+            }
+            add(
+                &mut options,
+                "Never Open at Login".into(),
+                Action::NeverAtLogin(!blocked),
+            );
+            if let Some(row) = options.last_mut() {
+                *row = row.clone().checked(blocked);
+            }
+            items.push(MenuItem::submenu("Options", options));
+        }
         if !item.windows.is_empty() {
             items.push(MenuItem::separator());
             add(&mut items, "Hide".into(), Action::Hide);
             if force {
                 add(&mut items, "Force Quit".into(), Action::ForceQuit);
             } else {
+                // Force Quit while Alt is held (also when it is pressed
+                // with the menu open).
                 add(&mut items, "Quit".into(), Action::Quit);
+                let mut force_row = Vec::new();
+                add(&mut force_row, "Force Quit".into(), Action::ForceQuit);
+                if let (Some(quit), Some(force)) = (items.pop(), force_row.pop()) {
+                    items.push(quit.alternate(force));
+                }
             }
         }
 
@@ -897,6 +932,26 @@ impl DockView {
                     Action::Hide => s.minimize_windows(&item.windows),
                     Action::Quit => s.close_windows(&item.windows),
                     Action::ForceQuit => s.force_quit_windows(&item.windows),
+                    Action::OpenAtLogin(on) => {
+                        let Some((exe, args)) = program.clone() else {
+                            return;
+                        };
+                        if on {
+                            s.set_login_blocked(&platform::program_name(&exe), false, cx);
+                        }
+                        let name = item.name.to_string();
+                        // Registry and shortcuts: off the UI thread.
+                        std::thread::spawn(move || {
+                            if let Err(err) = platform::set_opens_at_login(&exe, &args, &name, on) {
+                                log::error!("{name} at login: {err:#}");
+                            }
+                        });
+                    }
+                    Action::NeverAtLogin(on) => {
+                        if let Some((exe, _)) = &program {
+                            s.set_login_blocked(&platform::program_name(exe), on, cx);
+                        }
+                    }
                 })
             },
             |_| {},
@@ -923,6 +978,14 @@ impl DockView {
     ) -> AnyElement {
         let local = |r: Rect| (r.x - at.x, r.y - at.y);
         let (dx, dy) = local(draw);
+        let trash_lit = matches!(slot.kind, Kind::Trash) && self.state.read(cx).trash_lit;
+        if matches!(slot.kind, Kind::Trash) {
+            let origin = window.bounds().origin;
+            TRASH_ON_SCREEN.set(Some(gpui::Bounds {
+                origin: gpui::point(origin.x + px(at.x), origin.y + px(at.y)),
+                size: gpui::size(px(at.w), px(at.h)),
+            }));
+        }
         let shade = PRESS_DARKEN * press * presence;
         let mut el = div()
             .id(slot.key.clone())
@@ -938,6 +1001,19 @@ impl DockView {
             Kind::App(item) => Some(FileDrop::OpenWith(item.clone())),
             _ => None,
         };
+        if trash_lit {
+            // A tray icon held over it (dragged from the menu bar).
+            let (lit_x, lit_y, lit_w) = (draw.x - at.x, draw.y - at.y, draw.w);
+            el = el.child(
+                div()
+                    .absolute()
+                    .left(px(lit_x - 4.))
+                    .top(px(lit_y - 4.))
+                    .size(px(lit_w + 8.))
+                    .rounded(px((lit_w + 8.) * 0.24))
+                    .bg(hsla(0., 0., 1., 0.28)),
+            );
+        }
         if let Some(drop) = drop {
             let (lit_x, lit_y, lit_w) = (draw.x - at.x, draw.y - at.y, draw.w);
             el = el
@@ -1926,4 +2002,16 @@ impl Render for DockView {
                 }),
             )
     }
+}
+
+thread_local! {
+    /// Where the Trash is on the screen, for drops from other windows of
+    /// ours (a tray icon dragged from the menu bar).
+    static TRASH_ON_SCREEN: std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether a point on the screen is over the dock's Trash.
+pub(crate) fn over_trash(at: gpui::Point<gpui::Pixels>) -> bool {
+    TRASH_ON_SCREEN.get().is_some_and(|b| b.contains(&at))
 }

@@ -229,6 +229,55 @@ pub fn pin_match(pin: &PinnedApp) -> PinMatch {
     }
 }
 
+/// Is Alt held right now (for menus opened while it is)?
+pub fn alt_held() -> bool {
+    #[cfg(windows)]
+    return paw_win32::session::alt_held();
+    #[cfg(not(windows))]
+    false
+}
+
+/// How the shell names a program in its lists: its file name, lowercase.
+pub fn program_name(exe: &Path) -> String {
+    exe.file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+/// Whether a program starts at sign-in, the system's way. `None` where
+/// the shell does not manage that (not Windows).
+pub fn opens_at_login(exe: &Path) -> Option<bool> {
+    #[cfg(windows)]
+    return Some(paw_win32::startup::opens_at_login(exe));
+    #[cfg(not(windows))]
+    {
+        let _ = exe;
+        None
+    }
+}
+
+/// Sets a program to start at sign-in or not, the system's way.
+pub fn set_opens_at_login(exe: &Path, args: &[String], name: &str, on: bool) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    return paw_win32::startup::set_opens_at_login(exe, args, name, on);
+    #[cfg(not(windows))]
+    {
+        let _ = (exe, args, name, on);
+        anyhow::bail!("not on this system")
+    }
+}
+
+/// Arguments to pin a running window's program with (`mintty -`).
+pub fn relaunch_args(window: u64, exe: &Path) -> Vec<String> {
+    #[cfg(windows)]
+    return paw_win32::system::relaunch_args(window, exe);
+    #[cfg(not(windows))]
+    {
+        let _ = (window, exe);
+        Vec::new()
+    }
+}
+
 /// A shell target such as `shell:AppsFolder\<id>` rather than a program.
 pub fn is_shell_target(command: &str) -> bool {
     command
@@ -526,10 +575,25 @@ pub fn enter_shell_mode(desktop: NativeHandle, immersive: bool) {
     let _ = (desktop, immersive);
 }
 
+/// The shell ends on its own (not by a crash).
+pub fn exiting() {
+    #[cfg(windows)]
+    paw_win32::immersive::exiting();
+}
+
 pub fn tray_click(id: u64, kind: paw_core::TrayClick) {
     #[cfg(windows)]
     paw_win32::tray::click(id, kind);
     let _ = (id, kind);
+}
+
+/// Quits the app behind a tray icon (closes it, ends it if it stays).
+pub fn quit_tray_app(id: u64) {
+    #[cfg(windows)]
+    let _ = std::thread::Builder::new()
+        .name("paw-tray-quit".into())
+        .spawn(move || paw_win32::tray::quit_owner(id));
+    let _ = id;
 }
 
 /// Short name of the current keyboard layout, if there are several to show.

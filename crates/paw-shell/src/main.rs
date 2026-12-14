@@ -37,6 +37,9 @@ fn main() {
     ))
     .init();
     paw_ui::crash::install("pawshell");
+    // What we start inherits it: the user's folder, not System32.
+    #[cfg(windows)]
+    let _ = std::env::set_current_dir(paw_win32::system::home());
 
     // One desktop per session. "Restart PawShell" without a supervisor
     // spawns the new copy before the old one has exited: wait a little.

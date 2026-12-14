@@ -39,6 +39,9 @@ fn main() {
     } else {
         None
     };
+    // Winlogon starts us in System32; what we start (startup programs,
+    // PawShell) begins in the user's folder.
+    let _ = std::env::set_current_dir(paw_win32::system::home());
     let mut logger =
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
     // As the session, nobody sees stderr: log to a file.

@@ -2,13 +2,14 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AppContext as _, Context, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, ObjectFit, ParentElement, Render, RenderImage, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Task, TaskExt as _, Window, WindowBounds,
-    WindowKind, WindowOptions, div, hsla, img, prelude::FluentBuilder, px,
+    Animation, AnimationExt as _, App, AppContext as _, Context, FocusHandle, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseMoveEvent, ObjectFit, ParentElement,
+    Pixels, Point, Render, RenderImage, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage, Task, TaskExt as _, Window, WindowBounds, WindowKind, WindowOptions, div,
+    ease_in_out, hsla, img, prelude::FluentBuilder, px,
 };
 use paw_core::config::{Config, SessionKind};
 use paw_ui::{PAW_FRAME_MS, PAW_FRAMES};
@@ -26,7 +27,10 @@ const SESSIONS: [SessionKind; 2] = [SessionKind::PawShell, SessionKind::Native];
 
 pub fn run(preview: bool) {
     let config = Config::load_or_create();
-    let skip_chooser = !preview && config.session.timeout_secs == 0 && !session::shift_held();
+    // Shift, Ctrl or Alt held at sign-in: the choice, without a countdown,
+    // even when set to skip it.
+    let held = session::modifier_held();
+    let skip_chooser = !preview && config.session.timeout_secs == 0 && !held;
     gpui_platform::application()
         .with_assets(paw_ui::Assets)
         // We live on in the background while the session runs.
@@ -35,7 +39,8 @@ pub fn run(preview: bool) {
             if skip_chooser {
                 start(Choice::Session(config.session.default), preview, cx);
             } else {
-                open_chooser(Some(config.session.timeout_secs), preview, cx);
+                let countdown = (!held).then_some(config.session.timeout_secs);
+                open_chooser(countdown, preview, cx);
             }
         });
 }
@@ -119,7 +124,10 @@ fn start_pawshell(cx: &mut App) {
     let exe = std::env::current_exe()
         .map(|p| p.with_file_name("pawshell.exe"))
         .unwrap_or_else(|_| PathBuf::from("pawshell.exe"));
+    // Variables set since sign-in (or since PawShell last started).
+    session::refresh_environment();
     let mut command = std::process::Command::new(&exe);
+    command.current_dir(paw_win32::system::home());
     command.env("PAWSHELL_SUPERVISED", "1");
     if let Some(log) = crate::log_file("pawshell.log") {
         command.stderr(log);
@@ -170,12 +178,29 @@ fn start_pawshell(cx: &mut App) {
 }
 
 fn session_startup() -> Option<usize> {
-    paw_win32::startup::run_once_per_session()
+    let blocked = Config::load_or_create().session.startup_blocked;
+    paw_win32::startup::run_once_per_session(&blocked)
+}
+
+/// What the chooser is doing.
+#[derive(Clone, Copy)]
+enum Phase {
+    /// The default starts when the bar is full; moving the mouse starts
+    /// it over.
+    Countdown { started: Instant, total: Duration },
+    /// The user is choosing: no timer.
+    Choosing,
 }
 
 struct ChooserView {
+    /// The session started by default: first, and the one shown alone
+    /// during the countdown.
+    default: usize,
     selected: usize,
-    countdown: Option<u32>,
+    phase: Phase,
+    /// Where the mouse was: a real move (not the one at the window's
+    /// appearing) starts the countdown over.
+    mouse: Option<Point<Pixels>>,
     preview: bool,
     paw_frame: usize,
     explorer_icon: Option<Arc<RenderImage>>,
@@ -183,6 +208,20 @@ struct ChooserView {
     user: SharedString,
     focus: FocusHandle,
     _tasks: Vec<Task<()>>,
+}
+
+const TILE_W: f32 = 210.;
+const TILE_H: f32 = 184.;
+const TILE_GAP: f32 = 24.;
+const BAR_W: f32 = 320.;
+/// The paw moving aside and the other sessions coming in.
+const REVEAL: Duration = Duration::from_millis(450);
+
+fn session_name(kind: SessionKind) -> &'static str {
+    match kind {
+        SessionKind::PawShell => "PawShell",
+        SessionKind::Native => "Windows Explorer",
+    }
 }
 
 impl ChooserView {
@@ -195,6 +234,7 @@ impl ChooserView {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let default = Config::load_or_create().session.default;
+        let default = SESSIONS.iter().position(|s| *s == default).unwrap_or(0);
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
         let explorer_icon = paw_win32::file_icon(&PathBuf::from(windir).join("explorer.exe"), 128)
             .and_then(paw_ui::render_image);
@@ -217,30 +257,41 @@ impl ChooserView {
                 }
             }
         });
+        // The bar: redrawn while it fills; the default starts when full.
         let clock = cx.spawn_in(window, async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(33))
+                    .await;
                 let done = this.update_in(cx, |view, window, cx| {
-                    let Some(left) = view.countdown else {
+                    let Phase::Countdown { started, total } = view.phase else {
                         return false;
                     };
-                    if left <= 1 {
-                        view.choose(Choice::Session(SESSIONS[view.selected]), window, cx);
+                    if started.elapsed() >= total {
+                        view.choose(Choice::Session(SESSIONS[view.default]), window, cx);
                         return true;
                     }
-                    view.countdown = Some(left - 1);
                     cx.notify();
                     false
                 });
-                if !matches!(done, Ok(false)) {
+                if matches!(done, Ok(true) | Err(_)) {
                     break;
                 }
             }
         });
 
+        let phase = match countdown.filter(|&c| c > 0) {
+            Some(secs) => Phase::Countdown {
+                started: Instant::now(),
+                total: Duration::from_secs(secs.into()),
+            },
+            None => Phase::Choosing,
+        };
         ChooserView {
-            selected: SESSIONS.iter().position(|s| *s == default).unwrap_or(0),
-            countdown: countdown.filter(|&c| c > 0),
+            default,
+            selected: default,
+            phase,
+            mouse: None,
             preview,
             paw_frame: 0,
             explorer_icon,
@@ -251,9 +302,23 @@ impl ChooserView {
         }
     }
 
-    /// Any interaction means the user is choosing: stop the countdown.
+    /// A click or a key: the user is choosing. The countdown stops and the
+    /// other sessions come in.
     fn hold(&mut self, cx: &mut Context<Self>) {
-        if self.countdown.take().is_some() {
+        if matches!(self.phase, Phase::Countdown { .. }) {
+            self.phase = Phase::Choosing;
+            cx.notify();
+        }
+    }
+
+    /// The mouse moved: someone is there, so the countdown starts over.
+    fn mouse_moved(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let moved = self
+            .mouse
+            .replace(position)
+            .is_some_and(|old| old != position);
+        if moved && let Phase::Countdown { started, .. } = &mut self.phase {
+            *started = Instant::now();
             cx.notify();
         }
     }
@@ -270,17 +335,30 @@ impl ChooserView {
                 }
             }
         }
-        self.countdown = None;
+        self.phase = Phase::Choosing;
         window.remove_window();
         let preview = self.preview;
         cx.defer(move |cx| start(choice, preview, cx));
     }
 
+    /// The sessions in the order shown: the default first.
+    fn order(&self) -> Vec<usize> {
+        std::iter::once(self.default)
+            .chain((0..SESSIONS.len()).filter(|&i| i != self.default))
+            .collect()
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.hold(cx);
+        if matches!(self.phase, Phase::Countdown { .. }) {
+            // Any key only opens the choice.
+            self.hold(cx);
+            return;
+        }
+        let order = self.order();
+        let at = order.iter().position(|&i| i == self.selected).unwrap_or(0);
         match event.keystroke.key.as_str() {
-            "left" => self.selected = self.selected.saturating_sub(1),
-            "right" => self.selected = (self.selected + 1).min(SESSIONS.len() - 1),
+            "left" => self.selected = order[at.saturating_sub(1)],
+            "right" => self.selected = order[(at + 1).min(order.len() - 1)],
             "enter" | "space" => {
                 self.choose(Choice::Session(SESSIONS[self.selected]), window, cx);
                 return;
@@ -290,28 +368,35 @@ impl ChooserView {
         cx.notify();
     }
 
-    fn tile(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn picture(&self, kind: SessionKind, window: &Window) -> gpui::AnyElement {
+        match kind {
+            SessionKind::PawShell => img(paw_ui::paw(self.paw_frame, 88., window))
+                .size(px(88.))
+                .into_any_element(),
+            SessionKind::Native => match &self.explorer_icon {
+                Some(icon) => img(icon.clone()).size(px(88.)).into_any_element(),
+                None => div().size(px(88.)).into_any_element(),
+            },
+        }
+    }
+
+    /// A session's tile. `chrome`: how much of its frame shows (none while
+    /// the default is shown alone).
+    fn tile(
+        &self,
+        index: usize,
+        chrome: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let kind = SESSIONS[index];
         let selected = self.selected == index;
-        let (name, picture) = match kind {
-            SessionKind::PawShell => (
-                "PawShell",
-                img(paw_ui::paw(0, 88., window))
-                    .size(px(88.))
-                    .into_any_element(),
-            ),
-            SessionKind::Native => (
-                "Windows Explorer",
-                match &self.explorer_icon {
-                    Some(icon) => img(icon.clone()).size(px(88.)).into_any_element(),
-                    None => div().size(px(88.)).into_any_element(),
-                },
-            ),
-        };
+        let choosing = matches!(self.phase, Phase::Choosing);
         div()
             .id(("session", index))
-            .w(px(210.))
-            .h(px(184.))
+            .flex_none()
+            .w(px(TILE_W))
+            .h(px(TILE_H))
             .flex()
             .flex_col()
             .items_center()
@@ -319,21 +404,22 @@ impl ChooserView {
             .gap(px(14.))
             .rounded(px(22.))
             .border_1()
-            .border_color(white(if selected { 0.55 } else { 0.12 }))
-            .bg(white(if selected { 0.26 } else { 0.10 }))
-            .hover(|s| s.bg(white(0.2)))
-            .child(picture)
-            .child(div().text_size(px(17.)).child(name))
-            .on_mouse_move(cx.listener(move |view, _, _, cx| {
-                if view.selected != index {
-                    view.selected = index;
-                    view.hold(cx);
-                    cx.notify();
-                }
-            }))
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.choose(Choice::Session(kind), window, cx)
-            }))
+            .border_color(white(chrome * if selected { 0.55 } else { 0.12 }))
+            .bg(white(chrome * if selected { 0.26 } else { 0.10 }))
+            .when(choosing, |d| d.hover(|s| s.bg(white(0.2))))
+            .child(self.picture(kind, window))
+            .child(div().text_size(px(17.)).child(session_name(kind)))
+            .when(choosing, |d| {
+                d.on_mouse_move(cx.listener(move |view, _, _, cx| {
+                    if view.selected != index {
+                        view.selected = index;
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.choose(Choice::Session(kind), window, cx)
+                }))
+            })
     }
 }
 
@@ -343,25 +429,103 @@ fn white(alpha: f32) -> Hsla {
 
 impl Render for ChooserView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let status: SharedString = match self.countdown {
-            Some(left) => {
-                let name = match SESSIONS[self.selected] {
-                    SessionKind::PawShell => "PawShell",
-                    SessionKind::Native => "Windows Explorer",
-                };
-                format!("Starting {name} in {left}…").into()
-            }
-            None => "Choose a session".into(),
-        };
         let greeting: SharedString = if self.user.is_empty() {
             "Welcome".into()
         } else {
             format!("Hello, {}", self.user).into()
         };
+        let order = self.order();
+        let others = order.len() - 1;
+        let default_name = session_name(SESSIONS[self.default]);
+
+        // The sessions: the default alone (no frame) while counting down;
+        // then it moves aside as the others come in, all framed.
+        let row = match self.phase {
+            Phase::Countdown { .. } => div()
+                .flex()
+                .child(self.tile(self.default, 0., window, cx))
+                .into_any_element(),
+            Phase::Choosing => {
+                let first = self.tile(self.default, 1., window, cx);
+                let mut rest = div().flex().flex_none().overflow_hidden();
+                for &i in &order[1..] {
+                    rest = rest.child(div().pl(px(TILE_GAP)).child(self.tile(i, 1., window, cx)));
+                }
+                let width = others as f32 * (TILE_W + TILE_GAP);
+                div()
+                    .flex()
+                    .child(first.with_animation(
+                        "frame-in",
+                        Animation::new(REVEAL).with_easing(ease_in_out),
+                        |tile, t| tile.opacity(0.6 + 0.4 * t),
+                    ))
+                    .child(rest.with_animation(
+                        "others-in",
+                        Animation::new(REVEAL).with_easing(ease_in_out),
+                        move |rest, t| rest.w(px(width * t)).opacity(t),
+                    ))
+                    .into_any_element()
+            }
+        };
+
+        // Below: the bar and what can be done, or how to choose.
+        let below = match self.phase {
+            Phase::Countdown { started, total } => {
+                // What is left of the wait: a thin light line running back.
+                let left = 1. - (started.elapsed().as_secs_f32() / total.as_secs_f32()).min(1.);
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .text_color(white(0.85))
+                            .child(format!("Starting {default_name}")),
+                    )
+                    .child(
+                        div()
+                            .w(px(BAR_W))
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(white(0.12))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(px(BAR_W * left))
+                                    .rounded_full()
+                                    .bg(white(0.8)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(white(0.6))
+                            .child("Click or press any key to choose another session"),
+                    )
+                    .into_any_element()
+            }
+            Phase::Choosing => div()
+                .text_size(px(15.))
+                .text_color(white(0.75))
+                .child("Choose a session")
+                .with_animation(
+                    "hint-in",
+                    Animation::new(REVEAL).with_easing(ease_in_out),
+                    |d, t| d.opacity(t),
+                )
+                .into_any_element(),
+        };
 
         div()
+            .id("chooser")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            .on_mouse_move(
+                cx.listener(|view, e: &MouseMoveEvent, _, cx| view.mouse_moved(e.position, cx)),
+            )
+            .on_any_mouse_down(cx.listener(|view, _, _, cx| view.hold(cx)))
             .size_full()
             .relative()
             .font_family(FONT)
@@ -389,27 +553,14 @@ impl Render for ChooserView {
                     .items_center()
                     .justify_center()
                     .gap(px(22.))
-                    .child(img(paw_ui::paw(self.paw_frame, 96., window)).size(px(96.)))
                     .child(
                         div()
                             .text_size(px(30.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(greeting),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(24.))
-                            .mt(px(8.))
-                            .child(self.tile(0, window, cx))
-                            .child(self.tile(1, window, cx)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .text_color(white(0.75))
-                            .child(status),
-                    ),
+                    .child(row)
+                    .child(below),
             )
             .child(
                 div()

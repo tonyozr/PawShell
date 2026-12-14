@@ -188,6 +188,14 @@ unsafe extern "system" fn tracker_wndproc(
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
+            // A variable set in the system settings (or by an installer):
+            // for programs started from now on.
+            if lparam.0 != 0
+                && unsafe { windows::core::PCWSTR(lparam.0 as *const u16).to_string() }
+                    .is_ok_and(|area| area == "Environment")
+            {
+                crate::session::refresh_environment();
+            }
             if wparam.0 == SPI_SETDESKWALLPAPER.0 as usize || wparam.0 == 0 {
                 with_tracker(|t| {
                     let _ = t.events.try_send(ShellEvent::AppearanceChanged);
