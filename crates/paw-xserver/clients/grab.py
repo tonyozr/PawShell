@@ -151,7 +151,8 @@ BODY = Font("medium", 12, "fixed")
 SMALL = Font("medium", 11, "6x12")
 BIG = Font("bold", 34, "12x24")
 
-# Aqua-ish palette.
+# Aqua-ish palette. Light is the default; `apply_theme` (see "Theme") swaps
+# these globals for the dark one when the server's XSETTINGS ask for it.
 PINSTRIPE = (0xECECEC, 0xF4F4F4)
 TEXT = 0x1D1D1F
 TEXT_DIM = 0x6E6E73
@@ -159,6 +160,90 @@ BORDER = 0xA8A8AD
 BLUE = 0x2F7BF6
 BLUE_LIGHT = 0xD7E6FF
 WHITE = 0xFFFFFF
+# Lists' rows, title and status bars, buttons.
+SURFACE = 0xFFFFFF
+BAR = (0xFBFBFD, 0xE3E3E8)
+BAR_FOOT = (0xF5F5F7, 0xE5E5EA)
+BAR_LINE = (0xBDBDC2, 0xD1D1D6)
+BUTTON = (0xFFFFFF, 0xE9E9EB)
+BUTTON_PUSH = (0xFFFFFF, 0xEDEDF0)
+SHADOW = 0x9A9AA0
+
+# --------------------------------------------------------------------------
+# Theme: XSETTINGS (freedesktop.org), the settings manager's blob in the
+# root's selection owner. PawShell's server publishes it from Windows'
+# look: Paw/ColorScheme (1 dark, 2 light, the portal's numbers) and
+# Paw/AccentColor; Net/ThemeName ends in "-dark" for a dark theme, which is
+# what GTK reads. Another server: the theme's name, or no manager at all.
+
+LIGHT = dict(PINSTRIPE=(0xECECEC, 0xF4F4F4), TEXT=0x1D1D1F, TEXT_DIM=0x6E6E73, BORDER=0xA8A8AD,
+             SURFACE=0xFFFFFF, BAR=(0xFBFBFD, 0xE3E3E8), BAR_FOOT=(0xF5F5F7, 0xE5E5EA),
+             BAR_LINE=(0xBDBDC2, 0xD1D1D6), BUTTON=(0xFFFFFF, 0xE9E9EB),
+             BUTTON_PUSH=(0xFFFFFF, 0xEDEDF0), SHADOW=0x9A9AA0)
+DARK = dict(PINSTRIPE=(0x2B2B2D, 0x323235), TEXT=0xF2F2F7, TEXT_DIM=0x98989D, BORDER=0x58585D,
+            SURFACE=0x1C1C1E, BAR=(0x3A3A3C, 0x2C2C2E), BAR_FOOT=(0x333336, 0x28282A),
+            BAR_LINE=(0x1C1C1E, 0x1C1C1E), BUTTON=(0x505054, 0x3A3A3D),
+            BUTTON_PUSH=(0x505054, 0x3F3F42), SHADOW=0x0A0A0B)
+
+XSETTINGS_ATOM = d.intern_atom("_XSETTINGS_SETTINGS")
+manager = None
+
+
+def xsettings():
+    """{name: value} from the settings manager (colours as 0xRRGGBB); {} with none."""
+    global manager
+    owner = d.get_selection_owner(d.intern_atom("_XSETTINGS_S%d" % d.get_default_screen()))
+    if owner == X.NONE:
+        manager = None
+        return {}
+    if manager is None or manager.id != owner.id:
+        manager = owner
+        manager.change_attributes(event_mask=X.PropertyChangeMask)
+    reply = manager.get_full_property(XSETTINGS_ATOM, X.AnyPropertyType)
+    return parse_xsettings(bytes(reply.value)) if reply is not None else {}
+
+
+def parse_xsettings(blob):
+    """The format: byte order, 3 pad, serial, count; then per setting: type
+    (0 integer, 1 string, 2 colour RGBA of 16 bits), pad, name length, name
+    (padded to 4), last-change serial, value (strings: length, text padded)."""
+    if len(blob) < 12:
+        return {}
+    e = "<" if blob[0] == 0 else ">"
+    count = struct.unpack_from(e + "I", blob, 8)[0]
+    pos, out = 12, {}
+    for _ in range(count):
+        kind, _, n = struct.unpack_from(e + "BBH", blob, pos)
+        name = blob[pos + 4:pos + 4 + n].decode("utf-8", "replace")
+        pos += 4 + (n + 3) // 4 * 4 + 4
+        if kind == 0:
+            out[name] = struct.unpack_from(e + "i", blob, pos)[0]
+            pos += 4
+        elif kind == 1:
+            n = struct.unpack_from(e + "I", blob, pos)[0]
+            out[name] = blob[pos + 4:pos + 4 + n].decode("utf-8", "replace")
+            pos += 4 + (n + 3) // 4 * 4
+        else:
+            r, g, b, _a = struct.unpack_from(e + "4H", blob, pos)
+            out[name] = (r >> 8) << 16 | (g >> 8) << 8 | b >> 8
+            pos += 8
+    return out
+
+
+def apply_theme():
+    """Sets the palette from XSETTINGS. True when it changed."""
+    global BLUE, BLUE_LIGHT
+    settings = xsettings()
+    dark = (settings.get("Paw/ColorScheme") == 1
+            or "dark" in str(settings.get("Net/ThemeName", "")).lower()
+            or settings.get("Gtk/ApplicationPreferDarkTheme") == 1)
+    palette = DARK if dark else LIGHT
+    accent = settings.get("Paw/AccentColor", 0x2F7BF6)
+    before = (PINSTRIPE, BLUE)
+    globals().update(palette)
+    BLUE = accent
+    BLUE_LIGHT = mix(accent, 0x202020 if dark else 0xFFFFFF, 0.8)
+    return (PINSTRIPE, BLUE) != before
 
 
 def cursor(glyph):
@@ -465,6 +550,20 @@ class App:
     def ours(self, window_id):
         return window_id in self.windows
 
+    def retheme(self):
+        """The look changed: new colours, every window painted afresh."""
+        if not apply_theme():
+            return
+        for top in self.tops:
+            top.window.change_attributes(background_pixel=pixel(PINSTRIPE[0]))
+            top.window.clear_area(0, 0, 0, 0, exposures=True)
+        for handler in list(self.windows.values()):
+            if isinstance(handler, Button):
+                handler.window.change_attributes(background_pixel=pixel(PINSTRIPE[0]))
+                handler.draw()
+        for top in self.tops:
+            top.draw()
+
     def run(self):
         while self.tops:
             d.flush()
@@ -475,6 +574,10 @@ class App:
                 select.select([d], [], [], timeout)
             while d.pending_events():
                 e = d.next_event()
+                if (e.type == X.PropertyNotify and manager is not None
+                        and e.window.id == manager.id and e.atom == XSETTINGS_ATOM):
+                    self.retheme()
+                    continue
                 target = self.windows.get(getattr(e, "window", None) and e.window.id)
                 if target is not None:
                     target.event(e)
@@ -615,7 +718,7 @@ class Button:
         elif self.hot:
             top, bottom = 0xEEF5FF, 0xC9DDFF
         else:
-            top, bottom = 0xFFFFFF, 0xE9E9EB
+            top, bottom = BUTTON
         p.round_rect(1, 2, w - 2, h - 2, 12, 0xD2D2D7)
         p.round_rect(0, 0, w, h - 2, 12, BLUE if self.hot else BORDER)
         p.gradient(1, 1, w - 2, h - 4, top, bottom, r=11)
@@ -627,7 +730,7 @@ class Button:
             top, bottom = (0x5EA2FF, 0x2B6FE8) if not self.down else (0x2B6FE8, 0x1F56C2)
             fg = WHITE
         else:
-            top, bottom = (0xFFFFFF, 0xEDEDF0) if not self.down else (0xDADADF, 0xCACACF)
+            top, bottom = BUTTON_PUSH if not self.down else (0xDADADF, 0xCACACF)
             fg = TEXT
         if self.hot and not self.down:
             top = mix(top, WHITE, 0.25)
@@ -1088,13 +1191,13 @@ class Main(TopLevel):
     def draw(self):
         p, w, h = self.p, self.width, self.height
         p.pinstripes(0, 0, w, h)
-        p.gradient(0, 0, w, 74, 0xFBFBFD, 0xE3E3E8)
-        p.line(0, 74, w, 74, 0xBDBDC2)
+        p.gradient(0, 0, w, 74, *BAR)
+        p.line(0, 74, w, 74, BAR_LINE[0])
         icon_camera(p, 22, 12)
         p.text(84, 14, "Grab", TITLE, TEXT)
         p.text(84, 42, "Capture the screen, a window or a selection", BODY, TEXT_DIM)
-        p.line(0, h - 32, w, h - 32, 0xD1D1D6)
-        p.gradient(0, h - 31, w, 31, 0xF5F5F7, 0xE5E5EA)
+        p.line(0, h - 32, w, h - 32, BAR_LINE[1])
+        p.gradient(0, h - 31, w, 31, *BAR_FOOT)
         mode = "live overlay" if LIVE else "frozen screen"
         p.text(14, h - 23, "%s  ·  %s" % (self.status, mode), SMALL, TEXT_DIM)
 
@@ -1201,7 +1304,7 @@ class Picker(TopLevel):
         p.text(18, 32, "%d windows  ·  ↑↓ and Return work too" % len(self.items),
                SMALL, TEXT_DIM)
         p.round_rect(12, self.TOP - 4, w - 24, h - self.TOP - 8, 9, BORDER)
-        p.round_rect(13, self.TOP - 3, w - 26, h - self.TOP - 10, 8, WHITE)
+        p.round_rect(13, self.TOP - 3, w - 26, h - self.TOP - 10, 8, SURFACE)
         if not self.items:
             p.text(28, self.TOP + 10, "No windows to capture.", BODY, TEXT_DIM)
         for i, t in enumerate(self.items):
@@ -1212,7 +1315,7 @@ class Picker(TopLevel):
         t = self.items[i]
         y = self.TOP + i * self.ROW
         hot = i == self.hot
-        p.rect(16, y, w - 32, self.ROW, WHITE)
+        p.rect(16, y, w - 32, self.ROW, SURFACE)
         if hot:
             p.round_rect(16, y + 1, w - 32, self.ROW - 2, 7, BLUE)
         fg = WHITE if hot else TEXT
@@ -1220,7 +1323,7 @@ class Picker(TopLevel):
         size = "%d × %d" % (t.w, t.h)
         # A little window as the icon.
         p.round_rect(26, y + 11, 20, 16, 3, WHITE if hot else 0x8E8E93)
-        p.rect(28, y + 16, 16, 9, BLUE if hot else WHITE)
+        p.rect(28, y + 16, 16, 9, BLUE if hot else SURFACE)
         p.text(56, y + 5, BODY.fit(t.name, w - 170), BODY, fg)
         p.text(56, y + 22, SMALL.fit(t.app or "", w - 170), SMALL, dim)
         p.text(w - 28 - SMALL.width(size), y + 13, size, SMALL, dim)
@@ -1400,12 +1503,12 @@ class Preview(TopLevel):
         # A soft shadow: rounded rings, lighter outwards.
         for i in range(8, 0, -1):
             p.round_rect(x - i, y - i + 3, self.vw + 2 * i, self.vh + 2 * i, i + 2,
-                         mix(0x9A9AA0, PINSTRIPE[0], i / 9))
+                         mix(SHADOW, PINSTRIPE[0], i / 9))
         p.rect(x - 1, y - 1, self.vw + 2, self.vh + 2, 0x8E8E93)
         p.image(x, y, self.vw, self.vh, self.view)
         top = self.height - self.BAR
-        p.line(0, top, w, top, 0xD1D1D6)
-        p.gradient(0, top + 1, w, self.BAR - 1, 0xF5F5F7, 0xE5E5EA)
+        p.line(0, top, w, top, BAR_LINE[1])
+        p.gradient(0, top + 1, w, self.BAR - 1, *BAR_FOOT)
         p.text(16, top + 17, SMALL.fit(self.message, w - 230), SMALL, TEXT_DIM)
 
     def save(self):
@@ -1427,6 +1530,7 @@ class Preview(TopLevel):
 
 
 def main():
+    apply_theme()
     Main().show()
     app.run()
 

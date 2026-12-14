@@ -2,9 +2,13 @@
 //! see as the root window's children.
 
 #[cfg(windows)]
+mod look;
+#[cfg(windows)]
 mod win32;
 
 use std::sync::Arc;
+
+use crate::xsettings::Look;
 
 /// A rectangle in the platform's screen coordinates (pixels).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -104,6 +108,14 @@ pub trait Native: Send + Sync {
         None
     }
     fn set_clipboard_text(&self, _text: &str) {}
+
+    /// The look X clients are told of (XSETTINGS, `Xft.dpi`).
+    fn look(&self) -> Look {
+        Look::default()
+    }
+    /// Calls `changed` (from any thread) whenever [`Native::look`] may
+    /// have changed: theme, accent, DPI or font smoothing.
+    fn watch_look(&self, _changed: Box<dyn Fn() + Send + Sync>) {}
 }
 
 /// The windows of the platform this runs on.

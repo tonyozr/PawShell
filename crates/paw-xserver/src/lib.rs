@@ -19,6 +19,7 @@ mod keymap;
 pub mod native;
 mod server;
 pub mod ui;
+pub mod xsettings;
 
 pub use server::{CursorShape, HostEvent, Layer, ModState, Pointer, TopLevel};
 
@@ -105,6 +106,12 @@ pub fn start(native: Arc<dyn Native>) -> anyhow::Result<Server> {
     let cookie = auth::new_cookie()?;
     let xauthority = auth::path()?;
     let shared = Arc::new(server::Shared::new(native, cookie));
+    shared.refresh_look();
+    {
+        let shared = shared.clone();
+        let watched = shared.clone();
+        watched.native_watch(Box::new(move || shared.refresh_look()));
+    }
     {
         // The pointer over everything, for clients following it (xeyes).
         let shared = shared.clone();
