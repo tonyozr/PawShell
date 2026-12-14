@@ -29,7 +29,7 @@
 
     <Property Id="ARPCOMMENTS" Value="A minimal desktop shell: replaces Explorer's taskbar and desktop." />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/tonyozr/PawShell" />
-    <Property Id="ARPNOMODIFY" Value="1" />
+    <!-- ARPNOMODIFY=1 comes with WixUI_Minimal: setting it again is error WIX0091. -->
     <!-- Never offer to close the running shell: it is moved aside instead. -->
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
 
