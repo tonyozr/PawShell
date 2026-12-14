@@ -57,13 +57,13 @@ file, in `target/dist`; the *Installers* GitHub workflow builds both, and a
   `packaging/install.sh` apply, `--uninstall` too); `--extract [DIR]`,
   `unzip` or an archive manager unpacks it.
 - FreeBSD: `pawshell-<version>.pkg`, an ordinary pkg(8) package (see
-  *FreeBSD* below).
+  *FreeBSD* under *X11 session* below).
 
-### Linux (X11)
+### X11 session (Linux, BSD)
 
 PawShell runs as an X11 session next to a window manager (Openbox by
 default) and takes its look, background, icons and apps from the
-freedesktop/GNOME settings. Fedora:
+freedesktop/GNOME settings. On Linux (Fedora):
 
 ```sh
 sudo dnf install gcc gcc-c++ libxcb-devel libxkbcommon-devel libxkbcommon-x11-devel \
@@ -125,9 +125,9 @@ DISPLAY=:5 GDK_BACKEND=x11 PATH=$PWD/target/release:$PATH \
 In Xephyr picom does not show windows opened after it starts, so the
 command above leaves it off.
 
-### FreeBSD
+#### FreeBSD
 
-The same X11 session as on Linux, with what FreeBSD has in place of
+The same X11 session, with what FreeBSD has in place of
 Linux's services: ConsoleKit2 instead of logind (restart and shut down;
 shutdown(8) for the `operator` group otherwise), ifconfig(8) instead of
 NetworkManager, the kernel's OSS mixer when no PulseAudio or PipeWire
@@ -236,17 +236,17 @@ Not every feature exists on every platform yet: see *Platform support* in
 
 ## Layout
 
-| crate        | what                                                                      |
-|--------------|---------------------------------------------------------------------------|
-| `paw-core`   | platform-independent model: windows, apps, events, backend trait, config  |
-| `paw-win32`  | Win32 backend: WinEvent hooks, icons, global menu, shell roles, shell mode |
-| `paw-x11`    | X11/EWMH backend, pure Rust; works on Unix and against X servers on Windows |
-| `paw-xserver`| own minimal X server whose windows are the platform's (proof of concept)   |
-| `paw-linux`  | freedesktop services: desktop entries, icon themes, notifications, sound, appearance, session |
-| `paw-ui`     | shared GPUI bits: embedded assets (paw animation), icon conversion        |
-| `paw-shell`  | the GPUI app: desktop + menu bar (GPUI-drawn menus), dock                 |
-| `paw-session`| `pawsession`: session chooser started instead of Explorer, see docs/SESSION.md |
-| `xtask`      | `cargo xtask install` / `uninstall`: the project's tasks                    |
+| crate             | what |
+|-------------------|---------------------------------------------------------------------------|
+| `paw-core`        | platform-independent model: windows, apps, events, backend trait, config |
+| `paw-win32`       | Win32 backend: WinEvent hooks, icons, global menu, shell roles, shell mode |
+| `paw-x11`         | X11/EWMH backend, pure Rust; works on Unix and against X servers on Windows |
+| `paw-xserver`     | own minimal X server whose windows are the platform's (proof of concept) |
+| `paw-freedesktop` | freedesktop services: desktop entries, icon themes, notifications, sound, appearance, session |
+| `paw-ui`          | shared GPUI bits: embedded assets (paw animation), icon conversion |
+| `paw-shell`       | the GPUI app: desktop + menu bar (GPUI-drawn menus), dock |
+| `paw-session`     | `pawsession`: session chooser started instead of Explorer, see docs/SESSION.md |
+| `xtask`           | `cargo xtask install` / `uninstall`: the project's tasks |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it fits together
 and what comes next.

@@ -241,11 +241,11 @@ dragged out of the panel.
 - Global menus (`paw_x11::appmenu`): the window's properties say where its
   menu is (`_KDE_NET_WM_APPMENU_*`: DBusMenu; `_GTK_*_OBJECT_PATH`: GTK's
   exported menus), or the app registered it with the registrar; the
-  platform reads them (`paw_linux::appmenu`).
+  platform reads them (`paw_freedesktop::appmenu`).
 - On Windows, the X server's mirror windows are hidden from the Win32 backend
   while X11 is connected (`x11.server_processes` in the config).
 
-## freedesktop specifics (`paw-linux`)
+## freedesktop specifics (`paw-freedesktop`)
 
 - **Session** (`packaging/pawshell-session`, listed by display managers
   through `packaging/xsessions/pawshell.desktop`): applies the keyboard
@@ -502,9 +502,9 @@ Near term
 - [ ] Windows wallpaper slideshow and Spotlight through our
       `IDesktopWallpaper`.
 - [x] Notifications on Unix: `org.freedesktop.Notifications` service.
-- [x] Linux X11 session: `pawshell-session` with a window manager, desktop
+- [x] X11 session (Linux, FreeBSD): `pawshell-session` with a window manager, desktop
       entries, icon themes, sound, Control Center, power.
-- [ ] Linux: XDG autostart, StatusNotifierItem tray, global menu
+- [ ] freedesktop: XDG autostart, StatusNotifierItem tray, global menu
       (dbusmenu), Wayland (layer-shell, foreign-toplevel) for wlroots
       compositors.
 - [x] Notification history (Notification Center behind the clock).

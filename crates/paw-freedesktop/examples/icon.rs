@@ -1,5 +1,5 @@
 //! Looks up icons the way the dock does and saves them as PNG:
-//! `cargo run -p paw-linux --example icon -- user-trash firefox`
+//! `cargo run -p paw-freedesktop --example icon -- user-trash firefox`
 //! (or the path of a `.desktop` file, or `--app <class>`).
 
 #[cfg(not(unix))]
@@ -14,7 +14,7 @@ fn main() {
     while let Some(name) = args.next() {
         let icon_name = if name == "--app" {
             let class = args.next().unwrap_or_default();
-            let entry = paw_linux::apps::for_window(&class, None);
+            let entry = paw_freedesktop::apps::for_window(&class, None);
             println!(
                 "{class}: {:?}",
                 entry.as_ref().map(|e| (&e.id, &e.name, &e.icon))
@@ -26,9 +26,9 @@ fn main() {
         } else {
             name
         };
-        let path = paw_linux::icons::lookup(&icon_name, size);
+        let path = paw_freedesktop::icons::lookup(&icon_name, size);
         println!("{icon_name}: {path:?}");
-        let Some(icon) = path.and_then(|p| paw_linux::icons::render(&p, size)) else {
+        let Some(icon) = path.and_then(|p| paw_freedesktop::icons::render(&p, size)) else {
             println!("  not rendered");
             continue;
         };

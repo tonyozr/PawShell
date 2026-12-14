@@ -1,6 +1,6 @@
 //! Global menus of X11 apps: where a window says its menu bar is (its X
-//! properties), and the interface to whoever reads such menus (on Linux,
-//! over D-Bus: `paw_linux::appmenu`).
+//! properties), and the interface to whoever reads such menus (on freedesktop
+//! systems, over D-Bus: `paw_freedesktop::appmenu`).
 //!
 //! Apps tell where their menu is in one of three ways:
 //! - GTK (`GtkApplication`): `_GTK_UNIQUE_BUS_NAME` and the object paths of

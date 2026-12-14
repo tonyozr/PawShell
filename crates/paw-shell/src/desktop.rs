@@ -712,7 +712,7 @@ impl AppMenus {
                 about.push(MenuItem::separator());
             }
             about.push(MenuItem::command(
-                "Show in File Explorer",
+                format!("Show in {}", platform::FILE_MANAGER),
                 FOUND_SHELL | FOUND_APP_MENU | APP_SHOW_IN_FOLDER,
             ));
         }

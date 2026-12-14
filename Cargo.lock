@@ -3927,7 +3927,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "paw-linux"
+name = "paw-freedesktop"
 version = "0.1.4"
 dependencies = [
  "anyhow",
@@ -3974,7 +3974,7 @@ dependencies = [
  "jiff 0.2.46",
  "log",
  "paw-core",
- "paw-linux",
+ "paw-freedesktop",
  "paw-ui",
  "paw-win32",
  "paw-x11",

@@ -373,7 +373,7 @@ impl ControlCenter {
                      icon: &'static str,
                      title: &'static str,
                      state: Option<bool>,
-                     settings: &'static str,
+                     settings: platform::SettingsPage,
                      cx: &mut Context<Self>| {
             div()
                 .h(px(RADIO_ROW))
@@ -403,7 +403,7 @@ impl ControlCenter {
                 .child(
                     labels(p, title, on_off(state))
                         .id(SharedString::from(format!("{id}-label")))
-                        .on_click(move |_, _, _| platform::launch(settings, &[])),
+                        .on_click(move |_, _, _| platform::open_settings_page(settings)),
                 )
         };
         let network = self.controls.network.clone();
@@ -418,7 +418,7 @@ impl ControlCenter {
                 "wifi",
                 "Wi‑Fi",
                 self.controls.wifi,
-                "ms-settings:network-wifi",
+                platform::SettingsPage::WiFi,
                 cx,
             ))
             .child(radio(
@@ -427,7 +427,7 @@ impl ControlCenter {
                 "bluetooth",
                 "Bluetooth",
                 self.controls.bluetooth,
-                "ms-settings:bluetooth",
+                platform::SettingsPage::Bluetooth,
                 cx,
             ))
             .child(
@@ -443,7 +443,9 @@ impl ControlCenter {
                         "Network",
                         network.unwrap_or_else(|| "Not connected".into()),
                     ))
-                    .on_click(|_, _, _| platform::launch("ms-settings:network", &[])),
+                    .on_click(|_, _, _| {
+                        platform::open_settings_page(platform::SettingsPage::Network)
+                    }),
             )
             .into_any_element()
     }

@@ -1,5 +1,5 @@
 [package]
-name = "paw-linux"
+name = "paw-freedesktop"
 description = "PawShell's freedesktop services: applications and icon themes, notifications, sound, appearance, session."
 version.workspace = true
 edition.workspace = true
