@@ -458,6 +458,7 @@ impl ControlCenter {
         kind: TileKind,
         order: Rc<Vec<String>>,
         p: &Palette,
+        source: gpui::WindowId,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (round, title, detail, preview): (gpui::Div, SharedString, SharedString, DragPreview) =
@@ -517,6 +518,7 @@ impl ControlCenter {
             key: key.clone(),
             preview,
             color: p.text,
+            source,
         };
         let state = self.state.clone();
         let target = key.clone();
@@ -571,7 +573,13 @@ impl ControlCenter {
         tile.into_any_element()
     }
 
-    fn sound(&self, audio: &AudioState, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn sound(
+        &self,
+        audio: &AudioState,
+        p: &Palette,
+        source: gpui::WindowId,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let volume = if audio.muted { 0. } else { audio.volume };
         let fill = px(TRACK_W * volume);
         let open = self.outputs_open;
@@ -669,6 +677,7 @@ impl ControlCenter {
                                 audio.muted,
                             )),
                             color: p.text,
+                            source,
                         },
                         |dragged, _, _, cx| cx.new(|_| dragged.clone()),
                     ),
@@ -805,12 +814,14 @@ impl ControlCenter {
 
 impl Render for ControlCenter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Drags started here are shown only here.
+        let source = window.window_handle().window_id();
         let p = palette(crate::theme::appearance(window));
         let tiles = tiles(&self.state, cx);
         let order: Rc<Vec<String>> = Rc::new(tiles.iter().map(|(k, _)| k.to_string()).collect());
         let mut tiles = tiles
             .into_iter()
-            .map(|(key, kind)| self.tile(key, kind, order.clone(), &p, cx))
+            .map(|(key, kind)| self.tile(key, kind, order.clone(), &p, source, cx))
             .collect::<Vec<_>>()
             .into_iter();
         // Two tiles beside the network module, the rest two by two below.
@@ -841,7 +852,7 @@ impl Render for ControlCenter {
             body = body.child(div().flex().gap(px(GAP)).children(row));
         }
         if let Some(audio) = self.audio.clone() {
-            body = body.child(self.sound(&audio, &p, cx));
+            body = body.child(self.sound(&audio, &p, source, cx));
         }
         body = body.child(self.now_playing(&p, cx));
 

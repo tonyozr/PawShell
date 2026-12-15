@@ -1348,6 +1348,7 @@ impl Render for DesktopView {
                 key: key.clone(),
                 preview,
                 color: bar_colors.text,
+                source: window.window_handle().window_id(),
             };
             let target = key.clone();
             let shown = shown.clone();
@@ -1556,6 +1557,10 @@ pub(crate) struct DraggedStatus {
     pub key: SharedString,
     pub preview: DragPreview,
     pub color: gpui::Hsla,
+    /// The window it is dragged in: GPUI paints a drag in every window
+    /// that draws meanwhile, at that window's last pointer (the dock draws
+    /// all the time); only here is it shown.
+    pub source: gpui::WindowId,
 }
 
 #[derive(Clone)]
@@ -1566,7 +1571,10 @@ pub(crate) enum DragPreview {
 }
 
 impl Render for DraggedStatus {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if window.window_handle().window_id() != self.source {
+            return div();
+        }
         let item = div().opacity(0.85).text_color(self.color);
         match &self.preview {
             DragPreview::Image(Some(icon)) => item.child(img(icon.clone()).size(px(16.))),
