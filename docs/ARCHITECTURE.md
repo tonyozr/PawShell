@@ -287,10 +287,14 @@ dragged out of the panel.
   `packaging/install.sh`, read from `packaging/` when run from the source
   tree):
   - Openbox runs with its own configuration (`openbox/rc.xml`, copied to
-    `~/.config/PawShell/openbox/` on first start, its title buttons taken
-    from GNOME's `button-layout`) and the PawShell-Dark / PawShell-Light
-    theme (`openbox/themes/`), Adwaita's colours; the session switches
-    between them with GNOME's `color-scheme`.
+    `~/.config/PawShell/openbox/` on first start) and the theme `PawShell`,
+    which the shell writes (`paw_freedesktop::openbox`, into
+    `$XDG_RUNTIME_DIR/pawshell/openbox`) as the home desktop dresses its
+    windows: light or dark, its title bar colours (Plasma's `[WM]`; else
+    Adwaita's), the accent in menus; in the copy it keeps the theme's name,
+    the title buttons (KWin's or GNOME's layout) and the fonts. The session
+    writes them before Openbox starts (`pawshell --openbox`), the shell
+    again on every change, then `openbox --reconfigure`.
   - picom (`picom.conf`, or `~/.config/PawShell/picom.conf`): GLX backend,
     rounded corners and shadows for
     windows; none for the desktop and the dock, which draw their own;

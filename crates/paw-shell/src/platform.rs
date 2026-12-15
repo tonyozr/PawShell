@@ -969,6 +969,34 @@ pub fn home_desktop_name(setting: paw_core::config::HomeDesktop) -> Option<&'sta
     }
 }
 
+/// Dresses the session's window manager (Openbox, when the session made
+/// it PawShell's) as the home desktop dresses windows; with `reload`, tells
+/// it when something changed. Reads settings and files: on a thread of its
+/// own, unless `reload` is off (the session script's `--openbox`, waiting
+/// for it).
+pub fn style_window_manager(reload: bool) {
+    #[cfg(windows)]
+    let _ = reload;
+    #[cfg(not(windows))]
+    {
+        let style = move || {
+            let look = paw_freedesktop::home::window_look();
+            match paw_freedesktop::openbox::apply(&look) {
+                Ok(true) if reload => paw_freedesktop::openbox::reconfigure(),
+                Ok(_) => {}
+                Err(err) => log::warn!("window frames: {err:#}"),
+            }
+        };
+        if reload {
+            let _ = std::thread::Builder::new()
+                .name("paw-wm-look".into())
+                .spawn(style);
+        } else {
+            style();
+        }
+    }
+}
+
 /// Chooses the desktop environment whose settings the shell follows
 /// (freedesktop: `desktop.home`); before anything reads them.
 pub fn configure_home(setting: paw_core::config::HomeDesktop) {

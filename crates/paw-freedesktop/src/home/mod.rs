@@ -125,6 +125,72 @@ pub fn ui_font() -> Option<String> {
         .filter(|family| !family.is_empty())
 }
 
+/// What window frames look like (the window manager's title bars, its
+/// menus and window switcher), as the home desktop has them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowLook {
+    pub dark: bool,
+    pub accent: u32,
+    /// The title bars' font: family and size in points.
+    pub font: Option<(String, f32)>,
+    pub buttons: TitleButtons,
+    /// The home desktop's frame colours; none: PawShell's own.
+    pub colors: Option<FrameColors>,
+}
+
+/// Title bar and menu colours, 0xRRGGBB: active, then inactive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameColors {
+    pub title: [u32; 2],
+    pub text: [u32; 2],
+    pub menu: u32,
+    pub menu_text: u32,
+}
+
+/// The buttons left and right of a window's title.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TitleButtons {
+    pub left: Vec<TitleButton>,
+    pub right: Vec<TitleButton>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TitleButton {
+    /// The window menu (the window's icon).
+    Menu,
+    Minimize,
+    Maximize,
+    Close,
+    Shade,
+    AllDesktops,
+}
+
+/// Window frames as the home desktop has them; without one, minimize,
+/// maximize and close on the right.
+pub fn window_look() -> WindowLook {
+    use TitleButton::*;
+    let appearance = appearance();
+    let (size, buttons, colors) = match desktop() {
+        Some(Desktop::Gnome) => (gnome::ui_font_size(), gnome::title_buttons(), None),
+        Some(Desktop::Kde) => (
+            kde::ui_font_size(),
+            Some(kde::title_buttons()),
+            kde::frame_colors(),
+        ),
+        None => (None, None, None),
+    };
+    WindowLook {
+        dark: appearance.dark == Some(true),
+        accent: appearance.accent,
+        font: ui_font().map(|family| (family, size.unwrap_or(10.0))),
+        buttons: buttons.unwrap_or(TitleButtons {
+            left: Vec::new(),
+            right: vec![Minimize, Maximize, Close],
+        }),
+        colors,
+    }
+}
+
 /// Calls `changed` (on threads of their own) whenever a value above may
 /// have changed: the portal answered or changed, or the home desktop's
 /// store did. With Plasma as home, also answers Plasma's tools that set

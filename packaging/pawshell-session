@@ -252,38 +252,22 @@ for candidate in $PAWSHELL_WM openbox xfwm4 marco metacity icewm fluxbox; do
         break
     fi
 done
-# Openbox gets PawShell's configuration (a copy to edit, made once) and
-# frames that follow the dark style and GNOME's title bar buttons.
-openbox_theme() {
-    variant=Light
-    [ "$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null)" = "'prefer-dark'" ] &&
-        variant=Dark
-    # Not `sed -i`: GNU and BSD sed take its argument differently.
-    sed -E "s/PawShell-(Dark|Light)/PawShell-$variant/" "$openbox_rc" >"$openbox_rc.new" &&
-        mv "$openbox_rc.new" "$openbox_rc"
-}
+# Openbox gets PawShell's configuration (a copy to edit, made once) and its
+# frames from PawShell: the theme `PawShell` and, in that copy, the theme's
+# name, the title bar's buttons and font, as the home desktop has them
+# (light or dark, its colours, its button layout), kept up to date by the
+# shell while the session runs (paw-freedesktop's openbox module).
 if [ "$wm" = openbox ] && [ -f "$share/openbox/rc.xml" ]; then
-    openbox_rc="$config/openbox/rc.xml"
-    if [ ! -f "$openbox_rc" ]; then
+    export PAWSHELL_OPENBOX_RC="$config/openbox/rc.xml"
+    export PAWSHELL_OPENBOX_DATA="$XDG_RUNTIME_DIR/pawshell/openbox"
+    if [ ! -f "$PAWSHELL_OPENBOX_RC" ]; then
         mkdir -p "$config/openbox"
-        # 'appmenu:minimize,maximize,close' -> buttons around the title.
-        buttons=$(gsettings get org.gnome.desktop.wm.preferences button-layout 2>/dev/null | tr -d "'")
-        letters() { echo "$1" | tr ',' '\n' | sed -n 's/^close$/C/p; s/^minimize$/I/p; s/^maximize$/M/p' | tr -d '\n'; }
-        layout="$(letters "${buttons%%:*}")L$(letters "${buttons#*:}")"
-        [ "$layout" = L ] && layout=LIMC
-        sed "s|<titleLayout>.*</titleLayout>|<titleLayout>$layout</titleLayout>|" \
-            "$share/openbox/rc.xml" >"$openbox_rc"
+        cp "$share/openbox/rc.xml" "$PAWSHELL_OPENBOX_RC"
     fi
-    openbox_theme
-    # The themes are found through the data directories.
-    XDG_DATA_DIRS="$share/openbox:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" \
-        openbox --config-file "$openbox_rc" &
-    if have gsettings; then
-        gsettings monitor org.gnome.desktop.interface color-scheme | while read -r _; do
-            openbox_theme
-            openbox --reconfigure
-        done &
-    fi
+    pawshell --openbox 2>/dev/null || log "Openbox's theme not written: Openbox's own"
+    # The theme is found through the data directories.
+    XDG_DATA_DIRS="$PAWSHELL_OPENBOX_DATA:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" \
+        openbox --config-file "$PAWSHELL_OPENBOX_RC" &
     sleep 0.5
 elif [ -z "$wm" ]; then
     log "no window manager found: install openbox (or set PAWSHELL_WM)"

@@ -71,6 +71,67 @@ pub(super) fn ui_font() -> Option<String> {
     (!family.is_empty()).then(|| family.to_string())
 }
 
+/// The size of the interface font, in points (`font=Noto Sans,10,…`).
+pub(super) fn ui_font_size() -> Option<f32> {
+    kdeglobals()?
+        .get(&["General"], "font")?
+        .split(',')
+        .nth(1)?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The title bars' and menus' colours: the colour scheme's window manager
+/// colours (`[WM]`) and its window colours.
+pub(super) fn frame_colors() -> Option<super::FrameColors> {
+    let globals = kdeglobals()?;
+    let get = |group: &str, key: &str| globals.get(&[group], key).and_then(|c| color(&c));
+    Some(super::FrameColors {
+        title: [
+            get("WM", "activeBackground")?,
+            get("WM", "inactiveBackground")?,
+        ],
+        text: [
+            get("WM", "activeForeground")?,
+            get("WM", "inactiveForeground")?,
+        ],
+        menu: get("Colors:Window", "BackgroundNormal")?,
+        menu_text: get("Colors:Window", "ForegroundNormal")?,
+    })
+}
+
+/// KWin's title bar buttons (`kwinrc`, `ButtonsOnLeft`/`ButtonsOnRight`:
+/// a letter each), Breeze's defaults when not set.
+pub(super) fn title_buttons() -> super::TitleButtons {
+    use super::TitleButton::*;
+    let kwinrc = config_file("kwinrc").and_then(|f| KConfig::read(&f));
+    let get = |key: &str, default: &str| {
+        kwinrc
+            .as_ref()
+            .and_then(|c| c.get(&["org.kde.kdecoration2"], key))
+            .unwrap_or_else(|| default.into())
+    };
+    let side = |letters: String| {
+        letters
+            .chars()
+            .filter_map(|letter| match letter {
+                'M' => Some(Menu),
+                'S' => Some(AllDesktops),
+                'L' => Some(Shade),
+                'I' => Some(Minimize),
+                'A' => Some(Maximize),
+                'X' => Some(Close),
+                _ => None,
+            })
+            .collect()
+    };
+    super::TitleButtons {
+        left: side(get("ButtonsOnLeft", "MS")),
+        right: side(get("ButtonsOnRight", "HIAX")),
+    }
+}
+
 /// Plasma's activity on screen now (its desktops are per activity).
 fn current_activity() -> Option<String> {
     KConfig::read(&config_file("kactivitymanagerdrc")?)?
@@ -177,7 +238,7 @@ fn largest(dir: &Path) -> Option<PathBuf> {
 /// Calls `changed` (on a thread of its own) when Plasma's files change:
 /// checked every two seconds, by modification time (as the Trash is).
 pub(super) fn watch(changed: Arc<dyn Fn() + Send + Sync>) {
-    let files: Vec<PathBuf> = [APPLETSRC, "kdeglobals", "kactivitymanagerdrc"]
+    let files: Vec<PathBuf> = [APPLETSRC, "kdeglobals", "kactivitymanagerdrc", "kwinrc"]
         .into_iter()
         .filter_map(config_file)
         .collect();

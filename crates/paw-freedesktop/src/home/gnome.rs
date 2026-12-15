@@ -29,6 +29,41 @@ pub(super) fn ui_font() -> Option<String> {
         .filter(|family| !family.is_empty())
 }
 
+/// The size of GNOME's interface font, in points ("Adwaita Sans 11" → 11).
+pub(super) fn ui_font_size() -> Option<f32> {
+    get(INTERFACE, "font-name")?
+        .rsplit(' ')
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// The title bar's buttons, `button-layout`: `appmenu:minimize,close`,
+/// the left side before the colon.
+pub(super) fn title_buttons() -> Option<super::TitleButtons> {
+    use super::TitleButton::*;
+    let layout = get("org.gnome.desktop.wm.preferences", "button-layout")?;
+    let (left, right) = layout.split_once(':').unwrap_or(("", &layout));
+    let side = |names: &str| {
+        names
+            .split(',')
+            .filter_map(|name| match name.trim() {
+                "appmenu" | "icon" | "menu" => Some(Menu),
+                "minimize" => Some(Minimize),
+                "maximize" => Some(Maximize),
+                "close" => Some(Close),
+                "shade" => Some(Shade),
+                "stick" => Some(AllDesktops),
+                _ => None,
+            })
+            .collect()
+    };
+    Some(super::TitleButtons {
+        left: side(left),
+        right: side(right),
+    })
+}
+
 /// "Adwaita Sans 11" → "Adwaita Sans" (a Pango font description: family,
 /// then style words and size, which GPUI takes separately).
 fn family_of(description: &str) -> Option<String> {
@@ -242,9 +277,9 @@ pub(super) fn settings_panel(page: super::SettingsPage) -> Option<&'static str> 
 }
 
 /// Calls `changed` (on a thread of its own) whenever the look or the
-/// background settings change.
+/// background settings, or the title bar's, change.
 pub(super) fn watch(changed: std::sync::Arc<dyn Fn() + Send + Sync>) {
-    for schema in [INTERFACE, BACKGROUND] {
+    for schema in [INTERFACE, BACKGROUND, "org.gnome.desktop.wm.preferences"] {
         let mut command = Command::new("gsettings");
         command
             .args(["monitor", schema])

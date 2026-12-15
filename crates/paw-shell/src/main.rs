@@ -38,11 +38,20 @@ fn main() {
     .init();
     // The session script asks which desktop the session goes with (its
     // XDG_CURRENT_DESKTOP, Qt's theme): the home desktop's name, or nothing.
-    if std::env::args().nth(1).as_deref() == Some("--desktop") {
-        if let Some(name) = platform::home_desktop_name(Config::load_or_create().desktop.home) {
-            println!("{name}");
+    // And, before it starts Openbox, for its theme and title bars.
+    match std::env::args().nth(1).as_deref() {
+        Some("--desktop") => {
+            if let Some(name) = platform::home_desktop_name(Config::load_or_create().desktop.home) {
+                println!("{name}");
+            }
+            return;
         }
-        return;
+        Some("--openbox") => {
+            platform::configure_home(Config::load_or_create().desktop.home);
+            platform::style_window_manager(false);
+            return;
+        }
+        _ => {}
     }
     paw_ui::crash::install("pawshell");
     // What we start inherits it: the user's folder, not System32.

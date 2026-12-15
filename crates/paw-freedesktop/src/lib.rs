@@ -12,6 +12,8 @@
 //!   font, background): the XDG portal, then the desktop's own store.
 //! - [`controls`]: Control Center's radios, network and media player
 //!   (NetworkManager, rfkill, MPRIS).
+//! - [`openbox`]: the window manager's theme and title bars, as the home
+//!   desktop has them.
 //! - [`session`]: lock, sign out, restart, shut down (logind).
 
 #![cfg(unix)]
@@ -23,6 +25,7 @@ pub mod controls;
 pub mod home;
 pub mod icons;
 pub mod notify;
+pub mod openbox;
 pub mod session;
 
 use std::process::{Command, Stdio};

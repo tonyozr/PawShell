@@ -122,7 +122,9 @@ winit and GPUI read DPI from `RESOURCE_MANAGER` and XSETTINGS.
   backends). `xdg-mime` takes its `mimeapps.list` from it, apps their
   `OnlyShowIn`.
 - **The window manager's look**: Openbox's theme from the same values, not
-  from a separate `gsettings monitor` in the script.
+  from a separate `gsettings monitor` in the script *(done: the theme
+  `PawShell` written by the shell in the home desktop's frame colours, its
+  title buttons and font)*.
 
 Changes: the portal's `SettingChanged`; the home desktop's files and
 `settings.ini` by modification time, polled cheaply (as the Trash is).
@@ -172,7 +174,7 @@ Changes: the portal's `SettingChanged`; the home desktop's files and
    `org.kde.plasmashell` where Plasma's shell does not run, so System
    Settings' Wallpaper page and `plasma-apply-wallpaperimage` work)*,
    keyboard, display modes, terminal and dock from the home desktop;
-   Openbox's theme.
+   Openbox's theme *(done)*.
 
 Open questions: Linux (GNOME's traces, Wayland sessions, systemd's user
 services) gets its own testing session.

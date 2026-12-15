@@ -195,9 +195,8 @@ put 755 packaging/pawshell-session "$PREFIX/bin/pawshell-session"
 # What the session gives the window manager and the compositor.
 put 644 packaging/picom.conf "$share/picom.conf"
 put 644 packaging/openbox/rc.xml "$share/openbox/rc.xml"
-for file in packaging/openbox/themes/*/openbox-3/*; do
-    put 644 "$file" "$share/openbox/${file#packaging/openbox/}"
-done
+# Openbox's theme is written by PawShell now; earlier versions installed two.
+gone "$share/openbox/themes"
 # The session's portal backends (found through XDG_DATA_DIRS, which holds
 # $PREFIX/share), and its systemd target where there is systemd.
 put 644 packaging/xdg-desktop-portal/pawshell-portals.conf \

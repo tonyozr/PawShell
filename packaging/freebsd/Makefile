@@ -60,8 +60,6 @@ do-install:
 	${INSTALL_DATA} ${WRKSRC}/packaging/picom.conf ${STAGEDIR}${DATADIR}
 	${INSTALL_DATA} ${WRKSRC}/packaging/openbox/rc.xml \
 		${STAGEDIR}${DATADIR}/openbox
-	cd ${WRKSRC}/packaging/openbox && \
-		${COPYTREE_SHARE} themes ${STAGEDIR}${DATADIR}/openbox
 	@${MKDIR} ${STAGEDIR}${PREFIX}/share/xsessions \
 		${STAGEDIR}${PREFIX}/share/xdg-desktop-portal
 	${INSTALL_DATA} ${WRKSRC}/packaging/xsessions/pawshell.desktop \

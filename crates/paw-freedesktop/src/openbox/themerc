@@ -1,0 +1,98 @@
+# PawShell: Openbox window frames written by PawShell (paw-freedesktop's
+# openbox module) in the colours of the home desktop's windows, else
+# libadwaita's. Square here; the compositor (picom, see
+# packaging/picom.conf) rounds the corners and adds the shadow.
+
+border.width: 1
+padding.width: 10
+padding.height: 7
+window.handle.width: 0
+window.client.padding.width: 0
+window.client.padding.height: 0
+window.label.text.justify: center
+
+window.active.border.color: {BORDER}
+window.inactive.border.color: {BORDER}
+window.active.title.separator.color: {BORDER}
+window.inactive.title.separator.color: {BORDER}
+window.active.client.color: {TITLE_ACTIVE}
+window.inactive.client.color: {TITLE_INACTIVE}
+
+window.active.title.bg: flat solid
+window.active.title.bg.color: {TITLE_ACTIVE}
+window.inactive.title.bg: flat solid
+window.inactive.title.bg.color: {TITLE_INACTIVE}
+window.active.label.bg: parentrelative
+window.inactive.label.bg: parentrelative
+window.active.label.text.color: {TEXT_ACTIVE}
+window.inactive.label.text.color: {TEXT_INACTIVE}
+window.active.handle.bg: parentrelative
+window.inactive.handle.bg: parentrelative
+window.active.grip.bg: parentrelative
+window.inactive.grip.bg: parentrelative
+
+window.active.button.unpressed.bg: parentrelative
+window.active.button.unpressed.image.color: {BUTTON_ACTIVE}
+window.active.button.hover.bg: flat solid
+window.active.button.hover.bg.color: {HOVER}
+window.active.button.hover.image.color: {BUTTON_ACTIVE}
+window.active.button.pressed.bg: flat solid
+window.active.button.pressed.bg.color: {PRESSED}
+window.active.button.pressed.image.color: {BUTTON_ACTIVE}
+window.active.button.disabled.bg: parentrelative
+window.active.button.disabled.image.color: {DISABLED}
+window.active.button.toggled.bg: parentrelative
+window.active.button.toggled.image.color: {BUTTON_ACTIVE}
+window.inactive.button.unpressed.bg: parentrelative
+window.inactive.button.unpressed.image.color: {BUTTON_INACTIVE}
+window.inactive.button.hover.bg: flat solid
+window.inactive.button.hover.bg.color: {HOVER}
+window.inactive.button.hover.image.color: {BUTTON_ACTIVE}
+window.inactive.button.pressed.bg: flat solid
+window.inactive.button.pressed.bg.color: {PRESSED}
+window.inactive.button.pressed.image.color: {BUTTON_ACTIVE}
+window.inactive.button.disabled.bg: parentrelative
+window.inactive.button.disabled.image.color: {DISABLED}
+window.inactive.button.toggled.bg: parentrelative
+window.inactive.button.toggled.image.color: {BUTTON_INACTIVE}
+
+# Openbox's own menus (the window menu on a right click in a title bar).
+menu.border.width: 1
+menu.border.color: {BORDER}
+menu.separator.color: {MENU_LINE}
+menu.separator.width: 1
+menu.separator.padding.width: 6
+menu.separator.padding.height: 4
+menu.overlap.x: 0
+menu.overlap.y: 0
+menu.title.bg: flat solid
+menu.title.bg.color: {MENU}
+menu.title.text.color: {MENU_DIM}
+menu.title.text.justify: left
+menu.items.bg: flat solid
+menu.items.bg.color: {MENU}
+menu.items.text.color: {MENU_TEXT}
+menu.items.disabled.text.color: {MENU_DIM}
+menu.items.active.bg: flat solid
+menu.items.active.bg.color: {ACCENT}
+menu.items.active.text.color: {ACCENT_TEXT}
+menu.items.active.disabled.text.color: {MENU_DIM}
+
+# The window switcher (Alt+Tab).
+osd.border.width: 1
+osd.border.color: {BORDER}
+osd.bg: flat solid
+osd.bg.color: {MENU}
+osd.label.bg: parentrelative
+osd.label.text.color: {MENU_TEXT}
+osd.hilight.bg: flat solid
+osd.hilight.bg.color: {ACCENT}
+osd.unhilight.bg: flat solid
+osd.unhilight.bg.color: {MENU_LINE}
+osd.button.unpressed.bg: parentrelative
+osd.button.unpressed.image.color: {BUTTON_ACTIVE}
+osd.button.pressed.bg: flat solid
+osd.button.pressed.bg.color: {PRESSED}
+osd.button.focused.bg: flat solid
+osd.button.focused.bg.color: {HOVER}
+osd.button.focused.image.color: {BUTTON_ACTIVE}

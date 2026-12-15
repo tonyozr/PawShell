@@ -2,9 +2,10 @@
 <!--
   Openbox for the PawShell session. pawshell-session copies this file to
   ~/.config/PawShell/openbox/rc.xml on first start: edit that copy.
-  It switches the PawShell-Dark / PawShell-Light theme name below with the
-  system's dark style, and fills in the title bar's buttons from GNOME's
-  button layout (org.gnome.desktop.wm.preferences button-layout).
+  PawShell keeps four things in it as the home desktop has them (KDE
+  Plasma, GNOME): the theme's <name> (PawShell, which it writes, light or
+  dark, in that desktop's colours), <titleLayout> (the buttons around the
+  title) and the fonts' <name> and <size>. The rest is yours.
 -->
 <openbox_config xmlns="http://openbox.org/3.4/rc" xmlns:xi="http://www.w3.org/2001/XInclude">
   <resistance>
@@ -29,7 +30,7 @@
   </placement>
 
   <theme>
-    <name>PawShell-Dark</name>
+    <name>PawShell</name>
     <titleLayout>LIMC</titleLayout>
     <!-- No border on frameless windows (GTK draws its own edges). -->
     <keepBorder>no</keepBorder>
