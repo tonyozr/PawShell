@@ -195,6 +195,9 @@ impl ShellState {
                 // fits it when drawn, and the dock places itself again.
                 cx.refresh_windows();
             }
+            ShellEvent::DoNotDisturbChanged(on) => {
+                crate::notify::apply_system(on);
+            }
             ShellEvent::TrayUpserted(icon) => {
                 let item = TrayItem {
                     id: icon.id,

@@ -607,6 +607,44 @@ pub fn watch_appearance(events: paw_core::EventSender) {
     });
 }
 
+/// Whether the platform's Do Not Disturb / Focus Assist is on.
+pub fn do_not_disturb() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        paw_win32::dnd::is_on()
+    }
+    #[cfg(not(windows))]
+    {
+        paw_freedesktop::dnd::is_on()
+    }
+}
+
+/// Turns the platform's Do Not Disturb on or off (best effort).
+pub fn set_do_not_disturb(on: bool) {
+    run_detached("paw-dnd-set", move || {
+        #[cfg(windows)]
+        {
+            let _ = paw_win32::dnd::set(on);
+        }
+        #[cfg(not(windows))]
+        {
+            paw_freedesktop::dnd::set(on);
+        }
+    });
+}
+
+/// Reports `DoNotDisturbChanged` whenever the platform's DND flips.
+pub fn watch_do_not_disturb(events: paw_core::EventSender) {
+    #[cfg(windows)]
+    paw_win32::dnd::watch(move |on| {
+        let _ = events.try_send(paw_core::ShellEvent::DoNotDisturbChanged(on));
+    });
+    #[cfg(not(windows))]
+    paw_freedesktop::dnd::watch(move |on| {
+        let _ = events.try_send(paw_core::ShellEvent::DoNotDisturbChanged(on));
+    });
+}
+
 /// Keeps watching while alive; see [`watch_foreign_clicks`].
 pub struct ClickWatch {
     #[cfg(windows)]

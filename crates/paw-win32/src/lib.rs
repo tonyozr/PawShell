@@ -12,6 +12,7 @@ pub mod audio;
 pub mod click_watch;
 pub mod controls;
 pub mod detached_menu;
+pub mod dnd;
 mod icon;
 pub mod immersive;
 pub mod instance;

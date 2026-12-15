@@ -76,7 +76,12 @@ impl Service {
     fn close_notification(&self, _id: u32) {}
 
     fn get_capabilities(&self) -> Vec<String> {
-        vec!["body".into(), "icon-static".into(), "persistence".into()]
+        vec![
+            "body".into(),
+            "icon-static".into(),
+            "persistence".into(),
+            "inhibitions".into(),
+        ]
     }
 
     fn get_server_information(&self) -> (String, String, String, String) {
@@ -86,6 +91,21 @@ impl Service {
             env!("CARGO_PKG_VERSION").into(),
             "1.2".into(),
         )
+    }
+
+    /// KDE-compatible: apps and panels read this for Do Not Disturb.
+    #[zbus(property)]
+    fn inhibited(&self) -> bool {
+        crate::dnd::inhibited()
+    }
+
+    /// Holds banners back until [`Self::un_inhibit`] (Notifications 1.2).
+    fn inhibit(&self, _desktop_entry: String, _reason: String) -> u32 {
+        crate::dnd::add_inhibit()
+    }
+
+    fn un_inhibit(&self, cookie: u32) {
+        crate::dnd::remove_inhibit(cookie);
     }
 }
 
@@ -186,6 +206,7 @@ pub fn start(events: EventSender) {
                 });
             match connection {
                 Ok(connection) => {
+                    crate::dnd::set_owned_service(true);
                     log::info!("showing the session's notifications");
                     // The connection serves on its own executor; keep it.
                     loop {
