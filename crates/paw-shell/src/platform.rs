@@ -683,7 +683,10 @@ pub fn exiting() {
 /// normal exit.
 pub fn exit(code: i32) -> ! {
     #[cfg(windows)]
-    paw_win32::immersive::end_process(code);
+    {
+        paw_win32::detached_menu::restore_all();
+        paw_win32::immersive::end_process(code);
+    }
     #[cfg(not(windows))]
     std::process::exit(code)
 }

@@ -1073,23 +1073,40 @@ impl SettingsView {
             }
             Section::Windows => vec![group(
                 p,
-                vec![row(
-                    p,
-                    "Host the immersive shell",
-                    Some(
-                        "Lets Settings, Calculator and other Store apps start \
-                             without Explorer. After restarting PawShell"
-                            .into(),
-                    ),
-                    self.switch(
+                vec![
+                    row(
                         p,
-                        "immersive",
-                        c.windows.immersive_shell,
-                        |c, v| c.windows.immersive_shell = v,
-                        true,
-                        cx,
+                        "Hide native menu bars (Experimental)",
+                        Some("Keep standard menu bars hidden after PawShell first shows their menus. \
+                              Requires “Show the app's menus” in Menu Bar. \
+                              After a crash, you may need to restart the affected app.".into()),
+                        self.switch(
+                            p,
+                            "hide-native-menu-bars",
+                            c.windows.hide_native_menu_bars,
+                            |c, v| c.windows.hide_native_menu_bars = v,
+                            false,
+                            cx,
+                        ),
                     ),
-                )],
+                    row(
+                        p,
+                        "Host the immersive shell",
+                        Some(
+                            "Lets Settings, Calculator and other Store apps start \
+                                 without Explorer. After restarting PawShell"
+                                .into(),
+                        ),
+                        self.switch(
+                            p,
+                            "immersive",
+                            c.windows.immersive_shell,
+                            |c, v| c.windows.immersive_shell = v,
+                            true,
+                            cx,
+                        ),
+                    ),
+                ],
             )],
             Section::X11 => {
                 let toggles = || {

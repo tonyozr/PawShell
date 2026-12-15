@@ -408,6 +408,10 @@ impl DesktopView {
                 && let (Some(id), Some(backend)) = (active, backend.clone())
             {
                 backend.activate(id);
+                #[cfg(windows)]
+                if id.backend == paw_core::BackendKind::Win32 {
+                    paw_win32::detached_menu::popup_closed(id.raw);
+                }
             }
             let _ = view.update(cx, |view, cx| {
                 if view.open_slot().is_none() {
@@ -1190,6 +1194,14 @@ impl Render for DesktopView {
                     false,
                 ));
             }
+        }
+
+        #[cfg(windows)]
+        if state.native_menus_enabled() {
+            paw_win32::detached_menu::present(
+                state.native_menu_target(),
+                state.menu_titles.iter().map(|s| s.as_ref()),
+            );
         }
 
         bar = bar.child(div().flex_1());

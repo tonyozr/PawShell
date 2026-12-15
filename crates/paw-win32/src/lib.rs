@@ -11,6 +11,7 @@ pub mod apps;
 pub mod audio;
 pub mod click_watch;
 pub mod controls;
+pub mod detached_menu;
 mod icon;
 pub mod immersive;
 pub mod instance;

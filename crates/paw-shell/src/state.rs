@@ -156,6 +156,10 @@ impl ShellState {
                 }
             }
             ShellEvent::WindowRemoved(id) => {
+                #[cfg(windows)]
+                if id.backend == BackendKind::Win32 {
+                    paw_win32::detached_menu::forget(id.raw);
+                }
                 if let Some(info) = self.windows.remove(&id) {
                     self.order.retain(|w| *w != id);
                     if self.last_focused.get(&info.app) == Some(&id) {
@@ -421,6 +425,20 @@ impl ShellState {
         }
     }
 
+    #[cfg(windows)]
+    pub fn native_menus_enabled(&self) -> bool {
+        self.config.hide_native_menu_bars() && self.config.menubar.height > 4.
+    }
+
+    #[cfg(windows)]
+    pub fn native_menu_target(&self) -> Option<u64> {
+        let id = self.active_window()?.id;
+        (id.backend == BackendKind::Win32
+            && !self.menu_titles.is_empty()
+            && self.active_app_name().is_some())
+        .then_some(id.raw)
+    }
+
     fn refresh_menu(&mut self, cx: &mut Context<Self>) {
         self.menu_titles = match self.active {
             Some(id) if self.config.menubar.global_menu => self
@@ -430,6 +448,15 @@ impl ShellState {
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
+        #[cfg(windows)]
+        if !self.native_menus_enabled() {
+            paw_win32::detached_menu::restore_all();
+        } else if let Some(id) = self.active
+            && id.backend == BackendKind::Win32
+            && self.native_menu_target().is_none()
+        {
+            paw_win32::detached_menu::forget(id.raw);
+        }
         // The extras of a newly focused window, read off the UI thread.
         let Some(id) = self.active else {
             self.menu_extras = None;

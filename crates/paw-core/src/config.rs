@@ -29,12 +29,15 @@ pub struct WindowsConfig {
     /// Settings and Calculator need to start. Only when PawShell is the
     /// shell and Explorer does not already provide it.
     pub immersive_shell: bool,
+    /// Experimental. Keep native bars hidden after their first global presentation.
+    pub hide_native_menu_bars: bool,
 }
 
 impl Default for WindowsConfig {
     fn default() -> Self {
         Self {
             immersive_shell: true,
+            hide_native_menu_bars: false,
         }
     }
 }
@@ -328,6 +331,11 @@ impl Config {
         }
     }
 
+    /// The native bar must stay available whenever the global bar is off.
+    pub fn hide_native_menu_bars(&self) -> bool {
+        self.windows.hide_native_menu_bars && self.menubar.global_menu
+    }
+
     pub fn x11_wanted(&self) -> bool {
         match self.x11.enabled {
             Toggle::On => true,
@@ -340,6 +348,23 @@ impl Config {
 #[cfg(test)]
 mod dock_tests {
     use super::*;
+
+    #[test]
+    fn native_menu_bars_are_opt_in() {
+        let mut config: Config = toml::from_str("[windows]\nimmersive_shell = false").unwrap();
+        assert!(!config.windows.hide_native_menu_bars);
+        config.windows.hide_native_menu_bars = true;
+        assert!(config.hide_native_menu_bars());
+        config.menubar.global_menu = false;
+        assert!(!config.hide_native_menu_bars());
+        let saved = toml::to_string(&config).unwrap();
+        assert!(
+            toml::from_str::<Config>(&saved)
+                .unwrap()
+                .windows
+                .hide_native_menu_bars
+        );
+    }
 
     #[test]
     fn x_server_modes() {
