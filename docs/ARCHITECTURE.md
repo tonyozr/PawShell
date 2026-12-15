@@ -489,7 +489,7 @@ Near term
       between menu titles; keyboard navigation; close on outside click.
 - [x] Session chooser `pawsession` (see SESSION.md); logon-screen provider later.
 - [x] Tray: own `Shell_TrayWnd` in shell mode, `Shell_NotifyIcon`, balloons;
-      drag to reorder. StatusNotifierItem/XEmbed on X11 next.
+      drag to reorder. XEmbed and StatusNotifierItem on Unix: see below.
 - [x] Volume and output device in the menu bar (Windows).
 - [x] Control Center: radios, network, Do Not Disturb, keyboard, sound, now
       playing; app icons as tiles, reorderable. Next: Wi-Fi network list,
@@ -511,7 +511,12 @@ Near term
 - [x] Notifications on Unix: `org.freedesktop.Notifications` service.
 - [x] X11 session (Linux, FreeBSD): `pawshell-session` with a window manager, desktop
       entries, icon themes, sound, Control Center, power.
-- [ ] freedesktop: XDG autostart, StatusNotifierItem tray, global menu
+- [ ] Tray on Unix, at least both mechanisms: XEmbed (`_NET_SYSTEM_TRAY_Sn`
+      selection, `_NET_SYSTEM_TRAY_OPCODE` dock requests) for legacy X11
+      apps, and StatusNotifierItem (`org.kde.StatusNotifierWatcher` on D-Bus,
+      icon pixmaps/names, `com.canonical.dbusmenu` menus) for modern ones;
+      both feed the same `TrayIcon` model as Windows.
+- [ ] freedesktop: XDG autostart, global menu
       (dbusmenu), Wayland (layer-shell, foreign-toplevel) for wlroots
       compositors.
 - [x] Notification history (Notification Center behind the clock).
