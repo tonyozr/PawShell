@@ -64,7 +64,7 @@ as_root() {
         for word in "$@"; do
             line="$line '$(printf '%s' "$word" | sed "s/'/'\\\\''/g")'"
         done
-        echo "Root password for: $*" >&2
+        echo "su: root's password, once for all of it." >&2
         su root -c "$line"
     fi
 }
@@ -101,9 +101,55 @@ gone() {
 }
 
 share="$PREFIX/share/pawshell"
+action=install
+[ "${1:-}" = --uninstall ] && action=uninstall
 
-case "${1:-}" in
-    --uninstall)
+# A PawShell installed as a package (pkg(8) on the BSDs) is pkg's: files
+# written over it no longer match what pkg recorded, and `pkg delete`
+# would remove ours. The package is replaced the package way.
+if [ -z "$DESTDIR" ] && command -v pkg >/dev/null 2>&1 &&
+    pkg info -e pawshell 2>/dev/null; then
+    echo "PawShell is installed as a package ($(pkg query %n-%v pawshell))." >&2
+    if [ "$action" = install ]; then
+        echo "Install the new build as a package instead:" >&2
+        echo "    cargo xtask dist && pkg install ./target/dist/PawShell-*.pkg" >&2
+    fi
+    echo "Or remove the package first: pkg delete pawshell" >&2
+    exit 1
+fi
+
+if [ "$action" = install ] && [ -z "$prebuilt" ]; then
+    # As the user: target/ stays theirs.
+    cargo build --release -p paw-shell
+fi
+
+# Whether any place written to is not the user's to write.
+needs_root() {
+    for place in "$DESTDIR$PREFIX/bin" "$DESTDIR$PREFIX/share" "$DESTDIR$SESSIONS" \
+        ${units:+"$DESTDIR$units"}; do
+        while [ ! -e "$place" ]; do
+            place=$(dirname "$place")
+        done
+        [ -w "$place" ] || return 0
+    done
+    return 1
+}
+
+# Root asked for once, for the whole of it: this script again, as root,
+# with what it was given (a password per file otherwise, with su).
+if [ "$(id -u)" != 0 ] && needs_root; then
+    echo "PawShell goes to $PREFIX and $SESSIONS: that needs root."
+    if as_root env PREFIX="$PREFIX" DESTDIR="$DESTDIR" SESSIONS="$SESSIONS" \
+        ${UNITS:+UNITS="$UNITS"} HOME="$HOME" \
+        sh "$PWD/packaging/install.sh" --prebuilt "$@"; then
+        exit 0
+    fi
+    echo "PawShell was not ${action}ed: root was refused, or the ${action} failed." >&2
+    exit 1
+fi
+
+case "$action" in
+    uninstall)
         gone "$PREFIX/bin/pawshell" "$PREFIX/bin/pawshell-session" "$share" \
             "$PREFIX/share/xdg-desktop-portal/pawshell-portals.conf" \
             "$SESSIONS/pawshell.desktop"
@@ -112,10 +158,6 @@ case "${1:-}" in
         exit 0
         ;;
 esac
-
-if [ -z "$prebuilt" ]; then
-    cargo build --release -p paw-shell
-fi
 
 put 755 target/release/pawshell "$PREFIX/bin/pawshell"
 put 755 packaging/pawshell-session "$PREFIX/bin/pawshell-session"
@@ -146,8 +188,11 @@ if [ "${1:-}" != --no-session ]; then
     rm -f "$tmp"
 fi
 
-echo "Installed to $DESTDIR$PREFIX/bin."
+echo "PawShell installed: $DESTDIR$PREFIX/bin/pawshell, pawshell-session, $DESTDIR$share."
 [ -n "$DESTDIR" ] && exit 0
+if [ "${1:-}" != --no-session ]; then
+    echo "Sign out and pick PawShell in the login screen's session list."
+fi
 command -v openbox >/dev/null 2>&1 ||
     echo "Note: no window manager found; install openbox (or set PAWSHELL_WM)."
 command -v picom >/dev/null 2>&1 ||

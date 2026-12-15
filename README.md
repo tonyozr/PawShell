@@ -160,8 +160,9 @@ pkg install xautolock i3lock          # optional: lock after ten idle minutes
 
 Then pick **PawShell** in the login screen's session list, or run
 `startx /usr/local/bin/pawshell-session`. `cargo xtask install` (the
-`install.sh` route) works too, with `doas`, `sudo` or `su` for root, but
-pkg(8) does not know of what it installs.
+`install.sh` route) works too, asking for root once (`doas`, `sudo` or
+`su`), but pkg(8) does not know of what it installs; over an installed
+package it stops and says so (`pkg delete pawshell` first).
 
 The port for the ports tree and poudriere is in `packaging/freebsd`; its
 README says how to build from it.
