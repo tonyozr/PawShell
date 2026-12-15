@@ -14,6 +14,8 @@ pub struct MenuItem {
     /// Shown in its place while Alt (Option) is held: Quit becomes Force
     /// Quit, as on the Mac.
     pub alternate: Option<Box<MenuItem>>,
+    /// Runs only after the row is held down. A click that lets go does nothing.
+    pub hold: bool,
 }
 
 /// Pictures a menu row can show: the UI knows how to draw them.
@@ -43,6 +45,7 @@ impl MenuItem {
             kind: MenuItemKind::Command(id),
             icon: None,
             alternate: None,
+            hold: false,
         }
     }
 
@@ -55,6 +58,7 @@ impl MenuItem {
             kind: MenuItemKind::Submenu(items),
             icon: None,
             alternate: None,
+            hold: false,
         }
     }
 
@@ -67,6 +71,7 @@ impl MenuItem {
             kind: MenuItemKind::Separator,
             icon: None,
             alternate: None,
+            hold: false,
         }
     }
 
@@ -92,6 +97,12 @@ impl MenuItem {
 
     pub fn alternate(mut self, alternate: MenuItem) -> Self {
         self.alternate = Some(Box::new(alternate));
+        self
+    }
+
+    /// The row runs only once it has been held down (shut down, restart).
+    pub fn hold(mut self) -> Self {
+        self.hold = true;
         self
     }
 

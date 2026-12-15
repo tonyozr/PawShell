@@ -318,6 +318,7 @@ fn read_with(
             kind,
             icon: None,
             alternate: None,
+            hold: false,
         });
     }
     if matches!(items.last().map(|i| &i.kind), Some(MenuItemKind::Separator)) {

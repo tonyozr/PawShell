@@ -465,12 +465,15 @@ fn shell_menu() -> Vec<MenuItem> {
         MenuItem::command("Reload Settings", CMD_RELOAD),
         MenuItem::separator(),
         MenuItem::command("Lock Screen", CMD_LOCK),
-        MenuItem::command("Sign Out", CMD_SIGN_OUT),
-        MenuItem::command("Restart", CMD_RESTART),
-        MenuItem::command("Shut Down", CMD_SHUT_DOWN),
+        // These end the session or the machine, or leave PawShell. A click
+        // lets go; the row runs only once it has been held down. Restarting
+        // the shell keeps the session, so it stays a plain command.
+        MenuItem::command("Sign Out", CMD_SIGN_OUT).hold(),
+        MenuItem::command("Restart", CMD_RESTART).hold(),
+        MenuItem::command("Shut Down", CMD_SHUT_DOWN).hold(),
         MenuItem::separator(),
         MenuItem::command("Restart PawShell", CMD_RESTART_SHELL),
-        MenuItem::command("Quit PawShell", CMD_QUIT_SHELL),
+        MenuItem::command("Quit PawShell", CMD_QUIT_SHELL).hold(),
         MenuItem::separator(),
         MenuItem::command("Discover PawShell…", CMD_DISCOVER),
         MenuItem::command("About PawShell", CMD_ABOUT),

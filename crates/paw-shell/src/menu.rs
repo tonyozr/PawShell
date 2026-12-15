@@ -8,17 +8,19 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, FocusHandle, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, ModifiersChangedEvent, ParentElement, Pixels, Point, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, font, hsla, point,
-    prelude::FluentBuilder, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, BoxShadow, Context, FocusHandle, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent,
+    ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowKind, WindowOptions, div, font, hsla, linear_color_stop, linear_gradient, point,
+    prelude::FluentBuilder, px, relative, size,
 };
 use paw_core::{MenuItem, MenuItemKind, MenuSearchEntry};
 
+use crate::motion::{Feel, Springs};
 use crate::platform::{self, ShellRole};
 use crate::theme::ui_font;
 
@@ -40,6 +42,16 @@ const MAX_RESULTS: usize = 40;
 const FILE_ICON: f32 = 16.;
 /// How far a file's row is pulled before it is dragged.
 const DRAG_START: f32 = 5.;
+/// Fills a sensitive row. Fast at first, so the press answers at once;
+/// the end crawls, so letting go still cancels. Full at about 0.7s.
+const CHARGE: Feel = Feel::new(0.62, 1.);
+/// Lets go: the fill falls back, keeping whatever speed it had.
+const RETREAT: Feel = Feel::new(0.36, 0.86);
+/// A tap that never really started still moves, so the row is seen to answer.
+const FLINCH: f32 = 0.22;
+/// The fill has arrived. The command follows a moment later, while it rests full.
+const COMMIT_AT: f32 = 0.992;
+const COMMIT_BEAT: Duration = Duration::from_millis(90);
 
 thread_local! {
     /// Files' icons for menu rows (`None`: loading, or none to be had).
@@ -531,6 +543,12 @@ struct MenuView {
     /// Windows the app it belongs to may keep it), so the key's changes
     /// would not reach it.
     _alt_watch: Option<Task<()>>,
+    /// Fill of rows that must be held (0–1), one spring each.
+    hold_fill: Springs<usize>,
+    /// The row whose button or key is down.
+    holding: Option<usize>,
+    /// A hold that finished. The command runs once the fill has been seen full.
+    committed: Option<usize>,
 }
 
 impl MenuView {
@@ -592,6 +610,9 @@ impl MenuView {
             alt,
             _activation: activation,
             _alt_watch: alt_watch,
+            hold_fill: Springs::new(0.),
+            holding: None,
+            committed: None,
         }
     }
 
@@ -599,10 +620,81 @@ impl MenuView {
     fn set_alt(&mut self, alt: bool, cx: &mut Context<Self>) {
         if alt != self.alt {
             self.alt = alt;
+            // The row under the pointer may now be a different command.
+            self.cancel_hold(cx);
             for item in &mut self.items {
                 item.swap_alternate();
             }
             cx.notify();
+        }
+    }
+
+    /// Starts filling `index`. A repeat of the same press does not start over,
+    /// so a key that repeats keeps the charge it already has.
+    fn begin_hold(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.committed.is_some() || self.holding == Some(index) {
+            return;
+        }
+        if !self
+            .items
+            .get(index)
+            .is_some_and(|item| item.hold && item.enabled)
+        {
+            return;
+        }
+        if let Some(prev) = self.holding.take() {
+            self.hold_fill.go(prev, 0., RETREAT);
+        }
+        self.holding = Some(index);
+        self.hold_fill.go(index, 1., CHARGE);
+        cx.notify();
+    }
+
+    /// The press let go before the fill arrived.
+    fn release_hold(&mut self, flinch: bool, cx: &mut Context<Self>) {
+        let Some(index) = self.holding.take() else {
+            return;
+        };
+        if flinch && self.hold_fill.get(&index) < 0.06 {
+            self.hold_fill.set(index, FLINCH);
+        }
+        self.hold_fill.go(index, 0., RETREAT);
+        cx.notify();
+    }
+
+    /// Drops a hold outright: the row changed identity, or the menu did.
+    fn cancel_hold(&mut self, cx: &mut Context<Self>) {
+        let pending = self.committed.take().is_some();
+        self.release_hold(false, cx);
+        if pending {
+            cx.notify();
+        }
+    }
+
+    /// Moves the fills, and when one has arrived waits a beat so the full
+    /// row can be seen before the command runs.
+    fn advance_hold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let moving = self.hold_fill.step(Instant::now());
+        if self.committed.is_none()
+            && let Some(index) = self.holding
+            && self.hold_fill.get(&index) >= COMMIT_AT
+        {
+            self.holding = None;
+            self.hold_fill.set(index, 1.);
+            self.committed = Some(index);
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(COMMIT_BEAT).await;
+                let _ = this.update_in(cx, |view, window, cx| {
+                    if view.committed == Some(index) {
+                        view.committed = None;
+                        view.activate(index, window, cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        if moving || self.holding.is_some() || self.committed.is_some() {
+            window.request_animation_frame();
         }
     }
 
@@ -629,6 +721,9 @@ impl MenuView {
     fn hover(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected == Some(index) {
             return;
+        }
+        if self.holding.is_some_and(|held| held != index) {
+            self.release_hold(false, cx);
         }
         self.selected = Some(index);
         cx.notify();
@@ -750,6 +845,7 @@ impl MenuView {
         let Some(search) = self.search.clone() else {
             return;
         };
+        self.cancel_hold(cx);
         self.query = query;
         if self.child.take().is_some() {
             self.close_children(cx);
@@ -821,14 +917,29 @@ impl MenuView {
             }
         }
         match event.keystroke.key.as_str() {
-            "down" => self.step(true),
-            "up" => self.step(false),
+            "down" => {
+                self.release_hold(false, cx);
+                self.step(true);
+            }
+            "up" => {
+                self.release_hold(false, cx);
+                self.step(false);
+            }
             "enter" | "space" => {
                 if let Some(i) = self.selected {
-                    self.activate(i, window, cx);
+                    if self.items[i].hold && self.items[i].enabled {
+                        // A repeating key keeps the charge; it does not start
+                        // one on a row the pointer (or an arrow) has since left.
+                        if !event.is_held || self.holding == Some(i) {
+                            self.begin_hold(i, cx);
+                        }
+                    } else {
+                        self.activate(i, window, cx);
+                    }
                 }
             }
             "right" => {
+                self.release_hold(false, cx);
                 if let Some(i) = self.selected
                     && matches!(self.items[i].kind, MenuItemKind::Submenu(_))
                 {
@@ -836,6 +947,7 @@ impl MenuView {
                 }
             }
             "left" | "escape" if self.level > 0 => {
+                self.release_hold(false, cx);
                 let session = self.session.clone();
                 let parent = self.level - 1;
                 cx.defer(move |cx| {
@@ -851,6 +963,7 @@ impl MenuView {
                 });
             }
             "escape" => {
+                self.release_hold(false, cx);
                 let session = self.session.clone();
                 cx.defer(move |cx| session.close(cx));
             }
@@ -910,8 +1023,44 @@ fn search_results(entries: &[MenuSearchEntry], query: &str) -> Vec<MenuItem> {
         .collect()
 }
 
+/// The row lighting up from the left as a hold charges.
+fn hold_wash(shown: f32, highlighted: bool, committed: bool, accent: Hsla) -> impl IntoElement {
+    // While it charges, the light stays soft at its tail and bright at the
+    // edge that is still moving. Once it arrives, the whole row blooms.
+    let (from, to) = if highlighted {
+        if committed {
+            (hsla(0., 0., 1., 0.34), hsla(0., 0., 1., 0.52))
+        } else {
+            (hsla(0., 0., 1., 0.04), hsla(0., 0., 1., 0.46))
+        }
+    } else {
+        (accent.alpha(0.), accent.alpha(0.45))
+    };
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .h_full()
+        .w(relative(shown))
+        .bg(linear_gradient(
+            90.,
+            linear_color_stop(from, 0.),
+            linear_color_stop(to, 1.),
+        ))
+        .when(highlighted, |d| {
+            d.shadow(vec![BoxShadow {
+                color: hsla(0., 0., 1., 0.3),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(14.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+        })
+}
+
 impl Render for MenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.advance_hold(window, cx);
         let c = colors(crate::theme::appearance(window));
         // Long menus scroll inside a screen-high window.
         let mut list = div()
@@ -952,77 +1101,116 @@ impl Render for MenuView {
                 c.dim
             };
             let label: SharedString = item.label.clone().into();
+            let shown = self.hold_fill.get(&i).clamp(0., 1.);
+            let committed = self.committed == Some(i);
+            let mut row = div()
+                .id(("menu-row", i))
+                .h(px(ROW))
+                .flex_none()
+                .relative()
+                .overflow_hidden()
+                .px(px(ROW_PAD_X))
+                .flex()
+                .items_center()
+                .rounded(px(5.))
+                .text_color(fg)
+                .when(highlighted, |d| d.bg(c.accent));
+            if item.hold && shown > 0.004 {
+                row = row.child(hold_wash(shown, highlighted, committed, c.accent));
+            }
             list = list.child(
-                div()
-                    .id(("menu-row", i))
-                    .h(px(ROW))
-                    .flex_none()
-                    .px(px(ROW_PAD_X))
-                    .flex()
-                    .items_center()
-                    .rounded(px(5.))
-                    .text_color(fg)
-                    .when(highlighted, |d| d.bg(c.accent))
-                    .child(
+                row.child(
+                    div()
+                        .w(px(CHECK))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .when(item.checked, |d| d.child("✓"))
+                        .when(
+                            !item.checked && item.icon == Some(paw_core::MenuIcon::Paw),
+                            |d| d.child(gpui::img(paw_ui::round_paw(0, 15., window)).size(px(15.))),
+                        )
+                        .when_some(file_icon(&item.icon, cx), |d, icon| {
+                            d.child(gpui::img(icon).size(px(FILE_ICON)))
+                        }),
+                )
+                .child(div().flex_1().whitespace_nowrap().child(label))
+                .when_some(item.shortcut.clone(), |d, shortcut| {
+                    d.child(
                         div()
-                            .w(px(CHECK))
+                            .pl(px(SHORTCUT_GAP))
+                            .flex_none()
+                            .text_color(shortcut_fg)
+                            .child(shortcut),
+                    )
+                })
+                .when(matches!(item.kind, MenuItemKind::Submenu(_)), |d| {
+                    d.child(
+                        div()
+                            .w(px(ARROW))
                             .flex_none()
                             .flex()
-                            .items_center()
-                            .when(item.checked, |d| d.child("✓"))
-                            .when(
-                                !item.checked && item.icon == Some(paw_core::MenuIcon::Paw),
-                                |d| {
-                                    d.child(
-                                        gpui::img(paw_ui::round_paw(0, 15., window)).size(px(15.)),
-                                    )
-                                },
-                            )
-                            .when_some(file_icon(&item.icon, cx), |d, icon| {
-                                d.child(gpui::img(icon).size(px(FILE_ICON)))
-                            }),
+                            .justify_end()
+                            .child("›"),
                     )
-                    .child(div().flex_1().whitespace_nowrap().child(label))
-                    .when_some(item.shortcut.clone(), |d, shortcut| {
-                        d.child(
-                            div()
-                                .pl(px(SHORTCUT_GAP))
-                                .flex_none()
-                                .text_color(shortcut_fg)
-                                .child(shortcut),
-                        )
-                    })
-                    .when(matches!(item.kind, MenuItemKind::Submenu(_)), |d| {
-                        d.child(
-                            div()
-                                .w(px(ARROW))
-                                .flex_none()
-                                .flex()
-                                .justify_end()
-                                .child("›"),
-                        )
-                    })
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(move |this, event: &gpui::MouseDownEvent, _, _| {
-                            this.press = Some((i, event.position));
-                        }),
-                    )
-                    .on_mouse_move(cx.listener(
-                        move |this, event: &gpui::MouseMoveEvent, window, cx| {
-                            this.hover(i, window, cx);
-                            this.maybe_drag(event, cx);
-                        },
-                    ))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.press = None;
-                        this.activate(i, window, cx)
-                    })),
+                })
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        this.press = Some((i, event.position));
+                        if this
+                            .items
+                            .get(i)
+                            .is_some_and(|item| item.hold && item.enabled)
+                        {
+                            this.begin_hold(i, cx);
+                        } else {
+                            this.release_hold(false, cx);
+                        }
+                    }),
+                )
+                .on_mouse_up(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _: &gpui::MouseUpEvent, _, cx| {
+                        if this.holding == Some(i) {
+                            this.release_hold(true, cx);
+                        }
+                    }),
+                )
+                .on_mouse_up_out(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _: &gpui::MouseUpEvent, _, cx| {
+                        if this.holding == Some(i) {
+                            this.release_hold(false, cx);
+                        }
+                    }),
+                )
+                .on_mouse_move(cx.listener(
+                    move |this, event: &gpui::MouseMoveEvent, window, cx| {
+                        this.hover(i, window, cx);
+                        this.maybe_drag(event, cx);
+                    },
+                ))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.press = None;
+                    // Letting go early never runs it; a finished hold already
+                    // scheduled the command.
+                    if this.items.get(i).is_some_and(|item| item.hold) {
+                        this.release_hold(true, cx);
+                        return;
+                    }
+                    this.activate(i, window, cx)
+                })),
             );
         }
         let frame = div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            .on_key_up(cx.listener(|view, event: &KeyUpEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    view.release_hold(true, cx);
+                }
+            }))
             .on_modifiers_changed(cx.listener(|view, event: &ModifiersChangedEvent, _, cx| {
                 view.set_alt(event.modifiers.alt, cx)
             }))
