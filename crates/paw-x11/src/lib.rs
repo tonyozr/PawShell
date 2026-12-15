@@ -19,3 +19,5 @@ pub mod roles;
 pub mod xsettings;
 
 pub use backend::{AppNamer, NamedApp, X11Backend, start};
+#[cfg(unix)]
+pub use dockapp::process_command;

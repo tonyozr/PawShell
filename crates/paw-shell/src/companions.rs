@@ -69,6 +69,12 @@ impl Companions {
         let (mut file, first_run) = TrayCompanionsFile::load();
         if first_run {
             seed_first_run(&mut file, &state, cx);
+        } else if repair_theme_demo(&mut file) {
+            // An empty command stays Off and is never learned: the icon
+            // only reports its command while it is running.
+            if let Err(err) = file.save() {
+                log::warn!("tray companions: {err:#}");
+            }
         }
         let watch = cx.spawn(async move |this, cx| {
             loop {
@@ -224,7 +230,7 @@ impl Companions {
     }
 
     fn remember(&mut self, item: &TrayItem) {
-        let command = item.command.clone().unwrap_or_default();
+        let command = launch_of(item.key.as_ref(), item.command.clone());
         let title = if item.app.is_empty() {
             item.tooltip
                 .lines()
@@ -254,7 +260,7 @@ pub fn remember_live(cx: &mut App, item: &TrayItem) {
         return;
     }
     let mut file = TrayCompanionsFile::load().0;
-    let command = item.command.clone().unwrap_or_default();
+    let command = launch_of(item.key.as_ref(), item.command.clone());
     let title = if item.app.is_empty() {
         item.tooltip
             .lines()
@@ -291,6 +297,44 @@ pub fn placeholders(cx: &App) -> Vec<(String, String, Status)> {
         Some(entity) => entity.read(cx).placeholders(cx),
         None => Vec::new(),
     }
+}
+
+/// Argv to store. The built-in theme demo is the program next to the
+/// shell when the tray host has not reported a command yet (Linux status
+/// items, until their process is known).
+fn launch_of(key: &str, command: Option<Vec<String>>) -> Vec<String> {
+    let command = command.unwrap_or_default();
+    if !command.is_empty() {
+        return command;
+    }
+    if key == THEME_DEMO.key {
+        return model::theme_demo_command().unwrap_or_default();
+    }
+    command
+}
+
+/// Fills a saved Appearance entry that has no command, so a restart
+/// starts it instead of leaving the tile Off.
+fn repair_theme_demo(file: &mut TrayCompanionsFile) -> bool {
+    let Some(row) = file.get_mut(THEME_DEMO.key) else {
+        return false;
+    };
+    if !row.command.is_empty() {
+        return false;
+    }
+    let Some(command) = model::theme_demo_command() else {
+        return false;
+    };
+    log::info!(
+        "tray companions: appearance had no command; using {}",
+        command.join(" ")
+    );
+    row.command = command;
+    if row.title.is_empty() {
+        row.title = THEME_DEMO.title.into();
+    }
+    row.autostart = true;
+    true
 }
 
 fn seed_first_run(

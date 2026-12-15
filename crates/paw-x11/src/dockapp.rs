@@ -70,6 +70,97 @@ pub fn words(data: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+/// How to start `pid` again: its executable, then the arguments it was
+/// given. `argv[0]` is often only a name; the path that runs replaces it.
+#[cfg(unix)]
+pub fn process_command(pid: u32) -> Option<Vec<String>> {
+    if pid == 0 {
+        return None;
+    }
+    let (exe, cmdline) = image_and_args(pid);
+    let exe = exe.map(|path| path.to_string_lossy().into_owned());
+    launch_argv(exe.as_deref(), &cmdline)
+}
+
+/// `exe` is the process image when that file exists. `cmdline` is the
+/// NUL-separated arguments (`/proc/<pid>/cmdline`).
+#[cfg(any(unix, test))]
+fn launch_argv(exe: Option<&str>, cmdline: &[u8]) -> Option<Vec<String>> {
+    let mut args = strings(cmdline);
+    let Some(exe) = exe else {
+        return (!args.is_empty()).then_some(args);
+    };
+    if args.is_empty() {
+        return Some(vec![exe.to_string()]);
+    }
+    let first = std::path::Path::new(&args[0]);
+    // A bare name, or an absolute path that is no longer there: run the image.
+    if !first.is_absolute() || !first.exists() {
+        args[0] = exe.to_string();
+    }
+    Some(args)
+}
+
+/// The image and the NUL-separated arguments of a process on this machine.
+#[cfg(target_os = "linux")]
+fn image_and_args(pid: u32) -> (Option<std::path::PathBuf>, Vec<u8>) {
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .filter(|path| path.exists());
+    let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    (exe, args)
+}
+
+/// FreeBSD has no procfs by default: the kernel's pathname and argument vector.
+#[cfg(target_os = "freebsd")]
+fn image_and_args(pid: u32) -> (Option<std::path::PathBuf>, Vec<u8>) {
+    use std::os::unix::ffi::OsStringExt as _;
+    let bytes = |what: libc::c_int| -> Option<Vec<u8>> {
+        let mib = [libc::CTL_KERN, libc::KERN_PROC, what, pid as libc::c_int];
+        let mut len = 0usize;
+        let sized = unsafe {
+            libc::sysctl(
+                mib.as_ptr(),
+                mib.len() as libc::c_uint,
+                std::ptr::null_mut(),
+                &mut len,
+                std::ptr::null(),
+                0,
+            )
+        } == 0
+            && len > 0;
+        if !sized {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        let ok = unsafe {
+            libc::sysctl(
+                mib.as_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null(),
+                0,
+            )
+        } == 0;
+        buf.truncate(len);
+        ok.then_some(buf).filter(|b| !b.is_empty())
+    };
+    let exe = bytes(libc::KERN_PROC_PATHNAME).map(|mut path| {
+        if path.last() == Some(&0) {
+            path.pop();
+        }
+        std::ffi::OsString::from_vec(path).into()
+    });
+    let exe = exe.filter(|path: &std::path::PathBuf| path.exists());
+    (exe, bytes(libc::KERN_PROC_ARGS).unwrap_or_default())
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "freebsd"))))]
+fn image_and_args(_pid: u32) -> (Option<std::path::PathBuf>, Vec<u8>) {
+    (None, Vec::new())
+}
+
 /// NUL-separated strings (WM_CLASS, WM_COMMAND).
 pub fn strings(data: &[u8]) -> Vec<String> {
     let data = data.strip_suffix(&[0]).unwrap_or(data);
@@ -93,6 +184,43 @@ pub fn shown_by(hints: &[u32], class: Option<&str>) -> Option<u32> {
     } else {
         0
     })
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::launch_argv;
+
+    fn argv(parts: &[&str]) -> Option<Vec<String>> {
+        Some(parts.iter().copied().map(str::to_string).collect())
+    }
+
+    #[test]
+    fn image_replaces_a_bare_name() {
+        assert_eq!(
+            launch_argv(Some("/usr/bin/nm-applet"), b"nm-applet\0--indicator\0"),
+            argv(&["/usr/bin/nm-applet", "--indicator"])
+        );
+    }
+
+    #[test]
+    fn keeps_an_absolute_command_and_falls_back() {
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        let raw = format!("{exe}\0-c\0");
+        assert_eq!(
+            launch_argv(Some("/missing"), raw.as_bytes()),
+            argv(&[exe, "-c"])
+        );
+        assert_eq!(
+            launch_argv(None, b"/bin/sh\0-c\0"),
+            argv(&["/bin/sh", "-c"])
+        );
+        assert_eq!(launch_argv(None, b""), None);
+        assert_eq!(
+            launch_argv(Some("/usr/bin/paw-theme"), b""),
+            argv(&["/usr/bin/paw-theme"])
+        );
+    }
 }
 
 /// `_PAW_WIDGET`, as words.

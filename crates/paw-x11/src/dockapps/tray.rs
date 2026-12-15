@@ -190,7 +190,11 @@ pub fn start(display: Option<&str>, events: EventSender) -> anyhow::Result<()> {
                                 height: frame.height,
                                 bgra,
                             }),
-                            command: None,
+                            command: if !app.command.is_empty() {
+                                Some(app.command.clone())
+                            } else {
+                                app.pid.and_then(crate::dockapp::process_command)
+                            },
                         })
                     }
                 };

@@ -106,6 +106,8 @@ struct Item {
     path: String,
     menu_only: bool,
     menu: Option<String>,
+    /// How the owning process was started, read once from its pid.
+    command: Option<Vec<String>>,
 }
 
 fn run(events: EventSender, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
@@ -202,6 +204,7 @@ fn run(events: EventSender, rx: mpsc::Receiver<Command>) -> anyhow::Result<()> {
                         path,
                         menu_only: false,
                         menu: None,
+                        command: None,
                     }
                 });
                 item.refresh(&c, &events);
@@ -334,18 +337,26 @@ impl Item {
             .map(|(_, _, title, body)| format!("{title}\n{body}").trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| app.clone());
+        if self.command.is_none() {
+            self.command = connection_command(c, &self.owner);
+        }
         let _ = events.send_blocking(ShellEvent::TrayUpserted(TrayIcon {
             id: self.id,
             key: format!("sni:{id}#{}", self.path),
             app,
             tooltip,
             icon,
-            // StatusNotifierItem has no reliable restart command; Control
-            // Center remembers one only when the user (or a first-run
-            // seed) supplied it.
-            command: None,
+            command: self.command.clone(),
         }));
     }
+}
+
+/// The process behind a StatusNotifierItem, from its bus connection.
+fn connection_command(c: &Connection, owner: &str) -> Option<Vec<String>> {
+    let dbus = zbus::blocking::fdo::DBusProxy::new(c).ok()?;
+    let name = zbus::names::BusName::try_from(owner).ok()?;
+    let pid = dbus.get_connection_unix_process_id(name).ok()?;
+    paw_x11::process_command(pid)
 }
 
 // AppIndicator clients may supply a private directory of icons.
