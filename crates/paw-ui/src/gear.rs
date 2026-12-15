@@ -52,12 +52,12 @@ pub fn settings_icon(size: u32) -> IconData {
     }
 }
 
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
+pub(crate) fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
 /// The rounded square, a little inside the icon's edges.
-fn in_tile(u: f32, v: f32) -> bool {
+pub(crate) fn in_tile(u: f32, v: f32) -> bool {
     const HALF: f32 = 0.92;
     const RADIUS: f32 = 0.40;
     let qx = u.abs() - (HALF - RADIUS);

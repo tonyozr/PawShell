@@ -429,6 +429,7 @@ const CMD_APPS: u64 = 6;
 const CMD_ABOUT: u64 = 7;
 const CMD_TASK_MANAGER: u64 = 8;
 const CMD_SETTINGS_FILE: u64 = 9;
+const CMD_DISCOVER: u64 = 14;
 
 /// The paw menu.
 fn shell_menu() -> Vec<MenuItem> {
@@ -451,6 +452,7 @@ fn shell_menu() -> Vec<MenuItem> {
         MenuItem::command("Restart PawShell", CMD_RESTART_SHELL),
         MenuItem::command("Quit PawShell", CMD_QUIT_SHELL),
         MenuItem::separator(),
+        MenuItem::command("Discover PawShell…", CMD_DISCOVER),
         MenuItem::command("About PawShell", CMD_ABOUT),
     ]
 }
@@ -465,6 +467,7 @@ fn run_shell_command(id: u64, state: &Entity<ShellState>, cx: &mut App) {
     match id {
         CMD_APPS => crate::apps::toggle(cx),
         CMD_ABOUT => crate::about::toggle(cx),
+        CMD_DISCOVER => crate::discover::show(state.clone(), cx),
         CMD_SETTINGS => crate::settings::show(state.clone(), cx),
         CMD_SETTINGS_FILE => open_config_file(),
         CMD_SYSTEM_SETTINGS => {

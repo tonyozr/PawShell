@@ -59,7 +59,9 @@ const STATUS: &[(&str, &[u8])] = status_icons!(
     "picture",
     "person",
     "windows",
-    "x11"
+    "x11",
+    "sparkle",
+    "search"
 );
 
 /// Path of a status icon by name (`"wifi"` → `icons/status/wifi.svg`).

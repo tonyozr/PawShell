@@ -3,6 +3,7 @@
 pub mod assets;
 pub mod crash;
 mod gear;
+mod sparkle;
 
 use std::sync::Arc;
 
@@ -14,6 +15,7 @@ pub use assets::{
     volume_icon,
 };
 pub use gear::settings_icon;
+pub use sparkle::discover_icon;
 
 /// The paw clipped to a circle (toes and pad, the wrist cut off), for the
 /// menu bar and menus, `size` logical pixels square in `window`.

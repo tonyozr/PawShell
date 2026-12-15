@@ -52,11 +52,25 @@ pub fn show(state: Entity<ShellState>, cx: &mut App) {
 /// Opens it at a section named by its title ("dock", "sign-in"; for
 /// development).
 pub fn open_at(name: &str, state: Entity<ShellState>, cx: &mut App) {
-    let section = Section::all()
-        .into_iter()
-        .find(|s| s.title().replace(' ', "-").eq_ignore_ascii_case(name))
-        .unwrap_or(Section::MenuBar);
+    let section = Section::named(name).unwrap_or(Section::MenuBar);
     open(section, state, cx);
+}
+
+/// Shows a section ("dock"), in the open window or a new one.
+pub fn show_at(name: &str, state: Entity<ShellState>, cx: &mut App) {
+    if let Some(handle) = OPEN.with(|o| *o.borrow())
+        && let Some(section) = Section::named(name)
+        && handle
+            .update(cx, |view, window, cx| {
+                view.section = section;
+                cx.notify();
+                window.activate_window();
+            })
+            .is_ok()
+    {
+        return;
+    }
+    open_at(name, state, cx);
 }
 
 fn open(section: Section, state: Entity<ShellState>, cx: &mut App) {
@@ -137,6 +151,13 @@ impl Section {
             all.extend([Section::Session, Section::Windows, Section::X11]);
         }
         all
+    }
+
+    /// By its title, spaces as dashes ("menu-bar", "sign-in").
+    fn named(name: &str) -> Option<Section> {
+        Section::all()
+            .into_iter()
+            .find(|s| s.title().replace(' ', "-").eq_ignore_ascii_case(name))
     }
 
     fn title(self) -> &'static str {
@@ -289,22 +310,22 @@ impl SettingsView {
 }
 
 /// Colours of the window.
-struct Palette {
-    text: Hsla,
-    dim: Hsla,
-    background: Hsla,
-    sidebar: Hsla,
-    group: Hsla,
-    separator: Hsla,
+pub(crate) struct Palette {
+    pub(crate) text: Hsla,
+    pub(crate) dim: Hsla,
+    pub(crate) background: Hsla,
+    pub(crate) sidebar: Hsla,
+    pub(crate) group: Hsla,
+    pub(crate) separator: Hsla,
     /// Track of switches that are off, segmented controls' background.
-    well: Hsla,
+    pub(crate) well: Hsla,
     /// The chosen segment.
-    chosen: Hsla,
-    hover: Hsla,
-    accent: Hsla,
+    pub(crate) chosen: Hsla,
+    pub(crate) hover: Hsla,
+    pub(crate) accent: Hsla,
 }
 
-fn palette(appearance: WindowAppearance) -> Palette {
+pub(crate) fn palette(appearance: WindowAppearance) -> Palette {
     let menu = crate::menu::colors(appearance);
     let dark = matches!(
         appearance,

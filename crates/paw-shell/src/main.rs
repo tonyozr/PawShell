@@ -6,6 +6,7 @@ mod apps;
 mod center;
 mod control;
 mod desktop;
+mod discover;
 mod dock;
 mod drag;
 mod frost;
@@ -266,6 +267,18 @@ fn main() {
                         .timer(std::time::Duration::from_secs(3))
                         .await;
                     cx.update(|cx| settings::open_at(&section, state, cx));
+                })
+                .detach();
+            }
+            // The Discover window, searching: PAWSHELL_DEMO_DISCOVER=dock
+            // (any value; empty: the cards).
+            if let Ok(query) = std::env::var("PAWSHELL_DEMO_DISCOVER") {
+                let state = state.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(3))
+                        .await;
+                    cx.update(|cx| discover::show_searching(query, state, cx));
                 })
                 .detach();
             }

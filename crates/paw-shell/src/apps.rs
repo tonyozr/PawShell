@@ -387,7 +387,7 @@ fn rank(name: &str, query: &str) -> Option<u8> {
 }
 
 /// The query as if typed with the other layout (ЙЦУКЕН ↔ QWERTY).
-fn switch_layout(query: &str) -> Option<String> {
+pub(crate) fn switch_layout(query: &str) -> Option<String> {
     const EN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`";
     const RU: &str = "йцукенгшщзхъфывапролджэячсмитьбюё";
     let en: Vec<char> = EN.chars().collect();
