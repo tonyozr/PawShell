@@ -59,6 +59,17 @@ struct Shared {
     /// An EWMH window manager is running.
     ewmh: bool,
     supports_close: bool,
+    /// The windows the window manager lists (`_NET_CLIENT_LIST`), shown or
+    /// not: only these are described again when a property changes. A
+    /// closing window leaves the list first and may change a property
+    /// after (Qt's `WM_STATE`); described, it would come back into the
+    /// dock, and its end, reparented under the frame, is not seen here.
+    listed: std::sync::Mutex<HashSet<Window>>,
+    /// Of those, the ones the shell was told of (its dock's): a menu
+    /// registered tells it again only about these. Qt registers menus for
+    /// windows it never shows too (with no class: an empty icon that
+    /// stayed).
+    shown: std::sync::Mutex<HashSet<Window>>,
 }
 
 /// Commands for X11 windows. Cheap to clone; shares the connection with the
@@ -111,6 +122,8 @@ pub fn start(
         atoms,
         ewmh,
         supports_close,
+        listed: Default::default(),
+        shown: Default::default(),
     });
     let backend = X11Backend {
         shared: shared.clone(),
@@ -120,7 +133,8 @@ pub fn start(
         let s = shared.clone();
         let events = events.clone();
         menus.watch(Box::new(move |xid| {
-            if let Some(info) = describe(&s, xid) {
+            let shown = s.shown.lock().is_ok_and(|l| l.contains(&xid));
+            if shown && let Some(info) = describe(&s, xid) {
                 let _ = events.try_send(ShellEvent::WindowUpserted(info));
             }
         }));
@@ -132,7 +146,6 @@ pub fn start(
                 shared,
                 events,
                 windows: HashMap::new(),
-                listed: HashSet::new(),
                 active: None,
             };
             if let Err(err) = tracker.run() {
@@ -159,12 +172,6 @@ struct Tracker {
     shared: Arc<Shared>,
     events: EventSender,
     windows: HashMap<Window, WindowInfo>,
-    /// The windows the window manager lists (`_NET_CLIENT_LIST`), shown or
-    /// not: only these are described again when a property changes. A
-    /// closing window leaves the list first and may change a property
-    /// after (Qt's `WM_STATE`); described again it would come back, and its
-    /// end, reparented under the frame, is not seen here.
-    listed: HashSet<Window>,
     active: Option<Window>,
 }
 
@@ -200,7 +207,7 @@ impl Tracker {
                         a._GTK_MENUBAR_OBJECT_PATH,
                     ];
                     if relevant.contains(&e.atom) {
-                        if self.listed.contains(&e.window) {
+                        if self.is_listed(e.window) {
                             self.refresh_window(e.window);
                         }
                     } else if menu.contains(&e.atom)
@@ -226,6 +233,10 @@ impl Tracker {
                 _ => {}
             }
         }
+    }
+
+    fn is_listed(&self, w: Window) -> bool {
+        self.shared.listed.lock().is_ok_and(|l| l.contains(&w))
     }
 
     fn send(&self, event: ShellEvent) {
@@ -260,7 +271,9 @@ impl Tracker {
 
     fn refresh_list(&mut self) {
         let current: HashSet<Window> = self.client_list().into_iter().collect();
-        self.listed.clone_from(&current);
+        if let Ok(mut listed) = self.shared.listed.lock() {
+            listed.clone_from(&current);
+        }
         let gone: Vec<Window> = self
             .windows
             .keys()
@@ -288,6 +301,9 @@ impl Tracker {
             Some(info) => {
                 if self.windows.get(&w) != Some(&info) {
                     self.windows.insert(w, info.clone());
+                    if let Ok(mut shown) = self.shared.shown.lock() {
+                        shown.insert(w);
+                    }
                     self.send(ShellEvent::WindowUpserted(info));
                 }
             }
@@ -297,6 +313,9 @@ impl Tracker {
 
     fn remove(&mut self, w: Window) {
         if self.windows.remove(&w).is_some() {
+            if let Ok(mut shown) = self.shared.shown.lock() {
+                shown.remove(&w);
+            }
             if self.active == Some(w) {
                 self.active = None;
                 self.send(ShellEvent::ActiveChanged {
