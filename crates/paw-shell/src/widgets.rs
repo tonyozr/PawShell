@@ -1809,11 +1809,11 @@ impl Render for WidgetsView {
                 x >= 0 && y >= 0 && (x as u32) < look.window.0 && (y as u32) < look.window.1
             };
 
-            // Clicks on the picture are the app's when it takes them; a
-            // left press dragged moves the widget instead (the app never
-            // hears of it), unless Alt is held: then it is the app's, as
-            // it is (sliders and the like). The rest are the widget's:
-            // dragged, or its menu.
+            // Left and middle clicks on the picture are the app's when it
+            // takes them; a left press dragged moves the widget instead
+            // (the app never hears of it), unless Alt is held: then it is
+            // the app's, as it is (sliders and the like). The right button
+            // is always the shell's: the widget's menu.
             let mut hit = div()
                 .id(("widget-app", icon as u64))
                 .absolute()
@@ -1876,25 +1876,23 @@ impl Render for WidgetsView {
                             }
                         }),
                     );
-                for (button, b) in [(MouseButton::Middle, 2), (MouseButton::Right, 3)] {
-                    let down = server.clone();
-                    let up = server.clone();
-                    let up_out = server.clone();
-                    hit = hit
-                        .on_mouse_down(button, move |e: &MouseDownEvent, _, cx| {
-                            let (x, y) = inside(e.position);
-                            down.pointer(icon, Pointer::Press(b), x, y, x_mods(&e.modifiers));
-                            cx.stop_propagation();
-                        })
-                        .on_mouse_up(button, move |e: &MouseUpEvent, _, _| {
-                            let (x, y) = inside(e.position);
-                            up.pointer(icon, Pointer::Release(b), x, y, x_mods(&e.modifiers));
-                        })
-                        .on_mouse_up_out(button, move |e: &MouseUpEvent, _, _| {
-                            let (x, y) = inside(e.position);
-                            up_out.pointer(icon, Pointer::Release(b), x, y, x_mods(&e.modifiers));
-                        });
-                }
+                let down = server.clone();
+                let up = server.clone();
+                let up_out = server.clone();
+                hit = hit
+                    .on_mouse_down(MouseButton::Middle, move |e: &MouseDownEvent, _, cx| {
+                        let (x, y) = inside(e.position);
+                        down.pointer(icon, Pointer::Press(2), x, y, x_mods(&e.modifiers));
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_up(MouseButton::Middle, move |e: &MouseUpEvent, _, _| {
+                        let (x, y) = inside(e.position);
+                        up.pointer(icon, Pointer::Release(2), x, y, x_mods(&e.modifiers));
+                    })
+                    .on_mouse_up_out(MouseButton::Middle, move |e: &MouseUpEvent, _, _| {
+                        let (x, y) = inside(e.position);
+                        up_out.pointer(icon, Pointer::Release(2), x, y, x_mods(&e.modifiers));
+                    });
             }
             let menu_id = s.id.clone();
             let moving = server.clone();

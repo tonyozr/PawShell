@@ -106,14 +106,15 @@ Not yet: classic dockapps' needs (SHAPE, bitmaps).
   wallpaper and the menu bar. Dragging: the widget follows the pointer,
   the others make room, an outline shows where it lands. Dropped on the
   dock's Trash: forgotten, cut off, its process ended (ours, or by
-  `_NET_WM_PID` when `WM_CLIENT_MACHINE` is this machine). Right click:
-  sizes, Open at Login, Remove Widget. Clicks on the picture go to the
-  app when it takes them (many do without using them: `wmgeneral`
+  `_NET_WM_PID` when `WM_CLIENT_MACHINE` is this machine). Right click
+  (always the shell's): sizes, Open at Login, Move to Dock, Remove
+  Widget. Clicks on the picture go to the app when it takes them (many do without using them: `wmgeneral`
   listens for buttons in every app), and dragging it still moves the
   widget: a left press is held back, given to the app as a click when
   let go without a drag, never if dragged. Alt held, the press is the
-  app's as it is (sliders, drags inside it). Middle and right buttons
-  are the app's (the menu then from the frame).
+  app's as it is (sliders, drags inside it). The middle button is the
+  app's; the right button is always the shell's: the widget's menu, on
+  the desktop as in the dock.
 - **Faded behind windows**: while any app window is on the screen (not
   minimized), the desktop's widgets are half see-through and their
   colours barely there (less saturation and contrast; pictures under a
