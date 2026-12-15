@@ -132,6 +132,7 @@ pub fn start(
                 shared,
                 events,
                 windows: HashMap::new(),
+                listed: HashSet::new(),
                 active: None,
             };
             if let Err(err) = tracker.run() {
@@ -158,6 +159,12 @@ struct Tracker {
     shared: Arc<Shared>,
     events: EventSender,
     windows: HashMap<Window, WindowInfo>,
+    /// The windows the window manager lists (`_NET_CLIENT_LIST`), shown or
+    /// not: only these are described again when a property changes. A
+    /// closing window leaves the list first and may change a property
+    /// after (Qt's `WM_STATE`); described again it would come back, and its
+    /// end, reparented under the frame, is not seen here.
+    listed: HashSet<Window>,
     active: Option<Window>,
 }
 
@@ -193,7 +200,9 @@ impl Tracker {
                         a._GTK_MENUBAR_OBJECT_PATH,
                     ];
                     if relevant.contains(&e.atom) {
-                        self.refresh_window(e.window);
+                        if self.listed.contains(&e.window) {
+                            self.refresh_window(e.window);
+                        }
                     } else if menu.contains(&e.atom)
                         && let Some(info) = self.windows.get(&e.window)
                     {
@@ -251,6 +260,7 @@ impl Tracker {
 
     fn refresh_list(&mut self) {
         let current: HashSet<Window> = self.client_list().into_iter().collect();
+        self.listed.clone_from(&current);
         let gone: Vec<Window> = self
             .windows
             .keys()
