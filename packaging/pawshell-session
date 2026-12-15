@@ -182,16 +182,23 @@ if [ "${PAWSHELL_COMPOSITOR:-auto}" != off ]; then
         # (llvmpipe: virtual machines, drivers without 3D) it takes a
         # window's picture once, when the window shows, and never again:
         # the desktop stays black, menus never show. The XRender backend
-        # draws there, so it is the one unless glxinfo (in mesa-demos) says
-        # the GL is accelerated. It repaints the whole screen each time:
-        # repainting only what changed, on such drivers (VMware's without
-        # KMS) windows come out black, or in black patches, until something
-        # repaints them. The whole screen costs little: picom draws only
-        # when something changes. PAWSHELL_PICOM_BACKEND overrides both.
+        # draws there, so it is the one when the GL is software: as glxinfo
+        # (in mesa-demos) says, or, without glxinfo, when there is no GPU
+        # driver (no render node in /dev/dri). It repaints the whole screen
+        # each time: repainting only what changed, on such drivers
+        # (VMware's without KMS) windows come out black, or in black
+        # patches, until something repaints them. The whole screen costs
+        # little: picom draws only when something changes. With a GPU
+        # nothing of this: GLX, as picom.conf says. PAWSHELL_PICOM_BACKEND
+        # overrides.
         backend=${PAWSHELL_PICOM_BACKEND:-}
         damage=
-        if [ -z "$backend" ] && ! { have glxinfo &&
-            glxinfo -B 2>/dev/null | grep -q 'Accelerated: yes'; }; then
+        if have glxinfo; then
+            glxinfo -B 2>/dev/null | grep -q 'Accelerated: yes'
+        else
+            ls /dev/dri/renderD* >/dev/null 2>&1
+        fi || software=1
+        if [ -z "$backend" ] && [ -n "${software:-}" ]; then
             backend=xrender
             damage=--no-use-damage
         fi
