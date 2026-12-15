@@ -181,6 +181,7 @@ impl ShellState {
             }
             ShellEvent::AppearanceChanged => {
                 self.reload_appearance(cx);
+                platform::publish_xsettings();
                 // Also sent when the X screen changes size: the desktop
                 // fits it when drawn, and the dock places itself again.
                 cx.refresh_windows();

@@ -13,5 +13,6 @@ mod atoms;
 mod backend;
 pub mod input;
 pub mod roles;
+pub mod xsettings;
 
 pub use backend::{AppNamer, NamedApp, X11Backend, start};

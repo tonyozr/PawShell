@@ -33,8 +33,11 @@ const WM_DPICHANGED: u32 = 0x02E0;
 pub(super) fn current() -> Look {
     Look {
         appearance: paw_win32::appearance::current_appearance(),
-        dpi: primary_dpi(),
-        smoothing: smoothing(),
+        dpi: Some(primary_dpi()),
+        smoothing: Some(smoothing()),
+        // Theme, icons, cursor and font: Windows has none an X client
+        // knows of; the server fills in its defaults.
+        ..Look::default()
     }
 }
 

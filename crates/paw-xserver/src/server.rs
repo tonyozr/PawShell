@@ -810,14 +810,15 @@ impl Shared {
     /// (serial up, PropertyNotify to those watching it) and the root's
     /// RESOURCE_MANAGER.
     pub(crate) fn refresh_look(&self) {
-        let look = self.native.look();
+        // Everything said: clients of this server have no other source.
+        let look = self.native.look().or_defaults();
         let mut out = Outbox::new();
         {
             let mut state = self.state();
-            if state.look == Some(look) {
+            if state.look.as_ref() == Some(&look) {
                 return;
             }
-            let first = state.look.replace(look).is_none();
+            let first = state.look.replace(look.clone()).is_none();
             let time = self.time();
             let selection = state.atoms.intern("_XSETTINGS_S0");
             let settings = state.atoms.intern("_XSETTINGS_SETTINGS");
@@ -1998,7 +1999,13 @@ fn setup(
     shared: &Shared,
     client: u32,
 ) -> io::Result<bool> {
-    let dpi = shared.state().look.map_or(96, |l| l.dpi).max(1) as u32;
+    let dpi = shared
+        .state()
+        .look
+        .as_ref()
+        .and_then(|l| l.dpi)
+        .unwrap_or(96)
+        .max(1);
     let mut head = [0u8; 12];
     reader.read_exact(&mut head)?;
     let name_len = u16::from_le_bytes([head[6], head[7]]) as usize;
@@ -4299,8 +4306,15 @@ fn property_of(shared: &Shared, target: &Target, window: u32, property: u32) -> 
         (Target::Root, "RESOURCE_MANAGER")
             if !shared.state().properties.contains_key(&(window, property)) =>
         {
-            let look = shared.state().look.unwrap_or_default();
-            Some((ATOM_STRING, 8, xsettings::resources(&look)))
+            let look = shared.state().look.clone().unwrap_or_default();
+            // Cursors stay the cursor font's: there is no RENDER for
+            // themes' image cursors.
+            let mut text = b"Xcursor.theme:\tcore\n".to_vec();
+            text.extend(xsettings::resources(&Look {
+                cursor_theme: None,
+                ..look
+            }));
+            Some((ATOM_STRING, 8, text))
         }
         (Target::Native(w), "WM_NAME") => {
             // STRING is Latin-1: what does not fit becomes '?'.

@@ -37,7 +37,7 @@ impl Native for Fake {
     }
     fn act(&self, _: u64, _: Action) {}
     fn look(&self) -> Look {
-        *self.look.lock().unwrap()
+        self.look.lock().unwrap().clone()
     }
     fn watch_look(&self, changed: Box<dyn Fn() + Send + Sync>) {
         *self.changed.lock().unwrap() = Some(changed);
@@ -64,7 +64,12 @@ fn look_changes_reach_clients() {
     };
     let (selection, property) = (atom("_XSETTINGS_S0"), atom("_XSETTINGS_SETTINGS"));
 
-    let owner = conn.get_selection_owner(selection).unwrap().reply().unwrap().owner;
+    let owner = conn
+        .get_selection_owner(selection)
+        .unwrap()
+        .reply()
+        .unwrap()
+        .owner;
     assert_ne!(owner, 0);
     conn.change_window_attributes(
         owner,
@@ -81,7 +86,7 @@ fn look_changes_reach_clients() {
     assert_eq!(first.type_, property);
     assert_eq!(serial(&first.value), 0);
 
-    look.lock().unwrap().dpi = 144;
+    look.lock().unwrap().dpi = Some(144);
     (changed.lock().unwrap().as_ref().unwrap())();
     loop {
         match conn.wait_for_event().unwrap() {

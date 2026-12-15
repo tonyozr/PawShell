@@ -19,7 +19,8 @@ mod keymap;
 pub mod native;
 mod server;
 pub mod ui;
-pub mod xsettings;
+/// The look told to clients: `paw-x11`'s, shared with PawShell's session.
+pub use paw_x11::xsettings;
 
 pub use server::{CursorShape, HostEvent, Layer, ModState, Pointer, TopLevel};
 

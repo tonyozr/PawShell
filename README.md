@@ -229,6 +229,9 @@ command = "wt.exe"
 # starts it when there is no X display; apps started from PawShell get its
 # DISPLAY.
 server = "off"
+# On Linux and BSD, PawShell's session tells X apps (GTK) the look it
+# follows through XSETTINGS: "auto" unless a desktop's own daemon does.
+xsettings = "auto"
 ```
 
 Not every feature exists on every platform yet: see *Platform support* in

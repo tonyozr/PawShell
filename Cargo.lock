@@ -4033,6 +4033,7 @@ dependencies = [
  "log",
  "paw-core",
  "paw-win32",
+ "paw-x11",
  "raw-window-handle",
  "windows 0.62.2",
  "x11rb",

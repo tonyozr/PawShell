@@ -120,6 +120,7 @@ fn main() {
             Ok(backend) => backends.x11 = Some(Arc::new(backend)),
             Err(err) => log::warn!("X11 backend unavailable: {err:#}"),
         }
+        platform::start_xsettings(config.x11.display.as_deref(), config.x11.xsettings);
     }
 
     #[cfg(windows)]

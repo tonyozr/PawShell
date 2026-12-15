@@ -182,6 +182,10 @@ pub struct X11Config {
     /// platform's: `auto` starts it when there is no X display, `on` always;
     /// apps started from PawShell get its `DISPLAY`. Off by default.
     pub server: Toggle,
+    /// PawShell's session tells X apps (GTK above all) the look it follows
+    /// through XSETTINGS: `auto` when no other manager (a desktop's own
+    /// daemon) does, `on` taking over from one, `off` never.
+    pub xsettings: Toggle,
 }
 
 impl Default for X11Config {
@@ -191,6 +195,7 @@ impl Default for X11Config {
             display: None,
             server_processes: vec!["vcxsrv.exe".into(), "xwin.exe".into(), "xming.exe".into()],
             server: Toggle::Off,
+            xsettings: Toggle::Auto,
         }
     }
 }

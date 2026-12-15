@@ -498,6 +498,52 @@ pub fn system_appearance() -> paw_core::Appearance {
     }
 }
 
+/// The XSETTINGS manager of PawShell's X11 session (freedesktop): X apps,
+/// GTK above all, are told the look the shell follows.
+#[cfg(not(windows))]
+static XSETTINGS: std::sync::OnceLock<Option<paw_x11::xsettings::Manager>> =
+    std::sync::OnceLock::new();
+
+/// Takes XSETTINGS as `mode` says (`x11.xsettings`) and publishes the look.
+/// On Windows, PawShell's own X server tells its clients (`paw-xserver`).
+pub fn start_xsettings(display: Option<&str>, mode: paw_core::config::Toggle) {
+    #[cfg(windows)]
+    let _ = (display, mode);
+    #[cfg(not(windows))]
+    {
+        use paw_core::config::Toggle;
+        use paw_x11::xsettings::{Manager, Takeover};
+        let takeover = match mode {
+            Toggle::Off => return,
+            Toggle::Auto => Takeover::IfFree,
+            Toggle::On => Takeover::Always,
+        };
+        let manager = Manager::start(display, takeover, &x_look())
+            .inspect_err(|err| log::warn!("XSETTINGS: {err:#}"))
+            .ok()
+            .flatten();
+        let _ = XSETTINGS.set(manager);
+    }
+}
+
+/// Publishes the look again (it changed), when PawShell manages XSETTINGS.
+pub fn publish_xsettings() {
+    #[cfg(not(windows))]
+    if let Some(Some(manager)) = XSETTINGS.get() {
+        manager.publish(&x_look());
+    }
+}
+
+/// What X apps are told: what is known of the look, nothing made up (a
+/// value left out, GTK takes its own).
+#[cfg(not(windows))]
+fn x_look() -> paw_x11::xsettings::Look {
+    paw_x11::xsettings::Look {
+        appearance: system_appearance(),
+        ..Default::default()
+    }
+}
+
 /// Reports `AppearanceChanged` whenever the platform's background or look
 /// changes.
 pub fn watch_appearance(events: paw_core::EventSender) {
