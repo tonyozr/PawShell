@@ -179,17 +179,23 @@ if [ "${PAWSHELL_COMPOSITOR:-auto}" != off ]; then
         picom_conf="$config/picom.conf"
         [ -f "$picom_conf" ] || picom_conf="$share/picom.conf"
         # Its GLX backend wants hardware OpenGL. On a software renderer
-        # (llvmpipe: virtual machines, drivers without 3D) it misses what
-        # windows draw: the desktop stays black, menus never show. The
-        # XRender backend draws there, so it is the one unless glxinfo (in
-        # mesa-demos) says the GL is accelerated. PAWSHELL_PICOM_BACKEND
-        # overrides.
+        # (llvmpipe: virtual machines, drivers without 3D) it takes a
+        # window's picture once, when the window shows, and never again:
+        # the desktop stays black, menus never show. The XRender backend
+        # draws there, so it is the one unless glxinfo (in mesa-demos) says
+        # the GL is accelerated. It repaints the whole screen each time:
+        # repainting only what changed, on such drivers (VMware's without
+        # KMS) windows come out black, or in black patches, until something
+        # repaints them. The whole screen costs little: picom draws only
+        # when something changes. PAWSHELL_PICOM_BACKEND overrides both.
         backend=${PAWSHELL_PICOM_BACKEND:-}
+        damage=
         if [ -z "$backend" ] && ! { have glxinfo &&
             glxinfo -B 2>/dev/null | grep -q 'Accelerated: yes'; }; then
             backend=xrender
+            damage=--no-use-damage
         fi
-        picom --config "$picom_conf" ${backend:+--backend "$backend"} &
+        picom --config "$picom_conf" ${backend:+--backend "$backend"} $damage &
     elif have xcompmgr; then
         xcompmgr -c &
     else

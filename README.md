@@ -105,7 +105,7 @@ Settings for the session go in `~/.config/PawShell/session.env`, one
 | `PAWSHELL_WM=xfwm4` | Another window manager instead of Openbox. |
 | `QT_QPA_PLATFORMTHEME=kde` | Qt apps with KDE's platform theme (needs `plasma-integration`) instead of the portal's. |
 | `PAWSHELL_COMPOSITOR=off` | No compositor (square windows), e.g. if picom misbehaves with your graphics driver. |
-| `PAWSHELL_PICOM_BACKEND=glx` | picom's backend. By default `xrender` unless `glxinfo` (mesa-demos) reports accelerated OpenGL: GLX on a software renderer (virtual machines) leaves windows black. |
+| `PAWSHELL_PICOM_BACKEND=glx` | picom's backend. By default `xrender` unless `glxinfo` (mesa-demos) reports accelerated OpenGL: GLX on a software renderer (virtual machines) leaves windows black; there picom also repaints the whole screen (`--no-use-damage`), as repainting only what changed leaves black patches on some drivers. |
 | `PAWSHELL_XRANDR="--output HDMI-1 --mode 2560x1440"` | Display modes at session start, as xrandr's arguments. Without it, KDE Plasma's saved display layout (KScreen) is applied when there is one. |
 
 In a virtual machine, turn on 3D acceleration for the display if you can:
