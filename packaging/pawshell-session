@@ -147,24 +147,51 @@ if [ -n "$xrandr_args" ] && have xrandr; then
     xrandr $xrandr_args 2>/dev/null || log "xrandr $xrandr_args failed"
 fi
 
-# Keyboard layouts as GNOME Settings keeps them
-# ([('xkb', 'us'), ('xkb', 'ru')], 'us+intl' for a variant). With several,
-# Super+Space switches, as in GNOME, unless the options name another key.
-if have gsettings && have setxkbmap; then
-    sources=$(gsettings get org.gnome.desktop.input-sources sources 2>/dev/null |
-        grep -o "('xkb', '[^']*')" | sed "s/('xkb', '\([^']*\)')/\1/")
-    if [ -n "$sources" ]; then
-        layouts=$(echo "$sources" | sed 's/+.*//' | paste -sd, -)
-        variants=$(echo "$sources" | sed -n 's/^[^+]*+\{0,1\}//p' | paste -sd, -)
-        options=$(gsettings get org.gnome.desktop.input-sources xkb-options 2>/dev/null |
-            grep -o "'[^']*'" | tr -d "'" | paste -sd, -)
-        case "$layouts" in *,*)
-            case "$options" in *grp:*) ;;
-                *) options="${options:+$options,}grp:win_space_toggle" ;;
-            esac
+# Keyboard layouts as the home desktop keeps them: KDE Plasma's kxkbrc
+# (LayoutList=us,ru, VariantList=,intl, Options=grp:alt_shift_toggle), or
+# GNOME Settings' ([('xkb', 'us'), ('xkb', 'ru')], 'us+intl' for a
+# variant). With several, Super+Space switches, as in GNOME, unless the
+# options name another key.
+layouts= variants= options=
+case "$XDG_CURRENT_DESKTOP" in
+    KDE:*)
+        kxkbrc="${XDG_CONFIG_HOME:-$HOME/.config}/kxkbrc"
+        # A key of the [Layout] group.
+        kxkb() {
+            awk -v key="$1" '
+                /^\[/ { group = $0; next }
+                group == "[Layout]" && index($0, key "=") == 1 {
+                    print substr($0, length(key) + 2); exit
+                }' "$kxkbrc" 2>/dev/null
+        }
+        # Use=true: Plasma sets the layouts, rather than leaving X's.
+        if [ "$(kxkb Use)" = true ]; then
+            layouts=$(kxkb LayoutList)
+            variants=$(kxkb VariantList)
+            options=$(kxkb Options)
+        fi
+        ;;
+    *)
+        if have gsettings; then
+            sources=$(gsettings get org.gnome.desktop.input-sources sources 2>/dev/null |
+                grep -o "('xkb', '[^']*')" | sed "s/('xkb', '\([^']*\)')/\1/")
+            if [ -n "$sources" ]; then
+                layouts=$(echo "$sources" | sed 's/+.*//' | paste -sd, -)
+                variants=$(echo "$sources" | sed -n 's/^[^+]*+\{0,1\}//p' | paste -sd, -)
+                options=$(gsettings get org.gnome.desktop.input-sources xkb-options 2>/dev/null |
+                    grep -o "'[^']*'" | tr -d "'" | paste -sd, -)
+            fi
+        fi
+        ;;
+esac
+if [ -n "$layouts" ] && have setxkbmap; then
+    case "$layouts" in *,*)
+        case "$options" in *grp:*) ;;
+            *) options="${options:+$options,}grp:win_space_toggle" ;;
         esac
-        setxkbmap -layout "$layouts" -variant "$variants" ${options:+-option "$options"}
-    fi
+    esac
+    setxkbmap -layout "$layouts" -variant "$variants" ${options:+-option "$options"} ||
+        log "setxkbmap -layout $layouts failed"
 fi
 
 # XSETTINGS for GTK apps: theme, dark style, fonts, scaling, from the same
