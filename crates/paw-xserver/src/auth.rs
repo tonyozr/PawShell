@@ -54,6 +54,8 @@ pub(crate) fn path() -> io::Result<PathBuf> {
     Ok(Path::new(&home).join(".Xauthority"))
 }
 
+/// The name clients look the FamilyLocal entry up by: what gethostname()
+/// gives them, byte for byte (the lookup is case-sensitive).
 fn hostname() -> Vec<u8> {
     // gethostname(3): the BSDs have neither /proc/sys nor /etc/hostname.
     #[cfg(unix)]
@@ -65,6 +67,28 @@ fn hostname() -> Vec<u8> {
             if len > 0 {
                 return name[..len].to_vec();
             }
+        }
+    }
+    // Winsock's gethostname() is the DNS host name ("Horizon"), as typed;
+    // %COMPUTERNAME% is the NetBIOS name, upper-cased ("HORIZON"), and
+    // clients that ask gethostname() would not find it.
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::{
+            ComputerNameDnsHostname, GetComputerNameExW,
+        };
+        let mut name = [0u16; 256];
+        let mut len = name.len() as u32;
+        // SAFETY: the buffer is ours and its length is passed.
+        let ok = unsafe {
+            GetComputerNameExW(
+                ComputerNameDnsHostname,
+                Some(windows::core::PWSTR(name.as_mut_ptr())),
+                &mut len,
+            )
+        };
+        if ok.is_ok() && len > 0 {
+            return String::from_utf16_lossy(&name[..len as usize]).into_bytes();
         }
     }
     std::env::var("HOSTNAME")
