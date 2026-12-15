@@ -97,8 +97,8 @@ fn hostname() -> Vec<u8> {
         .into_bytes()
 }
 
-/// Puts the cookie for display `number` in the file, replacing what an
-/// earlier run left for it and keeping every other entry. The file is
+/// Puts the cookie for display `number` first in the file, replacing what
+/// an earlier run left for it and keeping every other entry. The file is
 /// private to the user (0600 on Unix; on Windows it inherits the profile's
 /// permissions).
 pub(crate) fn store(path: &Path, number: u16, cookie: &[u8; COOKIE_LEN]) -> io::Result<()> {
@@ -107,7 +107,7 @@ pub(crate) fn store(path: &Path, number: u16, cookie: &[u8; COOKIE_LEN]) -> io::
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let existing = std::fs::read(&path).unwrap_or_default();
     let ours = entries_for(number, cookie);
-    let mut kept: Vec<Entry> = parse(&existing)
+    let kept: Vec<Entry> = parse(&existing)
         .into_iter()
         .filter(|e| {
             !(e.name == PROTOCOL
@@ -117,9 +117,12 @@ pub(crate) fn store(path: &Path, number: u16, cookie: &[u8; COOKIE_LEN]) -> io::
                     .any(|o| o.family == e.family && o.address == e.address))
         })
         .collect();
-    kept.extend(ours);
+    // Ours first: clients take the first entry that matches, and one with
+    // no display number matches every display (GDM writes such for its
+    // own): after it, ours would never be read.
+    let entries: Vec<Entry> = ours.into_iter().chain(kept).collect();
     let mut bytes = Vec::new();
-    for entry in &kept {
+    for entry in &entries {
         encode(entry, &mut bytes);
     }
     write_private(&path, &bytes)
@@ -229,17 +232,24 @@ mod tests {
             name: PROTOCOL.to_vec(),
             data: vec![1; COOKIE_LEN],
         };
+        // As GDM writes for its own server: no number, every display.
+        let any_display = Entry {
+            number: Vec::new(),
+            data: vec![9; COOKIE_LEN],
+            ..other.clone()
+        };
         let mut seed = Vec::new();
         encode(&other, &mut seed);
+        encode(&any_display, &mut seed);
         std::fs::write(&file, seed).unwrap();
 
         store(&file, 5, &[2; COOKIE_LEN]).unwrap();
         store(&file, 5, &[3; COOKIE_LEN]).unwrap();
 
         let entries = parse(&std::fs::read(&file).unwrap());
-        assert_eq!(entries.len(), 4);
-        assert_eq!(entries[0], other);
-        assert!(entries[1..].iter().all(|e| e.data == [3; COOKIE_LEN]));
+        assert_eq!(entries.len(), 5);
+        assert!(entries[..3].iter().all(|e| e.data == [3; COOKIE_LEN]));
+        assert_eq!(entries[3..], [other, any_display]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

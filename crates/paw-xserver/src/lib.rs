@@ -241,14 +241,31 @@ fn spawn_client(
 }
 
 /// `/tmp/.X11-unix/XN`, when no other server has display N (its lock file
-/// or socket). The lock file is ours while we run.
+/// or socket). The lock file is ours while we run. What a server that is
+/// gone left (a lock whose process ended, a socket nobody answers on) is
+/// taken over, as Xorg does: else each run that did not clean up costs a
+/// display number.
 #[cfg(unix)]
 fn unix_socket(number: u16) -> Option<std::os::unix::net::UnixListener> {
     use std::path::Path;
     let lock = format!("/tmp/.X{number}-lock");
     let socket = format!("/tmp/.X11-unix/X{number}");
-    if Path::new(&lock).exists() || Path::new(&socket).exists() {
-        return None;
+    let lock_held = Path::new(&lock).exists().then(|| lock_alive(&lock));
+    match lock_held {
+        Some(true) => return None,
+        Some(false) => {
+            log::debug!("display :{number}: left by a server that is gone");
+            let _ = std::fs::remove_file(&lock);
+            let _ = std::fs::remove_file(&socket);
+        }
+        // No lock (Xwayland keeps none): its socket, if it answers.
+        None if Path::new(&socket).exists() => {
+            if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+                return None;
+            }
+            let _ = std::fs::remove_file(&socket);
+        }
+        None => {}
     }
     let _ = std::fs::create_dir_all("/tmp/.X11-unix");
     std::fs::write(&lock, format!("{:>10}\n", std::process::id())).ok()?;
@@ -259,4 +276,20 @@ fn unix_socket(number: u16) -> Option<std::os::unix::net::UnixListener> {
             None
         }
     }
+}
+
+/// Whether the process an X lock file names runs (a lock that does not
+/// say which one counts as held).
+#[cfg(unix)]
+fn lock_alive(lock: &str) -> bool {
+    let Some(pid) = std::fs::read_to_string(lock)
+        .ok()
+        .and_then(|t| t.trim().parse::<libc::pid_t>().ok())
+        .filter(|&p| p > 0)
+    else {
+        return true;
+    };
+    // SAFETY: signal 0 only checks that the process exists.
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
