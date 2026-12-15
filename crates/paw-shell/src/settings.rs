@@ -218,6 +218,9 @@ impl SettingsView {
         .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        if let Some(widgets) = crate::widgets::widgets(cx) {
+            cx.observe(&widgets, |_, _, cx| cx.notify()).detach();
+        }
         let (config, broken) = match Config::load() {
             Ok(config) => (config, None),
             Err(err) => {
@@ -410,6 +413,92 @@ fn footnote(p: &Palette, text: &'static str) -> AnyElement {
         .text_color(p.dim)
         .child(text)
         .into_any_element()
+}
+
+impl SettingsView {
+    /// Desktop: the widgets kept (how each does, started or removed here)
+    /// and those that can be added.
+    fn widgets_groups(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        use crate::widgets::{self, Status};
+        let Some(entity) = widgets::widgets(cx) else {
+            return Vec::new();
+        };
+        let mut page = Vec::new();
+        let kept = entity.read(cx).kept();
+        if !kept.is_empty() {
+            let rows = kept
+                .into_iter()
+                .enumerate()
+                .map(|(i, (id, name, status))| {
+                    let note = match status {
+                        Status::Up => "Running",
+                        Status::Starting => "Starting…",
+                        Status::Waiting => "Not running; started again soon",
+                        Status::Failed => "Stopped: it kept ending",
+                        Status::Off => "Not running; not opened at login",
+                    };
+                    let mut control = div().flex().gap(px(6.));
+                    if matches!(status, Status::Failed | Status::Off | Status::Waiting) {
+                        let (entity, id) = (entity.clone(), id.clone());
+                        control =
+                            control.child(button(p, ("widget-start", i as u64), "Start").on_click(
+                                move |_, _, cx| entity.update(cx, |w, cx| w.retry(&id, cx)),
+                            ));
+                    }
+                    let entity = entity.clone();
+                    control = control
+                        .child(button(p, ("widget-remove", i as u64), "Remove").on_click(
+                            move |_, _, cx| entity.update(cx, |w, cx| w.remove(&id, cx)),
+                        ));
+                    row(p, name, Some(note.into()), control.into_any_element())
+                })
+                .collect();
+            page.push(group(p, rows));
+        }
+        let catalog = widgets::catalog();
+        if !catalog.is_empty() {
+            let rows = catalog
+                .into_iter()
+                .enumerate()
+                .map(|(i, (built_in, command))| {
+                    let entity = entity.clone();
+                    row(
+                        p,
+                        built_in.title,
+                        Some(built_in.about.into()),
+                        button(p, ("widget-add", i as u64), "Add")
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |w, cx| w.add(command.clone(), cx))
+                            })
+                            .into_any_element(),
+                    )
+                })
+                .collect();
+            let mut rows: Vec<AnyElement> = rows;
+            rows.push(row(
+                p,
+                "Other dockapps",
+                Some(
+                    "Window Maker's dockapps run here too: started from anywhere with DISPLAY \
+                     set, they appear on the desktop and are kept"
+                        .into(),
+                ),
+                button(p, "dockapps-directory", "Browse…")
+                    .on_click(|_, _, _| {
+                        platform::open_path(std::path::Path::new(widgets::DOCKAPPS_DIRECTORY))
+                    })
+                    .into_any_element(),
+            ));
+            page.push(group(p, rows));
+            page.push(footnote(
+                p,
+                "Widgets go on the left of the desktop. Drag one to move it: near an edge it \
+                 joins that edge's column, in the dock it stays there, elsewhere it stays \
+                 where it is put. Drag it to the Trash to remove it.",
+            ));
+        }
+        page
+    }
 }
 
 fn button(p: &Palette, id: impl Into<ElementId>, label: &'static str) -> gpui::Stateful<gpui::Div> {
@@ -859,6 +948,7 @@ impl SettingsView {
                     )),
                 }
                 let mut page = vec![group(p, rows)];
+                page.extend(self.widgets_groups(p, cx));
                 if !cfg!(windows) {
                     page.push(group(
                         p,

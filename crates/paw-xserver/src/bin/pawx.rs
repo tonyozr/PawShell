@@ -10,6 +10,7 @@ fn main() -> anyhow::Result<()> {
     gpui_platform::application()
         // No windows until a client makes one; stays until killed.
         .with_quit_mode(gpui::QuitMode::Explicit)
-        .run(move |cx| paw_xserver::ui::attach(server, cx));
+        // Dockapps are the shell's widgets: not shown here.
+        .run(move |cx| paw_xserver::ui::attach(server, cx, |_, _| {}));
     Ok(())
 }

@@ -18,6 +18,7 @@ mod settings;
 mod sound;
 mod state;
 mod theme;
+mod widgets;
 
 use std::sync::Arc;
 
@@ -180,11 +181,12 @@ fn main() {
         .with_quit_mode(gpui::QuitMode::Explicit)
         .run(move |cx: &mut App| {
             cx.set_global(notify::MenuBarHeight(config.menubar.height));
-            // X clients' windows, drawn by GPUI.
-            if let Some(server) = x_server {
-                paw_xserver::ui::attach(server, cx);
-            }
             let state = cx.new(|cx| ShellState::new(config, backends, cx));
+            // X clients' windows, drawn by GPUI; their dockapps are our
+            // widgets.
+            if let Some(server) = x_server {
+                widgets::start(server, state.clone(), cx);
+            }
             if std::env::var_os("PAWSHELL_DEMO_CC_ITEMS").is_some() {
                 let icon = platform::file_icon(std::path::Path::new(r"C:\Windows\notepad.exe"), 32);
                 state.update(cx, |state, cx| {
@@ -349,9 +351,13 @@ fn open_surfaces(state: gpui::Entity<ShellState>, cx: &mut App) -> anyhow::Resul
                 }
                 if let Some(monitor) = platform::monitor_of(handle) {
                     state.update(cx, |state, cx| state.add_monitor(monitor.clone(), cx));
-                    cx.new(|cx| DesktopView::new(state, window, cx).on_monitor(monitor))
+                    cx.new(|cx| {
+                        DesktopView::new(state, window, cx)
+                            .on_monitor(monitor)
+                            .with_widgets(is_primary, cx)
+                    })
                 } else {
-                    cx.new(|cx| DesktopView::new(state, window, cx))
+                    cx.new(|cx| DesktopView::new(state, window, cx).with_widgets(is_primary, cx))
                 }
             },
         )

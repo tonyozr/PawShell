@@ -53,6 +53,8 @@ const ICON_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 #[derive(Clone)]
 pub struct DockItem {
     pub app: AppId,
+    /// A widget kept in the dock (its id), not an app.
+    pub widget: Option<String>,
     pub name: SharedString,
     pub pin: Option<usize>,
     pub windows: Vec<WindowId>,
@@ -455,6 +457,11 @@ impl ShellState {
     }
 
     /// Every minimized window.
+    /// Whether any app window is on the screen (not minimized).
+    pub fn windows_shown(&self) -> bool {
+        self.windows.values().any(|w| !w.minimized)
+    }
+
     pub fn minimized_windows(&self) -> Vec<WindowId> {
         self.order
             .iter()
@@ -499,6 +506,7 @@ impl ShellState {
             .enumerate()
             .map(|(i, (pin, matcher))| DockItem {
                 app: matcher.app.clone(),
+                widget: pin.widget.clone(),
                 name: pin.name.clone().into(),
                 pin: Some(i),
                 windows: Vec::new(),
@@ -520,6 +528,7 @@ impl ShellState {
                     None => {
                         running.push(DockItem {
                             app: info.app.clone(),
+                            widget: None,
                             name: info.app_name.clone().into(),
                             pin: None,
                             windows: Vec::new(),
@@ -547,6 +556,9 @@ impl ShellState {
     /// Starts loading icons the dock needs but does not have yet.
     fn ensure_icons(&mut self, cx: &mut Context<Self>) {
         for item in self.dock_items() {
+            if item.widget.is_some() {
+                continue;
+            }
             let has_windows = !item.windows.is_empty();
             let tries = match self.icons.get(&item.app) {
                 None => 0,
@@ -662,6 +674,10 @@ impl ShellState {
         let Some(pin) = self.config.dock.pinned.get(index) else {
             return;
         };
+        // A widget: the shell's widgets start it.
+        if pin.widget.is_some() {
+            return;
+        }
         // Pinned from a window: started as its app's entry says, not as the
         // program found running (`gjs-console` alone starts nothing).
         if pin.args.is_empty()
@@ -811,6 +827,7 @@ impl ShellState {
                 args: platform::relaunch_args(info.id.raw, exe),
                 app_id: None,
                 icon: None,
+                widget: None,
             },
             // X11 apps are matched by WM_CLASS, which need not be the
             // command name.
@@ -823,6 +840,7 @@ impl ShellState {
                 args: Vec::new(),
                 app_id: Some(info.app.0.clone()),
                 icon: None,
+                widget: None,
             },
         })
     }
@@ -853,6 +871,7 @@ impl ShellState {
             args: Vec::new(),
             app_id: None,
             icon: None,
+            widget: None,
         };
         let matcher = platform::pin_match(&pin);
         if let Some(from) = self.pins.iter().position(|p| p.app == matcher.app) {
@@ -883,6 +902,63 @@ impl ShellState {
         self.config.dock.pinned.insert(to, pin);
         self.pins.insert(to, matcher);
         self.pins_changed(cx);
+    }
+
+    /// The dock's entry for a widget, if it is in the dock.
+    pub fn widget_pin(&self, id: &str) -> Option<(usize, &PinnedApp)> {
+        self.config
+            .dock
+            .pinned
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.widget.as_deref() == Some(id))
+    }
+
+    /// Puts a widget in the dock at `index` (among the dock's entries), or
+    /// moves it there: an entry like an app's, saying it is a widget and
+    /// how it starts.
+    pub fn pin_widget_at(
+        &mut self,
+        id: &str,
+        name: &str,
+        command: &[String],
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((from, _)) = self.widget_pin(id) {
+            return self.move_pin(from, index, cx);
+        }
+        let (program, args) = command
+            .split_first()
+            .map_or((String::new(), Vec::new()), |(p, a)| {
+                (p.clone(), a.to_vec())
+            });
+        let pin = PinnedApp {
+            name: name.to_string(),
+            command: program,
+            args,
+            app_id: None,
+            icon: None,
+            widget: Some(id.to_string()),
+        };
+        self.insert_pin(pin, index, cx);
+    }
+
+    /// Takes a widget's entry out of the dock.
+    pub fn unpin_widget(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some((index, _)) = self.widget_pin(id) {
+            self.unpin(index, cx);
+        }
+    }
+
+    /// The widgets the dock has entries for.
+    pub fn pinned_widgets(&self) -> Vec<String> {
+        self.config
+            .dock
+            .pinned
+            .iter()
+            .filter_map(|p| p.widget.clone())
+            .collect()
     }
 
     pub fn unpin(&mut self, index: usize, cx: &mut Context<Self>) {

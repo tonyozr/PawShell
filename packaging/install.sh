@@ -87,7 +87,7 @@ fi
 
 if [ "$action" = install ] && [ -z "$prebuilt" ]; then
     # As the user: target/ stays theirs.
-    cargo build --release -p paw-shell
+    cargo build --release -p paw-shell -p paw-widgets
 fi
 
 # The folders written to, and whether any is not the user's to write.
@@ -181,7 +181,8 @@ fi
 
 case "$action" in
     uninstall)
-        gone "$PREFIX/bin/pawshell" "$PREFIX/bin/pawshell-session" "$share" \
+        gone "$PREFIX/bin/pawshell" "$PREFIX/bin/pawshell-session" \
+            "$PREFIX/bin/paw-widgets" "$share" \
             "$PREFIX/share/xdg-desktop-portal/pawshell-portals.conf" \
             "$SESSIONS/pawshell.desktop"
         [ -n "$units" ] && gone "$units/pawshell-session.target"
@@ -191,6 +192,8 @@ case "$action" in
 esac
 
 put 755 target/release/pawshell "$PREFIX/bin/pawshell"
+# PawShell's own widgets (dockapps): the shell starts them from beside it.
+put 755 target/release/paw-widgets "$PREFIX/bin/paw-widgets"
 put 755 packaging/pawshell-session "$PREFIX/bin/pawshell-session"
 # What the session gives the window manager and the compositor.
 put 644 packaging/picom.conf "$share/picom.conf"

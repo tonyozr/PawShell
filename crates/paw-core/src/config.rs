@@ -15,6 +15,10 @@ pub struct Config {
     pub x11: X11Config,
     pub session: SessionConfig,
     pub windows: WindowsConfig,
+    /// The widgets kept (see `widgets`): none yet: never any (the first
+    /// run puts some there).
+    #[serde(rename = "widget", skip_serializing_if = "Option::is_none")]
+    pub widgets: Option<Vec<crate::widgets::Widget>>,
 }
 
 /// Windows-only settings.
@@ -156,6 +160,10 @@ pub struct PinnedApp {
     pub app_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<PathBuf>,
+    /// A widget in the dock (its id, as in `[[widget]]`), started by
+    /// `command` and `args`; not an app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widget: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -231,6 +239,7 @@ fn default_pins() -> Vec<PinnedApp> {
         args: Vec::new(),
         app_id: None,
         icon: None,
+        widget: None,
     };
     if cfg!(windows) {
         vec![

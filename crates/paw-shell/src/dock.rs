@@ -22,12 +22,14 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, BoxShadow, Context, Entity, ExternalPaths, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render, RenderImage,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, img, linear_color_stop,
-    linear_gradient, point, prelude::FluentBuilder, px,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
+    RenderImage, SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, img,
+    linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px,
 };
 
 use paw_core::MenuItem;
+
+use paw_xserver::Pointer;
 
 use crate::menu::{self, Placement};
 use crate::motion::{Feel, Springs};
@@ -112,6 +114,8 @@ enum Kind {
     Gap,
     /// A folder at the end of the dock: a click lists what is in it.
     Folder(std::path::PathBuf, SharedString),
+    /// A widget (its id, its name), live, before the folders.
+    Widget(String, SharedString),
     Trash,
 }
 
@@ -130,7 +134,7 @@ impl Kind {
         match self {
             Kind::App(item) => Some(item.name.clone()),
             Kind::Apps => Some("Apps".into()),
-            Kind::Folder(_, name) => Some(name.clone()),
+            Kind::Folder(_, name) | Kind::Widget(_, name) => Some(name.clone()),
             Kind::Trash => Some("Trash".into()),
             Kind::Separator | Kind::Gap => None,
         }
@@ -221,6 +225,13 @@ pub struct DockView {
     /// Pinned items' resting centres (window x) in pin order, without the
     /// dragged one or the gap: where a drop lands is measured on these.
     pin_centres: Vec<f32>,
+    /// Widgets' pictures, by widget id.
+    widget_painters: HashMap<String, paw_xserver::ui::Painter>,
+    /// A widget given a button press (it takes clicks): it gets the
+    /// release too.
+    widget_press: Option<String>,
+    /// Redrawn when the widgets change (once they exist).
+    widgets_seen: Option<gpui::Subscription>,
     /// A full-screen app is in front on the dock's screen: it slides away.
     fullscreen: bool,
     _fullscreen_poll: gpui::Task<()>,
@@ -264,6 +275,9 @@ impl DockView {
             dragged: false,
             drop_at: None,
             pin_centres: Vec::new(),
+            widget_painters: HashMap::new(),
+            widget_press: None,
+            widgets_seen: None,
             fullscreen: false,
             folder_icons: HashMap::new(),
             trash: None,
@@ -499,8 +513,13 @@ impl DockView {
         if (x - x0).hypot(y - y0) < DRAG_START {
             return;
         }
-        let Some(item) = self.slots.iter().find_map(|s| match &s.kind {
-            Kind::App(item) if s.key == key => Some(item.clone()),
+        let Some((payload, icon)) = self.slots.iter().find_map(|s| match &s.kind {
+            Kind::App(item) if s.key == key => {
+                Some((crate::drag::Payload::Dock(item.clone()), item.icon.clone()))
+            }
+            Kind::Widget(id, _) if s.key == key => {
+                Some((crate::drag::Payload::Widget { id: id.clone() }, None))
+            }
             _ => None,
         }) else {
             return;
@@ -509,13 +528,7 @@ impl DockView {
         self.press_origin = None;
         self.pressed = None;
         self.press.go(key, 0., RELEASE);
-        let icon = item.icon.clone();
-        crate::drag::start(
-            crate::drag::Payload::Dock(item),
-            icon,
-            self.to_screen(x, y),
-            cx,
-        );
+        crate::drag::start(payload, icon, self.to_screen(x, y), cx);
         cx.notify();
     }
 
@@ -535,6 +548,19 @@ impl DockView {
             (d.current.clone(), d.dropped.is_some())
         };
         if dropped {
+            // A widget let go off the dock is the desktop's to take.
+            let ours = drags.read(cx).dropped.as_ref().is_some_and(|drag| {
+                !matches!(drag.payload, crate::drag::Payload::Widget { .. })
+                    || self.drop_index(drag.at).is_some()
+                    || over_trash(drag.at)
+            });
+            if !ours {
+                self.dragged = false;
+                self.drop_at = None;
+                self.close_gap();
+                cx.notify();
+                return;
+            }
             let Some(drag) = drags.update(cx, |d, _| d.dropped.take()) else {
                 return;
             };
@@ -547,7 +573,19 @@ impl DockView {
             }
             return;
         };
+        let widget = matches!(drag.payload, crate::drag::Payload::Widget { .. });
         let at = self.drop_index(drag.at);
+        if widget {
+            // Over the Trash: removed; elsewhere on the dock: kept there.
+            let trash = over_trash(drag.at);
+            let hint = trash.then(|| SharedString::from("Remove"));
+            crate::drag::set_target(at.is_some() && !trash, hint, cx);
+            if at != self.drop_at {
+                self.drop_at = at;
+            }
+            cx.notify();
+            return;
+        }
         let pinned =
             matches!(&drag.payload, crate::drag::Payload::Dock(item) if item.pin.is_some());
         let hint = (at.is_none() && pinned).then(|| SharedString::from("Remove"));
@@ -572,9 +610,32 @@ impl DockView {
         over.then(|| self.pin_centres.iter().filter(|c| **c < x).count())
     }
 
+    /// The room opened for a drag goes.
+    fn close_gap(&mut self) {
+        self.slots.retain(|s| s.key.as_ref() != GAP_KEY);
+        self.presence.remove(&GAP_KEY.into());
+        self.leaving.remove(&SharedString::from(GAP_KEY));
+    }
+
     /// Let go of a drag: put it where it was over, or take it off the dock.
     fn drop(&mut self, drag: crate::drag::Drag, cx: &mut Context<Self>) {
         use crate::drag::Payload;
+        if let Payload::Widget { id } = &drag.payload {
+            let at = self.drop_index(drag.at).or(self.drop_at);
+            self.drop_at = None;
+            self.dragged = false;
+            self.close_gap();
+            if let Some(widgets) = crate::widgets::widgets(cx) {
+                let trash = over_trash(drag.at);
+                widgets.update(cx, |w, cx| match at {
+                    _ if trash => w.remove(id, cx),
+                    Some(i) => w.put_in_dock(id, i, cx),
+                    None => {}
+                });
+            }
+            cx.notify();
+            return;
+        }
         let at = self.drop_index(drag.at).or(self.drop_at);
         self.drop_at = None;
         self.dragged = false;
@@ -595,7 +656,7 @@ impl DockView {
                 }
                 None
             }
-            (Payload::App { .. }, None) => None,
+            (Payload::App { .. }, None) | (Payload::Widget { .. }, _) => None,
         });
         // The room opened for it becomes its place: no shrink and regrow.
         let room = self.presence.get(&GAP_KEY.into());
@@ -973,7 +1034,7 @@ impl DockView {
         icon: f32,
         pixels: u32,
         theme: Theme,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let local = |r: Rect| (r.x - at.x, r.y - at.y);
@@ -1055,7 +1116,47 @@ impl DockView {
             ),
             _ => (None, SharedString::default()),
         };
+        // A widget: where its picture is in the tile, and whether it takes
+        // clicks.
+        let mut widget_tile: Option<(Option<WidgetPicture>, bool)> = None;
         let picture: AnyElement = match &slot.kind {
+            Kind::Widget(id, _) => {
+                let widgets = crate::widgets::widgets(cx);
+                let painter = self.widget_painters.entry(id.clone()).or_default();
+                let tile = widgets.as_ref().and_then(|w| {
+                    crate::widgets::small_tile(w.read(cx), id, draw.w, painter, window)
+                });
+                match tile {
+                    Some(tile) => {
+                        if let (Some(w), Some(((ix, iy), _))) = (&widgets, tile.picture) {
+                            let x = self.origin.0 + draw.x + ix;
+                            let y = self.origin.1 + draw.y + iy;
+                            w.read(cx).show_at(id, x, y, tile.window);
+                        }
+                        widget_tile = Some((tile.picture, tile.takes_clicks));
+                        div()
+                            .absolute()
+                            .left(px(dx))
+                            .top(px(dy))
+                            .size(px(draw.w))
+                            .opacity(presence)
+                            .child(tile.element)
+                            .when(shade > 0.005, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .size_full()
+                                        .rounded(px(draw.w * 0.225))
+                                        .bg(hsla(0., 0., 0., shade)),
+                                )
+                            })
+                            .into_any_element()
+                    }
+                    None => div().into_any_element(),
+                }
+            }
             Kind::App(_) | Kind::Folder(..) | Kind::Trash => {
                 match picture_icon.as_ref().and_then(|image| {
                     self.art(image, pixels).map(|a| {
@@ -1261,7 +1362,97 @@ impl DockView {
                 )
                 .into_any_element()
             }
+            Kind::Widget(id, _) => {
+                let (picture, takes) = widget_tile.unwrap_or((None, false));
+                let (ox, oy) = (draw.x, draw.y);
+                // The pointer in the widget's window.
+                let inside = move |p: gpui::Point<gpui::Pixels>| -> Option<(i32, i32)> {
+                    let ((ix, iy), s) = picture?;
+                    Some((
+                        ((f32::from(p.x) - ox - ix) / s).floor() as i32,
+                        ((f32::from(p.y) - oy - iy) / s).floor() as i32,
+                    ))
+                };
+                let (press_id, up_id, out_id) = (id.clone(), id.clone(), id.clone());
+                let (click_id, menu_id, menu_key) = (id.clone(), id.clone(), key.clone());
+                el.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        // Its own clicks (Alt held: picked up instead).
+                        if takes
+                            && !event.modifiers.alt
+                            && let Some((x, y)) = inside(event.position)
+                            && let Some(w) = crate::widgets::widgets(cx)
+                        {
+                            w.read(cx).pointer(&press_id, Pointer::Press(1), x, y, 0);
+                            this.widget_press = Some(press_id.clone());
+                            return;
+                        }
+                        let p = event.position;
+                        this.press_down(down.clone(), (f32::from(p.x), f32::from(p.y)), cx)
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseUpEvent, _, cx| {
+                        this.widget_release(&up_id, inside(event.position), cx)
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseUpEvent, _, cx| {
+                        this.widget_release(&out_id, inside(event.position), cx)
+                    }),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    // Not running: a click starts it.
+                    if this.dragged {
+                        return;
+                    }
+                    if let Some(w) = crate::widgets::widgets(cx)
+                        && w.read(cx).status(&click_id) != crate::widgets::Status::Up
+                    {
+                        w.update(cx, |w, cx| w.retry(&click_id, cx));
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.tip_hidden = true;
+                        let anchor = this.anchor_of(&menu_key);
+                        let Some(widgets) = crate::widgets::widgets(cx) else {
+                            return;
+                        };
+                        let items = widgets.read(cx).small_menu(&menu_id);
+                        let id = menu_id.clone();
+                        menu::close_all(cx);
+                        menu::open(
+                            items,
+                            Placement::Above(anchor),
+                            move |command, cx| {
+                                widgets.update(cx, |w, cx| w.run_menu(&id, command, cx))
+                            },
+                            |_| {},
+                            cx,
+                        );
+                    }),
+                )
+                .into_any_element()
+            }
             Kind::Separator | Kind::Gap => el.into_any_element(),
+        }
+    }
+
+    /// The button let go after it was pressed on a widget that takes
+    /// clicks: the widget gets the release.
+    fn widget_release(&mut self, id: &str, at: Option<(i32, i32)>, cx: &mut Context<Self>) {
+        if self.widget_press.as_deref() != Some(id) {
+            return;
+        }
+        self.widget_press = None;
+        if let (Some(w), Some((x, y))) = (crate::widgets::widgets(cx), at) {
+            w.read(cx).pointer(id, Pointer::Release(1), x, y, 0);
         }
     }
 }
@@ -1428,6 +1619,16 @@ impl Render for DockView {
             )
         };
         let magnify_on = magnification > 1.001;
+        // The dock's widgets (once there are widgets at all).
+        let widgets = crate::widgets::widgets(cx);
+        if self.widgets_seen.is_none()
+            && let Some(w) = &widgets
+        {
+            self.widgets_seen = Some(cx.observe(w, |_, _, cx| cx.notify()));
+        }
+        // Widgets' pictures: kept for those in the dock.
+        let docked: HashSet<String> = items.iter().filter_map(|i| i.widget.clone()).collect();
+        self.widget_painters.retain(|id, _| docked.contains(id));
 
         // What to show: the Apps button after the file manager (or
         // first), a separator between pinned and other apps.
@@ -1451,10 +1652,16 @@ impl Render for DockView {
                     kind: Kind::Separator,
                 });
             }
-            wanted.push(Slot {
-                key: item.app.0.clone().into(),
-                kind: Kind::App(item),
-            });
+            match item.widget.clone() {
+                Some(id) => wanted.push(Slot {
+                    key: widget_key(&id),
+                    kind: Kind::Widget(id, item.name.clone()),
+                }),
+                None => wanted.push(Slot {
+                    key: item.app.0.clone().into(),
+                    kind: Kind::App(item),
+                }),
+            }
             if apps_after == Some(i) {
                 wanted.push(apps());
             }
@@ -1505,16 +1712,18 @@ impl Render for DockView {
         // While an icon is dragged: it is out of the row, and room opens
         // where it would land.
         let drag = crate::drag::drags(cx).read(cx).current.clone();
-        if let Some(crate::drag::Payload::Dock(item)) = drag.as_ref().map(|d| &d.payload) {
-            let key: SharedString = item.app.0.clone().into();
+        let dragged_key = match drag.as_ref().map(|d| &d.payload) {
+            Some(crate::drag::Payload::Dock(item)) => Some(item.app.0.clone().into()),
+            Some(crate::drag::Payload::Widget { id }) => Some(widget_key(id)),
+            _ => None,
+        };
+        if let Some(key) = dragged_key {
             wanted.retain(|s| s.key != key);
         }
         if let Some(at) = self.drop_at.filter(|_| drag.is_some()) {
             let (mut seen, mut pos, mut last_pinned) = (0, None, None);
             for (i, slot) in wanted.iter().enumerate() {
-                if let Kind::App(item) = &slot.kind
-                    && item.pin.is_some()
-                {
+                if is_pinned(&slot.kind) {
                     if seen == at && pos.is_none() {
                         pos = Some(i);
                     }
@@ -1618,12 +1827,7 @@ impl Render for DockView {
             .filter_map(|(slot, (w, p))| {
                 let centre = cursor + p * w / 2.;
                 cursor += p * (w + GAP);
-                match &slot.kind {
-                    Kind::App(item) if item.pin.is_some() && !self.leaving.contains(&slot.key) => {
-                        Some(centre)
-                    }
-                    _ => None,
-                }
+                (is_pinned(&slot.kind) && !self.leaving.contains(&slot.key)).then_some(centre)
             })
             .collect();
         let magnify = self.ui.get(&"magnify");
@@ -2002,6 +2206,22 @@ impl Render for DockView {
                 }),
             )
     }
+}
+
+/// Where a widget's picture is in its tile, and how much it is scaled.
+type WidgetPicture = ((f32, f32), f32);
+
+/// An entry of the dock's own (`[[dock.pinned]]`): a kept app or a widget.
+fn is_pinned(kind: &Kind) -> bool {
+    match kind {
+        Kind::App(item) => item.pin.is_some(),
+        Kind::Widget(..) => true,
+        _ => false,
+    }
+}
+
+fn widget_key(id: &str) -> SharedString {
+    format!("\u{0}widget:{id}").into()
 }
 
 thread_local! {

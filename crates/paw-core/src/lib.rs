@@ -13,6 +13,7 @@ pub mod icon;
 pub mod menu;
 pub mod model;
 pub mod wallpaper;
+pub mod widgets;
 
 pub use appearance::Appearance;
 pub use backend::{EventSender, WindowBackend};

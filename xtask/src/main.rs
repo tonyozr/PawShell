@@ -104,7 +104,7 @@ fn install_dir() -> anyhow::Result<PathBuf> {
 
 /// The programs installed, with their debug symbols (crash backtraces).
 #[cfg(windows)]
-const PROGRAMS: [&str; 2] = ["pawshell", "pawsession"];
+const PROGRAMS: [&str; 3] = ["pawshell", "pawsession", "paw-widgets"];
 
 #[cfg(windows)]
 fn install(root: &Path, rest: &[String]) -> anyhow::Result<()> {
@@ -119,6 +119,8 @@ fn install(root: &Path, rest: &[String]) -> anyhow::Result<()> {
         "paw-shell",
         "-p",
         "paw-session",
+        "-p",
+        "paw-widgets",
     ]))?;
 
     let dir = install_dir()?;
@@ -128,7 +130,10 @@ fn install(root: &Path, rest: &[String]) -> anyhow::Result<()> {
     // Programs that were running, moved aside.
     let mut replaced_running: Vec<&str> = Vec::new();
     for name in PROGRAMS {
-        for file in [format!("{name}.exe"), format!("{name}.pdb")] {
+        for file in [
+            format!("{name}.exe"),
+            format!("{}.pdb", name.replace('-', "_")),
+        ] {
             let from = built.join(&file);
             let to = dir.join(&file);
             if !from.exists() {
@@ -286,13 +291,18 @@ fn dist(root: &Path) -> anyhow::Result<()> {
         "paw-shell",
         "-p",
         "paw-session",
+        "-p",
+        "paw-widgets",
     ]))?;
     let dist = root.join("target").join("dist");
     let stage = dist.join("windows");
     fresh_dir(&stage)?;
     let built = root.join("target").join("release");
     for name in PROGRAMS {
-        for file in [format!("{name}.exe"), format!("{name}.pdb")] {
+        for file in [
+            format!("{name}.exe"),
+            format!("{}.pdb", name.replace('-', "_")),
+        ] {
             std::fs::copy(built.join(&file), stage.join(&file))
                 .with_context(|| format!("cannot copy {file}"))?;
         }
@@ -333,16 +343,25 @@ fn dist(root: &Path) -> anyhow::Result<()> {
 
 #[cfg(all(unix, not(target_os = "freebsd")))]
 fn dist(root: &Path) -> anyhow::Result<()> {
-    run_cmd(Command::new(env!("CARGO")).args(["build", "--release", "-p", "paw-shell"]))?;
+    run_cmd(Command::new(env!("CARGO")).args([
+        "build",
+        "--release",
+        "-p",
+        "paw-shell",
+        "-p",
+        "paw-widgets",
+    ]))?;
     let dist = root.join("target").join("dist");
     let stage = dist.join("linux");
     fresh_dir(&stage)?;
     // As in the sources: install.sh finds target/release/pawshell.
     std::fs::create_dir_all(stage.join("target/release"))?;
-    std::fs::copy(
-        root.join("target/release/pawshell"),
-        stage.join("target/release/pawshell"),
-    )?;
+    for program in ["pawshell", "paw-widgets"] {
+        std::fs::copy(
+            root.join("target/release").join(program),
+            stage.join("target/release").join(program),
+        )?;
+    }
     copy_tree(&root.join("packaging"), &stage.join("packaging"))?;
     let name = dist_name("linux", "run")
         .trim_end_matches(".run")
@@ -383,7 +402,14 @@ fn dist(root: &Path) -> anyhow::Result<()> {
 #[cfg(target_os = "freebsd")]
 fn dist(root: &Path) -> anyhow::Result<()> {
     const PREFIX: &str = "/usr/local";
-    run_cmd(Command::new(env!("CARGO")).args(["build", "--release", "-p", "paw-shell"]))?;
+    run_cmd(Command::new(env!("CARGO")).args([
+        "build",
+        "--release",
+        "-p",
+        "paw-shell",
+        "-p",
+        "paw-widgets",
+    ]))?;
     let dist = root.join("target").join("dist");
     let work = dist.join("freebsd");
     fresh_dir(&work)?;

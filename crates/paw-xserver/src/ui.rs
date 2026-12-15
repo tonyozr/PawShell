@@ -26,15 +26,32 @@ use gpui::{
 use crate::draw::{Family, FontMetrics, FontSpec, Fonts, Op, Pen};
 use crate::{CursorShape, HostEvent, Layer, ModState, Pointer, Server};
 
-/// Shows the server's X client windows from now on.
-pub fn attach(server: Server, cx: &mut App) {
+/// What happens to the dockapps the server shows: the host shows them as
+/// widgets (by the window shown; see `Server::dockapp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockAppEvent {
+    Added(u32),
+    /// Drawn into or resized: paint it again.
+    Changed(u32),
+    Gone(u32),
+}
+
+/// Shows the server's X client windows from now on; dockapps go to
+/// `dockapps` instead.
+pub fn attach(server: Server, cx: &mut App, dockapps: impl Fn(DockAppEvent, &mut App) + 'static) {
     server.set_fonts(Arc::new(GpuiFonts {
         system: cx.text_system().clone(),
     }));
     let events = server.host_events();
     let windows: Rc<RefCell<HashMap<u32, WindowHandle<XWindow>>>> = Rc::default();
+    // Dockapps shown: the window shown -> its leader.
+    let mut docked: HashMap<u32, u32> = HashMap::new();
     cx.spawn(async move |cx| {
         while let Ok(event) = events.recv().await {
+            if let Some(event) = dockapp_event(&server, &mut docked, event) {
+                cx.update(|cx| dockapps(event, cx));
+                continue;
+            }
             if let HostEvent::Mapped(id) = event {
                 // Opened before the next event, so it finds the window.
                 if windows.borrow().contains_key(&id) {
@@ -57,6 +74,36 @@ pub fn attach(server: Server, cx: &mut App) {
     .detach();
 }
 
+/// The dockapp event a host event is, if it is one.
+fn dockapp_event(
+    server: &Server,
+    docked: &mut HashMap<u32, u32>,
+    event: HostEvent,
+) -> Option<DockAppEvent> {
+    match event {
+        HostEvent::DockApp(id) => {
+            let leader = server.dockapp(id).map_or(id, |d| d.leader);
+            Some(match docked.insert(id, leader) {
+                Some(_) => DockAppEvent::Changed(id),
+                None => DockAppEvent::Added(id),
+            })
+        }
+        HostEvent::Damaged(id) | HostEvent::Configured(id) => docked
+            .contains_key(&id)
+            .then_some(DockAppEvent::Changed(id)),
+        HostEvent::Unmapped(id) | HostEvent::Destroyed(id) => {
+            let icon = if docked.contains_key(&id) {
+                id
+            } else {
+                *docked.iter().find(|(_, l)| **l == id)?.0
+            };
+            docked.remove(&icon);
+            Some(DockAppEvent::Gone(icon))
+        }
+        HostEvent::Mapped(_) | HostEvent::Title(_) | HostEvent::Focus(_) => None,
+    }
+}
+
 fn handle(
     server: &Server,
     windows: &Rc<RefCell<HashMap<u32, WindowHandle<XWindow>>>>,
@@ -64,7 +111,7 @@ fn handle(
     cx: &mut App,
 ) {
     match event {
-        HostEvent::Mapped(_) => {}
+        HostEvent::Mapped(_) | HostEvent::DockApp(_) => {}
         HostEvent::Unmapped(id) | HostEvent::Destroyed(id) => {
             if let Some(handle) = windows.borrow_mut().remove(&id) {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -166,7 +213,7 @@ fn open(
                 argb: top.argb,
                 override_redirect: top.override_redirect,
                 focus,
-                images: HashMap::new(),
+                painter: Painter::default(),
                 size: (top.width, top.height),
                 position: (i32::MIN, i32::MIN),
             }
@@ -195,8 +242,7 @@ struct XWindow {
     /// Frameless: sized by the client alone, as in X.
     override_redirect: bool,
     focus: FocusHandle,
-    /// Textures of the client's images, by bitmap id.
-    images: HashMap<u64, Arc<RenderImage>>,
+    painter: Painter,
     /// What the X client knows of its size and place.
     size: (u32, u32),
     position: (i32, i32),
@@ -226,27 +272,82 @@ fn at(position: Point<Pixels>) -> (i32, i32) {
     )
 }
 
-impl XWindow {
-    /// The textures of the images an op shows (made once, kept by id).
-    fn textures(&mut self, op: &Op, images: &mut HashMap<u64, Arc<RenderImage>>) {
+/// Textures of the images an X window shows, by bitmap id.
+pub type Images = HashMap<u64, Arc<RenderImage>>;
+
+/// Paints X windows' scenes: keeps the textures of their images from one
+/// frame to the next.
+#[derive(Default)]
+pub struct Painter {
+    /// By bitmap id, at a whole enlargement.
+    images: HashMap<(u64, u32), Arc<RenderImage>>,
+}
+
+impl Painter {
+    /// The textures for what `layers` show now, the images enlarged
+    /// `factor` times without smoothing (pixel art stays sharp); the ones
+    /// no longer shown are let go.
+    pub fn prepare(&mut self, layers: &[Layer], factor: u32, window: &mut Window) -> Images {
+        let factor = factor.clamp(1, 8);
+        let mut now = HashMap::new();
+        for op in layers.iter().flat_map(|l| &l.ops) {
+            self.textures(op, factor, &mut now);
+        }
+        for (_, old) in std::mem::replace(&mut self.images, now) {
+            let _ = window.drop_image(old);
+        }
+        self.images
+            .iter()
+            .map(|(&(id, _), t)| (id, t.clone()))
+            .collect()
+    }
+
+    fn textures(&mut self, op: &Op, factor: u32, now: &mut HashMap<(u64, u32), Arc<RenderImage>>) {
         match op {
-            Op::Image { bitmap, .. } if !images.contains_key(&bitmap.id) => {
-                let texture = self.images.remove(&bitmap.id).or_else(|| {
+            Op::Image { bitmap, .. } if !now.contains_key(&(bitmap.id, factor)) => {
+                let key = (bitmap.id, factor);
+                let texture = self.images.remove(&key).or_else(|| {
+                    let (w, h) = (bitmap.width * factor, bitmap.height * factor);
+                    let bgra = if factor == 1 {
+                        bitmap.bgra.clone()
+                    } else {
+                        enlarge(&bitmap.bgra, bitmap.width, bitmap.height, factor)
+                    };
                     // GPUI takes BGRA in an RgbaImage.
-                    image::RgbaImage::from_raw(bitmap.width, bitmap.height, bitmap.bgra.clone())
+                    image::RgbaImage::from_raw(w, h, bgra)
                         .map(|b| Arc::new(RenderImage::new(vec![image::Frame::new(b)])))
                 });
                 if let Some(texture) = texture {
-                    images.insert(bitmap.id, texture);
+                    now.insert(key, texture);
                 }
             }
-            Op::Clipped { ops, .. } => ops.iter().for_each(|o| self.textures(o, images)),
-            Op::Copy { ops, .. } => ops.iter().for_each(|o| self.textures(o, images)),
-            Op::Xor(op) => self.textures(op, images),
+            Op::Clipped { ops, .. } => ops.iter().for_each(|o| self.textures(o, factor, now)),
+            Op::Copy { ops, .. } => ops.iter().for_each(|o| self.textures(o, factor, now)),
+            Op::Xor(op) => self.textures(op, factor, now),
             _ => {}
         }
     }
+}
 
+/// 4-byte pixels enlarged `k` times, each pixel a k×k square.
+fn enlarge(pixels: &[u8], width: u32, height: u32, k: u32) -> Vec<u8> {
+    let (w, k) = (width as usize, k as usize);
+    let mut out = Vec::with_capacity(pixels.len() * k * k);
+    for row in pixels.chunks_exact(w * 4).take(height as usize) {
+        let line: Vec<u8> = row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| std::iter::repeat_n(p, k).flatten().copied())
+            .collect();
+        for _ in 0..k {
+            out.extend_from_slice(&line);
+        }
+    }
+    out
+}
+
+impl XWindow {
     fn pointer(&self, input: Pointer, position: Point<Pixels>, modifiers: &Modifiers) {
         let (x, y) = at(position);
         self.server.pointer(self.id, input, x, y, mods(modifiers));
@@ -282,15 +383,7 @@ impl Render for XWindow {
         let cursor = cursor_style(self.server.cursor(self.id));
         let argb = self.argb;
 
-        // Textures for the images drawn now; the others are let go.
-        let mut images = HashMap::new();
-        for op in layers.iter().flat_map(|l| &l.ops) {
-            self.textures(op, &mut images);
-        }
-        for (_, old) in self.images.drain() {
-            let _ = window.drop_image(old);
-        }
-        self.images = images.clone();
+        let images = self.painter.prepare(&layers, 1, window);
 
         let press = |button: MouseButton| {
             cx.listener(move |this: &mut Self, e: &MouseDownEvent, window, cx| {
@@ -347,7 +440,9 @@ impl Render for XWindow {
             .child(
                 canvas(
                     |_, _, _| (),
-                    move |bounds, (), window, cx| paint(&layers, &images, argb, bounds, window, cx),
+                    move |bounds, (), window, cx| {
+                        paint(&layers, &images, argb, bounds, 1., window, cx)
+                    },
                 )
                 .size_full(),
             )
@@ -367,29 +462,72 @@ fn cursor_style(shape: CursorShape) -> CursorStyle {
     }
 }
 
-/// 0xAARRGGBB as a GPUI colour.
-fn color(pixel: u32) -> Hsla {
-    rgba(pixel.rotate_left(8)).into()
+thread_local! {
+    /// While painting faded (`paint_faded`): how much, 0 to 1.
+    static FADE: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) };
 }
 
-fn paint(
+/// 0xAARRGGBB as a GPUI colour (faded, while painting faded).
+fn color(pixel: u32) -> Hsla {
+    let mut c: Hsla = rgba(pixel.rotate_left(8)).into();
+    let fade = FADE.get();
+    if fade > 0. {
+        // Barely coloured, and less contrast: there, not calling.
+        c.s *= 1. - 0.8 * fade;
+        c.l += (0.5 - c.l) * 0.3 * fade;
+    }
+    c
+}
+
+/// As `paint`, the colours faded by `fade` (0: as they are, 1: barely
+/// there): for what should not catch the eye.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_faded(
     layers: &[Layer],
-    images: &HashMap<u64, Arc<RenderImage>>,
+    images: &Images,
     argb: bool,
     bounds: Bounds<Pixels>,
+    scale: f32,
+    fade: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    FADE.set(fade.clamp(0., 1.));
+    paint(layers, images, argb, bounds, scale, window, cx);
+    FADE.set(0.);
+}
+
+/// Paints an X window's layers (from `Server::scene`) at `bounds`, each X
+/// pixel `scale` GPUI pixels: lines, shapes and text are drawn at the new
+/// size, images enlarged.
+pub fn paint(
+    layers: &[Layer],
+    images: &Images,
+    argb: bool,
+    bounds: Bounds<Pixels>,
+    scale: f32,
     window: &mut Window,
     cx: &mut App,
 ) {
     // Under everything: white, where a window has no background (unless
     // it is see-through).
     if !argb {
-        window.paint_quad(gpui::fill(bounds, color(0xffff_ffff)));
+        let all = layers.first().map_or(bounds, |l| {
+            Bounds::new(
+                bounds.origin,
+                size(px(l.width as f32 * scale), px(l.height as f32 * scale)),
+            )
+        });
+        window.paint_quad(gpui::fill(all, color(0xffff_ffff)));
     }
     for layer in layers {
-        let origin = bounds.origin + point(px(layer.x as f32), px(layer.y as f32));
+        let origin = bounds.origin + point(px(layer.x as f32 * scale), px(layer.y as f32 * scale));
         let clip = Bounds::new(
             origin,
-            size(px(layer.width as f32), px(layer.height as f32)),
+            size(
+                px(layer.width as f32 * scale),
+                px(layer.height as f32 * scale),
+            ),
         );
         window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
             if let Some(background) = layer.background
@@ -398,7 +536,7 @@ fn paint(
                 window.paint_quad(gpui::fill(clip, color(background)));
             }
             for op in &layer.ops {
-                paint_op(op, origin, images, window, cx);
+                paint_op(op, origin, scale, images, window, cx);
             }
         });
     }
@@ -407,13 +545,17 @@ fn paint(
 fn paint_op(
     op: &Op,
     origin: Point<Pixels>,
-    images: &HashMap<u64, Arc<RenderImage>>,
+    s: f32,
+    images: &Images,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let p = |x: f32, y: f32| origin + point(px(x), px(y));
+    let p = |x: f32, y: f32| origin + point(px(x * s), px(y * s));
     let rect = |x: i32, y: i32, w: u32, h: u32| {
-        Bounds::new(p(x as f32, y as f32), size(px(w as f32), px(h as f32)))
+        Bounds::new(
+            p(x as f32, y as f32),
+            size(px(w as f32 * s), px(h as f32 * s)),
+        )
     };
     match op {
         Op::Fill {
@@ -432,7 +574,7 @@ fn paint_op(
                 return;
             };
             let c = &pen.color;
-            let mut path = stroke_path(pen);
+            let mut path = stroke_path(pen, s);
             path.move_to(p(x0, y0));
             if rest.is_empty() {
                 // A dot.
@@ -474,7 +616,7 @@ fn paint_op(
                 window.paint_quad(gpui::fill(rect(*bx, *by, *bw, *bh), color(*bg)));
             }
             let gpui_font = gpui_font(font);
-            let font_size = px(font.size as f32);
+            let font_size = px(font.size as f32 * s);
             let system = cx.text_system().clone();
             let id = system.resolve_font(&gpui_font);
             let ascent = system.ascent(id, font_size);
@@ -491,20 +633,25 @@ fn paint_op(
                 window
                     .text_system()
                     .shape_line(text.clone().into(), font_size, &[run], None);
-            let top = p(*x as f32, *y as f32 - f32::from(ascent));
+            let top = p(*x as f32, *y as f32) - point(px(0.), ascent);
             let _ = line.paint(top, ascent + descent, TextAlign::Left, None, window, cx);
         }
         Op::Image { x, y, bitmap } => {
             if let Some(texture) = images.get(&bitmap.id) {
                 let b = rect(*x, *y, bitmap.width, bitmap.height);
                 let _ = window.paint_image(b, b, Corners::default(), texture.clone(), 0, false);
+                // Pictures fade under a grey veil.
+                let fade = FADE.get();
+                if fade > 0. {
+                    window.paint_quad(gpui::fill(b, gpui::hsla(0., 0., 0.5, 0.55 * fade)));
+                }
             }
         }
         Op::Clipped { clip, ops } => {
             let bounds = rect(clip.0, clip.1, clip.2, clip.3);
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 for op in ops {
-                    paint_op(op, origin, images, window, cx);
+                    paint_op(op, origin, s, images, window, cx);
                 }
             });
         }
@@ -524,18 +671,19 @@ fn paint_op(
                     window.paint_quad(gpui::fill(bounds, color(*bg)));
                 }
                 for op in ops.iter() {
-                    paint_op(op, moved, images, window, cx);
+                    paint_op(op, moved, s, images, window, cx);
                 }
             });
         }
-        Op::Xor(op) => paint_op(op, origin, images, window, cx),
+        Op::Xor(op) => paint_op(op, origin, s, images, window, cx),
     }
 }
 
-/// A path drawn with a pen: width, ends, corners, dashes.
-fn stroke_path(pen: &Pen) -> PathBuilder {
+/// A path drawn with a pen: width, ends, corners, dashes (all `s` times
+/// as large).
+fn stroke_path(pen: &Pen, s: f32) -> PathBuilder {
     let options = StrokeOptions {
-        line_width: pen.width,
+        line_width: pen.width * s,
         line_cap: match pen.cap {
             1 => LineCap::Round,
             2 => LineCap::Square,
@@ -548,10 +696,10 @@ fn stroke_path(pen: &Pen) -> PathBuilder {
         },
         ..StrokeOptions::default()
     };
-    let path = PathBuilder::stroke(px(pen.width)).with_style(PathStyle::Stroke(options));
+    let path = PathBuilder::stroke(px(pen.width * s)).with_style(PathStyle::Stroke(options));
     match &pen.dashes {
         Some(dashes) => {
-            let dashes: Vec<Pixels> = dashes.iter().map(|&d| px(d)).collect();
+            let dashes: Vec<Pixels> = dashes.iter().map(|&d| px(d * s)).collect();
             path.dash_array(&dashes)
         }
         None => path,

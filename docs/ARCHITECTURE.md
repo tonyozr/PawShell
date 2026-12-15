@@ -568,7 +568,10 @@ Own X server (started: proof of concept in `paw-xserver`)
       macOS (`CGWindowList`, Accessibility API to move windows,
       ScreenCaptureKit).
 
-Widgets (later)
+Widgets
+- [x] Widgets are X11 dockapps, shown on the desktop in tiles of ours
+      (first round, on our X server): see `docs/WIDGETS.md`. The
+      proposal below was the earlier idea.
 - Widgets are small views placed in the menu bar's status area or on the
   desktop. Proposal: each widget is a **WebAssembly component** (WIT
   interface: `render() -> tree`, `on-event`, timers, a narrow host API for

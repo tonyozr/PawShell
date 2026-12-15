@@ -56,6 +56,12 @@
         <RegistryValue Root="HKCU" Key="Software\PawShell\Installer" Name="Session"
           Type="integer" Value="1" KeyPath="yes" />
       </Component>
+      <Component Id="Widgets" Guid="{DB58166E-8760-480C-B19E-E4B6B2E2DAD0}">
+        <File Id="paw_widgets.exe" Source="$(SourceDir)\paw-widgets.exe" />
+        <File Id="paw_widgets.pdb" Source="$(SourceDir)\paw_widgets.pdb" />
+        <RegistryValue Root="HKCU" Key="Software\PawShell\Installer" Name="Widgets"
+          Type="integer" Value="1" KeyPath="yes" />
+      </Component>
     </ComponentGroup>
 
     <Feature Id="Main">
@@ -66,7 +72,7 @@
          moved aside, as `cargo xtask install` does: Windows cannot replace
          a running program. pawsession clears them at its next start. -->
     <CustomAction Id="MakeRoom" Directory="INSTALLFOLDER"
-      ExeCommand="[SystemFolder]cmd.exe /d /c &quot;for %f in (pawshell.exe pawsession.exe pawshell.pdb pawsession.pdb) do if exist %f move /y %f %f.old-%random%&quot;"
+      ExeCommand="[SystemFolder]cmd.exe /d /c &quot;for %f in (pawshell.exe pawsession.exe paw-widgets.exe pawshell.pdb pawsession.pdb paw_widgets.pdb) do if exist %f move /y %f %f.old-%random%&quot;"
       Execute="immediate" Return="ignore" />
 
     <!-- The session: made this user's shell; Explorer again on removal

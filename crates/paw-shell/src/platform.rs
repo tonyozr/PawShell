@@ -216,6 +216,13 @@ pub fn x11_app_entry(app: &AppId, exe: Option<&Path>) -> Option<PathBuf> {
 }
 
 pub fn pin_match(pin: &PinnedApp) -> PinMatch {
+    // A widget: no window is it.
+    if let Some(id) = &pin.widget {
+        return PinMatch {
+            app: AppId(format!("widget:{id}")),
+            exe_name: None,
+        };
+    }
     if let Some(id) = &pin.app_id {
         // Pinned from a window: the app its class stands for, as the
         // window's own id is found (pins made before that kept the class).

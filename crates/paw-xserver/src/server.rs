@@ -7,12 +7,15 @@
 //! know are ignored (or answered with BadImplementation when the client
 //! waits for a reply), so clients carry on instead of hanging.
 
+mod dockapp;
 mod glx;
 mod present;
 mod randr;
 mod sync;
 mod xinput;
 mod xkb;
+
+pub use dockapp::{DockApp, WidgetHints};
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
@@ -159,6 +162,10 @@ pub enum HostEvent {
     /// Something was drawn: repaint (sent once until the next `scene`).
     Damaged(u32),
     Title(u32),
+    /// A dockapp came up: show this window (its icon window) as a widget,
+    /// not as a window of its own. It goes with `Unmapped` or `Destroyed`
+    /// of the window or of its leader.
+    DockApp(u32),
     /// Give it the keyboard (it grabbed it, or asked for the focus).
     Focus(u32),
 }
@@ -464,6 +471,8 @@ struct State {
     fences: HashMap<u32, (u32, bool)>,
     /// Present: event id -> (window, client, event mask).
     present: HashMap<u32, (u32, u32, u32)>,
+    /// Dockapps: the window shown -> its leader.
+    dockapps: HashMap<u32, u32>,
 }
 
 impl State {
@@ -696,6 +705,8 @@ struct Conn {
     /// BIG-REQUESTS enabled: a zero length is followed by a 32-bit one.
     big: AtomicBool,
     close: Box<dyn Fn() + Send + Sync>,
+    /// Cut off by the host or KillClient: what else it sends is not read.
+    cut: AtomicBool,
 }
 
 pub(crate) struct Shared {
@@ -852,17 +863,22 @@ impl Shared {
         let (tx, rx) = async_channel::unbounded();
         *lock(&self.host) = Some(tx);
         // Windows already up.
-        let mapped: Vec<u32> = {
+        let mapped: Vec<HostEvent> = {
             let state = self.state();
             state
                 .windows
                 .iter()
                 .filter(|(_, w)| w.parent == ROOT && w.mapped)
                 .map(|(&id, _)| id)
+                .filter(|id| !state.dockapps.values().any(|l| l == id))
+                .map(|id| match state.dockapps.contains_key(&id) {
+                    true => HostEvent::DockApp(id),
+                    false => HostEvent::Mapped(id),
+                })
                 .collect()
         };
-        for id in mapped {
-            self.host(HostEvent::Mapped(id));
+        for event in mapped {
+            self.host(event);
         }
         rx
     }
@@ -901,6 +917,34 @@ impl Shared {
             resizable: !fixed,
             class: state.wm_class(id),
         })
+    }
+
+    /// A dockapp the host shows (by the window shown).
+    pub(crate) fn dockapp(&self, icon: u32) -> Option<dockapp::DockApp> {
+        dockapp::describe(&self.state(), icon)
+    }
+
+    /// Cuts off the client that owns a window: Xlib clients end on it.
+    /// False when there is no such window.
+    pub(crate) fn kill_client(&self, window: u32) -> bool {
+        let owner = self.state().windows.get(&window).map(|w| w.owner);
+        let Some(owner) = owner else {
+            return false;
+        };
+        self.cut_off(owner);
+        true
+    }
+
+    /// Cuts a client off: its connection is closed, and its windows go at
+    /// once (on Windows closing does not wake the thread reading from it;
+    /// the client hears of it when it reads, and ends).
+    fn cut_off(&self, client: u32) {
+        let conn = lock(&self.conns).get(&client).cloned();
+        if let Some(conn) = conn {
+            conn.cut.store(true, Ordering::Relaxed);
+            (conn.close)();
+            disconnect(self, client);
+        }
     }
 
     /// The pointer's shape over a top-level.
@@ -1130,10 +1174,7 @@ impl Shared {
             self.send(out);
             return false;
         }
-        let conn = lock(&self.conns).get(&owner).cloned();
-        if let Some(conn) = conn {
-            (conn.close)();
-        }
+        self.cut_off(owner);
         true
     }
 
@@ -1611,6 +1652,27 @@ fn structure_event(state: &State, window: u32, build: impl Fn(u32) -> [u8; 32], 
     }
 }
 
+/// MapNotify of a window mapped by the server (a dockapp's icon window).
+fn map_notify(state: &State, window: u32, out: &mut Outbox) {
+    let over = state.windows[&window].override_redirect;
+    structure_event(
+        state,
+        window,
+        |event| {
+            let mut e = Out::default();
+            e.u8(MAP_NOTIFY)
+                .u8(0)
+                .u16(0)
+                .u32(event)
+                .u32(window)
+                .u8(over as u8)
+                .zeros(19);
+            e.0.try_into().expect("32 bytes")
+        },
+        out,
+    );
+}
+
 fn configure_notify(state: &State, window: u32, out: &mut Outbox) {
     let w = &state.windows[&window];
     let (mut x, mut y, width, height, border, over) =
@@ -1825,6 +1887,7 @@ pub(crate) fn serve(
         seq: AtomicU32::new(0),
         big: AtomicBool::new(false),
         close,
+        cut: AtomicBool::new(false),
     });
     if !setup(&mut reader, &mut **lock(&conn.writer), shared, client)? {
         return Ok(());
@@ -1850,6 +1913,9 @@ fn requests(
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e),
+        }
+        if conn.cut.load(Ordering::Relaxed) {
+            return Ok(());
         }
         seq = seq.wrapping_add(1);
         conn.seq.store(seq as u32, Ordering::Relaxed);
@@ -1959,6 +2025,9 @@ fn disconnect(shared: &Shared, client: u32) {
             state.focus = None;
         }
         let tops: HashSet<u32> = state.windows.keys().copied().collect();
+        state
+            .dockapps
+            .retain(|icon, leader| tops.contains(icon) && tops.contains(leader));
         state.shapes.retain(|top, _| tops.contains(top));
         state.handles.retain(|top, _| tops.contains(top));
         if state
@@ -2553,6 +2622,12 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                 {
                     ctx.damaged = Some(top);
                 }
+                let State {
+                    dockapps, windows, ..
+                } = &mut *state;
+                dockapps.retain(|icon, leader| {
+                    windows.contains_key(icon) && windows.contains_key(leader)
+                });
             }
             for id in hosts {
                 shared.host(HostEvent::Destroyed(id));
@@ -2593,6 +2668,30 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                     );
                     if map {
                         expose_tree(&state, id, &mut ctx.out);
+                    }
+                    if top_level && map && !over {
+                        if let Some(icon) = dockapp::shown_window(&state, id) {
+                            // A dockapp: its icon window is shown (as a
+                            // widget), the leader never is.
+                            state.dockapps.insert(icon, id);
+                            if let Some(w) = state.windows.get_mut(&icon)
+                                && !w.mapped
+                            {
+                                w.mapped = true;
+                                map_notify(&state, icon, &mut ctx.out);
+                                expose_tree(&state, icon, &mut ctx.out);
+                            }
+                            drop(state);
+                            shared.host(HostEvent::DockApp(icon));
+                            return None;
+                        }
+                        if state.dockapps.contains_key(&id)
+                            || dockapp::leader_of_icon(&state, id).is_some()
+                        {
+                            // An icon window its client mapped itself: it
+                            // is shown when its leader is.
+                            return None;
+                        }
                     }
                     if top_level {
                         drop(state);
@@ -4015,6 +4114,35 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             Some(reply(seq, 3, b))
         }
         // GetModifierMapping: two keycodes per modifier.
+        // KillClient: the client owning the resource is cut off (0, all
+        // temporary clients: there are none).
+        113 => {
+            let id = r.u32();
+            if id == 0 {
+                return None;
+            }
+            let owner = {
+                let state = shared.state();
+                state
+                    .windows
+                    .get(&id)
+                    .map(|w| w.owner)
+                    .or_else(|| state.pixmaps.get(&id).map(|p| p.owner))
+                    .or_else(|| state.gcs.get(&id).map(|g| g.owner))
+            };
+            let base = (id >> 21) & 0xff;
+            let client = owner.or_else(|| {
+                lock(&shared.conns)
+                    .keys()
+                    .copied()
+                    .find(|c| c & 0xff == base)
+            });
+            match client {
+                Some(client) => shared.cut_off(client),
+                None => return ctx.error(BAD_VALUE, id, major, minor),
+            }
+            None
+        }
         119 => {
             let mut b = vec![0u8; 24];
             b.extend(keymap::modifier_keycodes());
@@ -4256,6 +4384,9 @@ fn generated_atoms(shared: &Shared, target: &Target) -> Vec<u32> {
             "_NET_WM_PID",
             "_NET_WM_STATE",
         ],
+        Target::Client(id) if dockapp::is_dockapp_window(&state, *id) => {
+            &["_NET_WM_WINDOW_TYPE", "_NET_WM_STATE", "_NET_WM_DESKTOP"]
+        }
         Target::Client(_) => &[],
     };
     names.iter().map(|n| state.atoms.intern(n)).collect()
@@ -4296,6 +4427,13 @@ fn property_of(shared: &Shared, target: &Target, window: u32, property: u32) -> 
                 "_NET_WM_PID",
                 "_NET_WM_STATE",
                 "_NET_WM_STATE_HIDDEN",
+                "_NET_WM_STATE_STICKY",
+                "_NET_WM_STATE_BELOW",
+                "_NET_WM_STATE_SKIP_TASKBAR",
+                "_NET_WM_STATE_SKIP_PAGER",
+                "_NET_WM_WINDOW_TYPE",
+                "_NET_WM_WINDOW_TYPE_DESKTOP",
+                "_NET_WM_DESKTOP",
             ]
             .iter()
             .map(|n| state.atoms.intern(n))
@@ -4340,6 +4478,28 @@ fn property_of(shared: &Shared, target: &Target, window: u32, property: u32) -> 
             Some((ATOM_STRING, 8, class))
         }
         (Target::Native(w), "_NET_WM_PID") => Some((ATOM_CARDINAL, 32, atoms(&[w.pid]))),
+        // A dockapp's windows are part of the desktop (a widget), whatever
+        // the client says: tools that manage windows leave them alone.
+        (Target::Client(id), "_NET_WM_WINDOW_TYPE" | "_NET_WM_STATE" | "_NET_WM_DESKTOP")
+            if dockapp::is_dockapp_window(&shared.state(), *id) =>
+        {
+            let mut state = shared.state();
+            Some(match name.as_str() {
+                "_NET_WM_WINDOW_TYPE" => {
+                    let desktop = state.atoms.intern("_NET_WM_WINDOW_TYPE_DESKTOP");
+                    (ATOM_ATOM, 32, atoms(&[desktop]))
+                }
+                "_NET_WM_STATE" => {
+                    let list: Vec<u32> = dockapp::WIDGET_STATE
+                        .iter()
+                        .map(|n| state.atoms.intern(n))
+                        .collect();
+                    (ATOM_ATOM, 32, atoms(&list))
+                }
+                // On every desktop.
+                _ => (ATOM_CARDINAL, 32, atoms(&[u32::MAX])),
+            })
+        }
         (Target::Native(w), "_NET_WM_STATE") => {
             let hidden = shared.state().atoms.intern("_NET_WM_STATE_HIDDEN");
             let list = if w.minimized {

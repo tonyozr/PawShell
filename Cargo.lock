@@ -3983,6 +3983,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "paw-widgets"
+version = "0.1.5"
+dependencies = [
+ "async-channel",
+ "jiff 0.2.46",
+ "paw-core",
+ "paw-xserver",
+ "windows 0.62.2",
+ "x11rb",
+]
+
+[[package]]
 name = "paw-win32"
 version = "0.1.5"
 dependencies = [

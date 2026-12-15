@@ -67,6 +67,11 @@ pub fn probe_difference(small: &paw_core::IconData, path: &std::path::Path) -> O
     Some(icon::difference(small, &big))
 }
 
+/// Ends a process at once (never this one).
+pub fn terminate_process(pid: u32) -> bool {
+    process::terminate(pid)
+}
+
 #[doc(hidden)]
 pub fn process_image_path(pid: u32) -> Option<std::path::PathBuf> {
     process::image_path(pid)

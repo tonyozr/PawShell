@@ -22,7 +22,9 @@ pub mod ui;
 /// The look told to clients: `paw-x11`'s, shared with PawShell's session.
 pub use paw_x11::xsettings;
 
-pub use server::{CursorShape, HostEvent, Layer, ModState, Pointer, TopLevel};
+pub use server::{
+    CursorShape, DockApp, HostEvent, Layer, ModState, Pointer, TopLevel, WidgetHints,
+};
 
 use std::io;
 use std::net::TcpListener;
@@ -88,6 +90,18 @@ impl Server {
     /// The host activated a top-level (or it lost that).
     pub fn activated(&self, id: u32, active: bool) {
         self.shared.activated(id, active);
+    }
+
+    /// A dockapp shown as a widget, by the window shown
+    /// (`HostEvent::DockApp`).
+    pub fn dockapp(&self, id: u32) -> Option<DockApp> {
+        self.shared.dockapp(id)
+    }
+
+    /// Cuts off the client owning a window, as `xkill` does: Xlib clients
+    /// end on it. False when there is no such window.
+    pub fn kill_client(&self, id: u32) -> bool {
+        self.shared.kill_client(id)
     }
 
     pub fn key(&self, id: u32, name: &str, press: bool, mods: ModState) {

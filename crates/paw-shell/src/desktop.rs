@@ -55,6 +55,8 @@ pub struct DesktopView {
     /// The frame last fitted to the display (physical px): the window
     /// follows its display's size (a resolution or scale change).
     frame: Option<(i32, i32, i32, i32)>,
+    /// This display's widgets, under the menu bar.
+    widgets: Option<Entity<crate::widgets::WidgetsView>>,
 }
 
 /// Exit code asking the session supervisor (pawsession) to start PawShell
@@ -75,6 +77,19 @@ impl DesktopView {
     /// The desktop is on the display `monitor` (platform id).
     pub fn on_monitor(mut self, monitor: String) -> Self {
         self.monitor = Some(monitor);
+        self
+    }
+
+    /// Shows its display's widgets (the main display's shows those whose
+    /// display is gone), when there are widgets (our X server runs).
+    pub fn with_widgets(mut self, primary: bool, cx: &mut Context<Self>) -> Self {
+        if let Some(widgets) = crate::widgets::widgets(cx) {
+            let (state, monitor) = (self.state.clone(), self.monitor.clone());
+            self.widgets =
+                Some(cx.new(|cx| {
+                    crate::widgets::WidgetsView::new(widgets, state, monitor, primary, cx)
+                }));
+        }
         self
     }
 
@@ -148,6 +163,7 @@ impl DesktopView {
             _keyboard_poll: keyboard_poll,
             monitor: None,
             frame: None,
+            widgets: None,
         };
         view.frame = view.display_frame(window, cx);
         // Every frame resampled before the first knead: none is drawn late.
@@ -570,6 +586,8 @@ const APP_SHOW_ALL: u64 = 4;
 /// The Desktop's own menu (no app active).
 const DESKTOP_HIDE_ALL: u64 = 20;
 const DESKTOP_BACKGROUND: u64 = 21;
+/// Add Widget: the catalog's widgets from here on.
+const DESKTOP_ADD_WIDGET: u64 = 40;
 /// Shown in bold when no app is active: the desktop is (the Finder's place
 /// on the Mac).
 const DESKTOP_NAME: &str = "Desktop";
@@ -686,12 +704,16 @@ impl AppMenus {
 
     /// The Desktop's own menu, last in the main menu of any app.
     fn desktop_menu(&self) -> Vec<MenuItem> {
-        vec![
+        let mut items = vec![
             MenuItem::command("Show All Windows", APP_SHOW_ALL),
             MenuItem::command("Hide All Windows", DESKTOP_HIDE_ALL),
             MenuItem::separator(),
             MenuItem::command("Change Desktop Background…", DESKTOP_BACKGROUND),
-        ]
+        ];
+        if let Some(add) = crate::widgets::add_menu(DESKTOP_ADD_WIDGET) {
+            items.push(add);
+        }
+        items
     }
 
     fn run_desktop(&self, command: u64, cx: &mut App) {
@@ -711,6 +733,9 @@ impl AppMenus {
                 s.minimize_windows(&all)
             }
             DESKTOP_BACKGROUND => platform::open_background_settings(),
+            n if n >= DESKTOP_ADD_WIDGET => {
+                crate::widgets::add_from_menu((n - DESKTOP_ADD_WIDGET) as usize, cx)
+            }
             _ => {}
         }
     }
@@ -781,12 +806,7 @@ impl AppMenus {
     /// list), hiding, quitting.
     fn app_menu(&self) -> Vec<MenuItem> {
         if self.active.is_none() {
-            return vec![
-                MenuItem::command("Show All Windows", APP_SHOW_ALL),
-                MenuItem::command("Hide All Windows", DESKTOP_HIDE_ALL),
-                MenuItem::separator(),
-                MenuItem::command("Change Desktop Background…", DESKTOP_BACKGROUND),
-            ];
+            return self.desktop_menu();
         }
         let name = &self.name;
         let mut items = Vec::new();
@@ -1521,6 +1541,7 @@ impl Render for DesktopView {
                 wallpaper_layer(state, self.monitor.as_deref(), window, cx),
                 |d, layer| d.child(layer),
             )
+            .when_some(self.widgets.clone(), |d, widgets| d.child(widgets))
             .child(bar)
     }
 }

@@ -31,6 +31,8 @@ pub enum Payload {
     App { name: String, target: PathBuf },
     /// An item of the dock.
     Dock(DockItem),
+    /// A widget (its id): out of the dock, or over it from the desktop.
+    Widget { id: String },
 }
 
 #[derive(Clone)]
@@ -155,6 +157,46 @@ pub fn start(payload: Payload, icon: Option<Arc<RenderImage>>, at: Point<Pixels>
     .detach();
 }
 
+/// Something dragged within a window of its own (a widget on the
+/// desktop) is at `at`: other windows (the dock) hear of it as of a drag,
+/// with no ghost (that window draws it).
+pub fn hover(payload: Payload, at: Point<Pixels>, cx: &mut App) {
+    let drags = drags(cx);
+    drags.update(cx, |d, cx| {
+        match d.current.as_mut() {
+            Some(drag) => {
+                if drag.at == at {
+                    return;
+                }
+                drag.at = at;
+            }
+            None => {
+                d.generation += 1;
+                d.current = Some(Drag {
+                    payload,
+                    icon: None,
+                    at,
+                    hint: None,
+                    over_target: false,
+                });
+                d.dropped = None;
+            }
+        }
+        cx.notify();
+    });
+}
+
+/// The drag ends with nothing taking it.
+pub fn cancel(cx: &mut App) {
+    let drags = drags(cx);
+    close_ghost(&drags, cx);
+    drags.update(cx, |d, cx| {
+        if d.current.take().is_some() {
+            cx.notify();
+        }
+    });
+}
+
 /// The pointer moved to `at` (screen coordinates).
 pub fn move_to(at: Point<Pixels>, cx: &mut App) {
     let drags = drags(cx);
@@ -258,6 +300,9 @@ fn move_ghost(drags: &Entity<Drags>, cx: &mut App) {
 
 struct GhostView {
     drags: Entity<Drags>,
+    /// A widget's live picture.
+    painter: paw_xserver::ui::Painter,
+    widget: Option<String>,
     /// Shown last (kept for the puff after the drag ended).
     shown: Option<(Option<Arc<RenderImage>>, Option<SharedString>)>,
     puff: Option<std::time::Instant>,
@@ -266,9 +311,15 @@ struct GhostView {
 impl GhostView {
     fn new(drags: Entity<Drags>, cx: &mut Context<Self>) -> Self {
         cx.observe(&drags, |_, _, cx| cx.notify()).detach();
+        // A widget carried keeps showing what it draws.
+        if let Some(widgets) = crate::widgets::widgets(cx) {
+            cx.observe(&widgets, |_, _, cx| cx.notify()).detach();
+        }
         GhostView {
             drags,
             shown: None,
+            painter: Default::default(),
+            widget: None,
             puff: None,
         }
     }
@@ -283,7 +334,22 @@ impl Render for GhostView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(drag) = &self.drags.read(cx).current {
             self.shown = Some((drag.icon.clone(), drag.hint.clone()));
+            if let Payload::Widget { id } = &drag.payload {
+                self.widget = Some(id.clone());
+            }
         }
+        // A widget: its live picture.
+        let widget = self.widget.clone().and_then(|id| {
+            let widgets = crate::widgets::widgets(cx)?;
+            let tile = crate::widgets::small_tile(
+                widgets.read(cx),
+                &id,
+                GHOST_ICON,
+                &mut self.painter,
+                window,
+            )?;
+            Some(tile.element)
+        });
         let (icon, hint) = self.shown.clone().unwrap_or((None, None));
         // Removed: it swells a little and fades, like a puff of smoke.
         let t = self
@@ -310,6 +376,7 @@ impl Render for GhostView {
                     .top(px(GHOST_CENTRE.1 - side / 2.))
                     .size(px(side))
                     .when_some(icon, |d, icon| d.child(img(icon).size_full()))
+                    .when_some(widget, |d, w| d.child(w))
                     .opacity(if hint.is_some() { 0.55 } else { 0.92 }),
             )
             .when_some(hint.filter(|_| t.is_none()), |d, hint| {
