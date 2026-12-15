@@ -82,7 +82,7 @@ pub enum ShellEvent {
 }
 
 /// An icon an application put in the status area (Win32 notification
-/// area; later StatusNotifierItem / XEmbed on Unix).
+/// area; StatusNotifierItem / XEmbed on Unix).
 #[derive(Clone, Debug)]
 pub struct TrayIcon {
     pub id: u64,
@@ -94,6 +94,9 @@ pub struct TrayIcon {
     pub app: String,
     pub tooltip: String,
     pub icon: Option<crate::IconData>,
+    /// How to start the app again (executable, then arguments), when the
+    /// host knows it. Used when the icon is moved into Control Center.
+    pub command: Option<Vec<String>>,
 }
 
 /// A notification, the same on every platform: the shell draws the banner.

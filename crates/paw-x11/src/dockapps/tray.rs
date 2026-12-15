@@ -190,6 +190,7 @@ pub fn start(display: Option<&str>, events: EventSender) -> anyhow::Result<()> {
                                 height: frame.height,
                                 bgra,
                             }),
+                            command: None,
                         })
                     }
                 };

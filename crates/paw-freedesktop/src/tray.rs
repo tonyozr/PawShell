@@ -340,6 +340,10 @@ impl Item {
             app,
             tooltip,
             icon,
+            // StatusNotifierItem has no reliable restart command; Control
+            // Center remembers one only when the user (or a first-run
+            // seed) supplied it.
+            command: None,
         }));
     }
 }

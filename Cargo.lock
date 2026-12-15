@@ -3973,6 +3973,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "paw-theme"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "env_logger",
+ "log",
+ "windows 0.62.2",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "paw-ui"
 version = "0.2.1"
 dependencies = [
