@@ -1087,6 +1087,15 @@ impl Render for DragPicture {
     }
 }
 
+/// On a dark desktop, dim a colour: lower its brightness and take almost
+/// all the colour out. Pulling it toward grey lifts the dark parts and
+/// looks washed out.
+fn darken(mut color: Hsla, fade: f32) -> Hsla {
+    color.l *= 1. - paw_xserver::ui::FADE_AMOUNT * fade;
+    color.s *= paw_xserver::ui::dark_saturation(fade);
+    color
+}
+
 /// A widget's plate (when it asks for none) and rim, light or dark.
 fn plates(dark: bool) -> (Hsla, Hsla) {
     if dark {
@@ -1252,8 +1261,9 @@ pub struct WidgetsView {
     dragged: Option<(u32, Rect)>,
     /// The menu open for a widget.
     menu: Option<menu::MenuHandle>,
-    /// Windows on the screen: the widgets fade (0 to 1) so as not to catch
-    /// the eye; with every window minimized they show fully.
+    /// Windows on the screen (0 to 1): widgets recede so as not to catch
+    /// the eye. A light theme washes them toward grey; a dark theme
+    /// darkens them. With every window minimized they show fully.
     windows_shown: bool,
     fade: f32,
     fade_at: Option<Instant>,
@@ -1548,7 +1558,7 @@ impl Render for WidgetsView {
         let area = widget_area(window, cx);
         let dark = is_dark(window);
         let (default_plate, rim) = plates(dark);
-        // Faded while windows are on the screen, eased.
+        // Receded while windows are on the screen, eased.
         let target = if self.windows_shown { 1. } else { 0. };
         let now = Instant::now();
         let step = self
@@ -1721,17 +1731,21 @@ impl Render for WidgetsView {
                         .w(px(s.look.tile.0))
                         .h(px(s.look.tile.1))
                         .rounded(px(r))
-                        .bg(default_plate)
+                        .bg(if dark {
+                            darken(default_plate, fade)
+                        } else {
+                            default_plate
+                        })
                         .border_1()
                         .border_color(rim)
-                        .opacity(0.8 * (1. - 0.5 * fade))
+                        .opacity(if dark { 0.8 } else { 0.8 * (1. - 0.5 * fade) })
                         .flex()
                         .flex_col()
                         .justify_center()
                         .items_center()
                         .gap_1()
                         .p_2()
-                        .text_color(ink)
+                        .text_color(if dark { darken(ink, fade) } else { ink })
                         .text_size(px(11.))
                         .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(name))
                         .child(
@@ -1773,11 +1787,16 @@ impl Render for WidgetsView {
             }
             let layers = server.scene(icon);
             let factor = (s.look.scale * device).round().max(1.) as u32;
+            let keep = if dark {
+                paw_xserver::ui::dark_saturation(fade)
+            } else {
+                1.
+            };
             let images = self
                 .painters
                 .entry(icon)
                 .or_default()
-                .prepare(&layers, factor, window);
+                .prepare_kept(&layers, factor, keep, window);
             let (look, argb, rect) = (s.look, s.argb, s.rect);
             let picture_size = size(
                 px(look.window.0 as f32 * look.scale),
@@ -1788,7 +1807,7 @@ impl Render for WidgetsView {
                 move |bounds: Bounds<Pixels>, (), window, cx| {
                     window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                         paw_xserver::ui::paint_faded(
-                            &layers, &images, argb, bounds, look.scale, fade, window, cx,
+                            &layers, &images, argb, bounds, look.scale, fade, dark, window, cx,
                         )
                     });
                 },
@@ -1909,10 +1928,10 @@ impl Render for WidgetsView {
                 source: window.window_handle().window_id(),
             };
             let tile = tile
-                .bg(s.plate)
+                .bg(if dark { darken(s.plate, fade) } else { s.plate })
                 .border_1()
                 .border_color(rim)
-                .opacity(1. - 0.5 * fade)
+                .opacity(if dark { 1. } else { 1. - 0.5 * fade })
                 .shadow(vec![BoxShadow {
                     color: hsla(0., 0., 0., if dark { 0.4 } else { 0.18 }),
                     offset: point(px(0.), px(3.)),

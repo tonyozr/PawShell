@@ -281,6 +281,9 @@ pub type Images = HashMap<u64, Arc<RenderImage>>;
 pub struct Painter {
     /// By bitmap id, at a whole enlargement.
     images: HashMap<(u64, u32), Arc<RenderImage>>,
+    /// The same pictures with less saturation, at `muted_keep`.
+    muted: HashMap<(u64, u32), Arc<RenderImage>>,
+    muted_keep: f32,
 }
 
 impl Painter {
@@ -288,7 +291,20 @@ impl Painter {
     /// `factor` times without smoothing (pixel art stays sharp); the ones
     /// no longer shown are let go.
     pub fn prepare(&mut self, layers: &[Layer], factor: u32, window: &mut Window) -> Images {
+        self.prepare_kept(layers, factor, 1., window)
+    }
+
+    /// As `prepare`. `keep` is how much saturation the pictures retain
+    /// (1: as drawn). Vector colours are toned separately, in `color`.
+    pub fn prepare_kept(
+        &mut self,
+        layers: &[Layer],
+        factor: u32,
+        keep: f32,
+        window: &mut Window,
+    ) -> Images {
         let factor = factor.clamp(1, 8);
+        let keep = (keep.clamp(0., 1.) * 20.).round() / 20.;
         let mut now = HashMap::new();
         for op in layers.iter().flat_map(|l| &l.ops) {
             self.textures(op, factor, &mut now);
@@ -296,10 +312,51 @@ impl Painter {
         for (_, old) in std::mem::replace(&mut self.images, now) {
             let _ = window.drop_image(old);
         }
-        self.images
+        if keep >= 1. {
+            for (_, old) in self.muted.drain() {
+                let _ = window.drop_image(old);
+            }
+            self.muted_keep = 1.;
+            return self
+                .images
+                .iter()
+                .map(|(&(id, _), t)| (id, t.clone()))
+                .collect();
+        }
+        let ready = self.muted_keep == keep
+            && self.muted.len() == self.images.len()
+            && self.images.keys().all(|k| self.muted.contains_key(k));
+        if !ready {
+            self.rebuild_muted(keep, window);
+        }
+        self.muted
             .iter()
             .map(|(&(id, _), t)| (id, t.clone()))
             .collect()
+    }
+
+    /// Pictures at `keep` of their saturation, luminance unchanged, so a
+    /// dark pixel stays dark.
+    fn rebuild_muted(&mut self, keep: f32, window: &mut Window) {
+        for (_, old) in self.muted.drain() {
+            let _ = window.drop_image(old);
+        }
+        self.muted_keep = keep;
+        let keys: Vec<_> = self.images.keys().copied().collect();
+        for key in keys {
+            let Some(texture) = self.images.get(&key) else {
+                continue;
+            };
+            let Some(bytes) = texture.as_bytes(0) else {
+                continue;
+            };
+            let size = texture.size(0);
+            let (w, h) = (size.width.0.max(0) as u32, size.height.0.max(0) as u32);
+            let bgra = less_color(bytes, keep);
+            let muted = image::RgbaImage::from_raw(w, h, bgra)
+                .map(|b| Arc::new(RenderImage::new(vec![image::Frame::new(b)])));
+            self.muted.insert(key, muted.unwrap_or_else(|| texture.clone()));
+        }
     }
 
     fn textures(&mut self, op: &Op, factor: u32, now: &mut HashMap<(u64, u32), Arc<RenderImage>>) {
@@ -327,6 +384,19 @@ impl Painter {
             _ => {}
         }
     }
+}
+
+/// BGRA pixels with `keep` of their saturation. Luminance stays, so
+/// black is still black.
+fn less_color(pixels: &[u8], keep: f32) -> Vec<u8> {
+    let mut out = pixels.to_vec();
+    for px in out.as_chunks_mut::<4>().0 {
+        let [b, g, r, a] = px.map(f32::from);
+        let gray = 0.299 * r + 0.587 * g + 0.114 * b;
+        let tone = |c: f32| (gray + (c - gray) * keep).round().clamp(0., 255.) as u8;
+        *px = [tone(b), tone(g), tone(r), a as u8];
+    }
+    out
 }
 
 /// 4-byte pixels enlarged `k` times, each pixel a k×k square.
@@ -465,6 +535,21 @@ fn cursor_style(shape: CursorShape) -> CursorStyle {
 thread_local! {
     /// While painting faded (`paint_faded`): how much, 0 to 1.
     static FADE: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) };
+    /// Dark theme: lower the brightness. Otherwise wash toward grey.
+    static DARKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How far a full fade pulls a colour (0 to 1). The shell dims a widget's
+/// plate by the same amount, so the frame and the picture recede together.
+pub const FADE_AMOUNT: f32 = 0.5;
+
+/// Saturation left at a full fade on a dark desktop: almost black and
+/// white. Dark parts stay dark; they are not lifted into grey.
+const DARK_SATURATION: f32 = 0.08;
+
+/// Fraction of a colour's saturation left at `fade` on a dark desktop.
+pub fn dark_saturation(fade: f32) -> f32 {
+    1. - (1. - DARK_SATURATION) * fade.clamp(0., 1.)
 }
 
 /// 0xAARRGGBB as a GPUI colour (faded, while painting faded).
@@ -472,15 +557,23 @@ fn color(pixel: u32) -> Hsla {
     let mut c: Hsla = rgba(pixel.rotate_left(8)).into();
     let fade = FADE.get();
     if fade > 0. {
-        // Barely coloured, and less contrast: there, not calling.
-        c.s *= 1. - 0.8 * fade;
-        c.l += (0.5 - c.l) * 0.3 * fade;
+        if DARKEN.get() {
+            // Darker, and almost without colour. Washing toward grey
+            // lifts the dark parts and reads as bleached.
+            c.s *= dark_saturation(fade);
+            c.l *= 1. - FADE_AMOUNT * fade;
+        } else {
+            // Barely coloured, and less contrast: there, not calling.
+            c.s *= 1. - 0.8 * fade;
+            c.l += (0.5 - c.l) * 0.3 * fade;
+        }
     }
     c
 }
 
-/// As `paint`, the colours faded by `fade` (0: as they are, 1: barely
-/// there): for what should not catch the eye.
+/// As `paint`, receded by `fade` (0: as they are, 1: fully), so a widget
+/// does not catch the eye while windows are open. `darken` lowers the
+/// brightness; otherwise the colours wash toward grey.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_faded(
     layers: &[Layer],
@@ -489,12 +582,15 @@ pub fn paint_faded(
     bounds: Bounds<Pixels>,
     scale: f32,
     fade: f32,
+    darken: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
     FADE.set(fade.clamp(0., 1.));
+    DARKEN.set(darken);
     paint(layers, images, argb, bounds, scale, window, cx);
     FADE.set(0.);
+    DARKEN.set(false);
 }
 
 /// Paints an X window's layers (from `Server::scene`) at `bounds`, each X
@@ -640,10 +736,16 @@ fn paint_op(
             if let Some(texture) = images.get(&bitmap.id) {
                 let b = rect(*x, *y, bitmap.width, bitmap.height);
                 let _ = window.paint_image(b, b, Corners::default(), texture.clone(), 0, false);
-                // Pictures fade under a grey veil.
+                // Pictures are pixels, so a veil does what `color` does for
+                // the rest: black darkens, grey washes out.
                 let fade = FADE.get();
                 if fade > 0. {
-                    window.paint_quad(gpui::fill(b, gpui::hsla(0., 0., 0.5, 0.55 * fade)));
+                    let veil = if DARKEN.get() {
+                        gpui::hsla(0., 0., 0., FADE_AMOUNT * fade)
+                    } else {
+                        gpui::hsla(0., 0., 0.5, 0.55 * fade)
+                    };
+                    window.paint_quad(gpui::fill(b, veil));
                 }
             }
         }

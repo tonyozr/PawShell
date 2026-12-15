@@ -116,11 +116,13 @@ Not yet: classic dockapps' needs (SHAPE, bitmaps).
   app's; the right button is always the shell's: the widget's menu, on
   the desktop as in the dock.
 - **Faded behind windows**: while any app window is on the screen (not
-  minimized), the desktop's widgets are half see-through and their
-  colours barely there (less saturation and contrast; pictures under a
-  grey veil); with every window minimized (Desktop ▸ Hide All Windows,
-  or by hand) they show fully again. The shell does it as it paints
-  them (`ui::paint_faded`): the widgets' programs know nothing of it.
+  minimized), the desktop's widgets recede; with every window minimized
+  (Desktop ▸ Hide All Windows, or by hand) they show fully again. On a
+  light theme they are half see-through, their colours barely there
+  (less saturation and contrast; pictures under a grey veil). On a dark
+  theme they stay solid, get darker, and go almost black and white, so
+  the dark parts are not lifted into grey. The shell does it as it paints them
+  (`ui::paint_faded`): the widgets' programs know nothing of it.
   Widgets in the dock stay as they are.
 - **Separate processes**: each widget is a program of its own (ours:
   `paw-widgets <name>`, one process each), an X client of the shell's
