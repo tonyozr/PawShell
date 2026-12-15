@@ -207,6 +207,24 @@ impl ShellState {
                     None => self.tray.push(item),
                 }
             }
+            #[cfg(unix)]
+            ShellEvent::TrayMenu {
+                id,
+                at: (x, y),
+                items,
+            } => {
+                cx.defer(move |cx| {
+                    use crate::menu::{self, Placement};
+                    menu::close_all(cx);
+                    menu::open(
+                        items,
+                        Placement::Below(gpui::point(gpui::px(x as f32), gpui::px(y as f32))),
+                        move |command, _| paw_freedesktop::tray::select(id, command),
+                        |_| {},
+                        cx,
+                    );
+                });
+            }
             ShellEvent::TrayRemoved(id) => self.tray.retain(|t| t.id != id),
             ShellEvent::Notification(notification) => {
                 // Opening windows is not for the middle of an entity update.

@@ -63,7 +63,15 @@ file, in `target/dist`; the *Installers* GitHub workflow builds each, and a
 
 PawShell runs as an X11 session next to a window manager (Openbox by
 default) and takes its look, background, icons and apps from the
-freedesktop/GNOME settings. On Linux (Fedora):
+freedesktop/GNOME settings.
+
+The menu bar and Control Center share a system tray. PawShell hosts
+StatusNotifierItem icons on the session bus and legacy XEmbed icons on
+the selected X11 screen (Composite, Damage and XFixes required). Right-click
+an icon for its menu. Each host starts only if its role is free. Set
+`PAWSHELL_COMPANION=1` to leave both roles to another desktop.
+
+On Linux (Fedora):
 
 ```sh
 sudo dnf install gcc gcc-c++ libxcb-devel libxkbcommon-devel libxkbcommon-x11-devel \

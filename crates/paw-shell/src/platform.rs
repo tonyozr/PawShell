@@ -697,10 +697,17 @@ pub fn retry_immersive() {
     }
 }
 
-pub fn tray_click(id: u64, kind: paw_core::TrayClick) {
+pub fn tray_click(id: u64, kind: paw_core::TrayClick, window: &gpui::Window) {
     #[cfg(windows)]
     paw_win32::tray::click(id, kind);
-    let _ = (id, kind);
+    #[cfg(unix)]
+    if let Ok(window) = u32::try_from(id) {
+        paw_x11::dockapps::tray::click(window, kind);
+    } else {
+        let at = window.bounds().origin + window.mouse_position();
+        paw_freedesktop::tray::click(id, kind, (f32::from(at.x) as i32, f32::from(at.y) as i32));
+    }
+    let _ = (id, kind, window);
 }
 
 /// Quits the app behind a tray icon (closes it, ends it if it stays).

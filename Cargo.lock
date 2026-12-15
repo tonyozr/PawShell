@@ -3919,6 +3919,7 @@ name = "paw-freedesktop"
 version = "0.1.5"
 dependencies = [
  "anyhow",
+ "async-channel",
  "dirs",
  "enumflags2",
  "image",

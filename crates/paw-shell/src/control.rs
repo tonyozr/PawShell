@@ -554,7 +554,7 @@ impl ControlCenter {
                 cx.notify();
             })),
             TileKind::Tray { id, .. } => tile
-                .on_click(move |event: &ClickEvent, _, _| {
+                .on_click(move |event: &ClickEvent, window, _| {
                     if event.is_right_click() {
                         return;
                     }
@@ -563,11 +563,11 @@ impl ControlCenter {
                     } else {
                         TrayClick::Primary
                     };
-                    platform::tray_click(id, kind);
+                    platform::tray_click(id, kind, window);
                 })
-                .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                .on_mouse_down(MouseButton::Right, move |_, window, cx| {
                     cx.stop_propagation();
-                    platform::tray_click(id, TrayClick::Secondary);
+                    platform::tray_click(id, TrayClick::Secondary, window);
                 }),
         };
         tile.into_any_element()

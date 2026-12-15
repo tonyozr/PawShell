@@ -1250,7 +1250,7 @@ impl Render for DesktopView {
                             None => div().size(px(16.)).into_any_element(),
                         })
                         // A click, not a press: a press may start a drag.
-                        .on_click(move |event: &ClickEvent, _, cx| {
+                        .on_click(move |event: &ClickEvent, window, cx| {
                             if event.is_right_click() {
                                 return;
                             }
@@ -1260,12 +1260,12 @@ impl Render for DesktopView {
                             } else {
                                 TrayClick::Primary
                             };
-                            platform::tray_click(id, kind);
+                            platform::tray_click(id, kind, window);
                         })
-                        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
                             cx.stop_propagation();
                             menu::close_all(cx);
-                            platform::tray_click(id, TrayClick::Secondary);
+                            platform::tray_click(id, TrayClick::Secondary, window);
                         });
                     (element, DragPreview::Image(item.icon.clone()))
                 }

@@ -214,6 +214,16 @@ fn main() {
             paw_win32::tray::start(events_tx.clone());
         }
     }
+    #[cfg(unix)]
+    if !platform::companion_mode() {
+        paw_freedesktop::tray::start(events_tx.clone());
+        if backends.x11.is_some()
+            && let Err(err) =
+                paw_x11::dockapps::tray::start(config.x11.display.as_deref(), events_tx.clone())
+        {
+            log::info!("XEmbed tray unavailable: {err}");
+        }
+    }
     platform::watch_appearance(events_tx.clone());
     // Without the platform's shell nobody shows its notifications: we do.
     // PAWSHELL_DEMO_TOASTS shows them next to Explorer too (development).
