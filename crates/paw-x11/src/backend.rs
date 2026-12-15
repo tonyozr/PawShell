@@ -65,11 +65,15 @@ struct Shared {
     /// after (Qt's `WM_STATE`); described, it would come back into the
     /// dock, and its end, reparented under the frame, is not seen here.
     listed: std::sync::Mutex<HashSet<Window>>,
-    /// Of those, the ones the shell was told of (its dock's): a menu
-    /// registered tells it again only about these. Qt registers menus for
-    /// windows it never shows too (with no class: an empty icon that
-    /// stayed).
-    shown: std::sync::Mutex<HashSet<Window>>,
+    /// Of those, the ones the shell was told of (its dock's), as told: a
+    /// menu registered or changed tells it again only about these, and
+    /// only as the event thread last described them. Qt registers menus
+    /// for windows it never shows, and unregisters them as its windows
+    /// close: described then, a window would come into the dock (with no
+    /// class when already gone: an empty icon that stayed). The event
+    /// thread tells the shell of a window while holding this, so the
+    /// shell never hears of one after it heard it closed.
+    shown: std::sync::Mutex<HashMap<Window, WindowInfo>>,
 }
 
 /// Commands for X11 windows. Cheap to clone; shares the connection with the
@@ -133,9 +137,9 @@ pub fn start(
         let s = shared.clone();
         let events = events.clone();
         menus.watch(Box::new(move |xid| {
-            let shown = s.shown.lock().is_ok_and(|l| l.contains(&xid));
-            if shown && let Some(info) = describe(&s, xid) {
-                let _ = events.try_send(ShellEvent::WindowUpserted(info));
+            let Ok(shown) = s.shown.lock() else { return };
+            if let Some(info) = shown.get(&xid) {
+                let _ = events.try_send(ShellEvent::WindowUpserted(info.clone()));
             }
         }));
     }
@@ -301,9 +305,8 @@ impl Tracker {
             Some(info) => {
                 if self.windows.get(&w) != Some(&info) {
                     self.windows.insert(w, info.clone());
-                    if let Ok(mut shown) = self.shared.shown.lock() {
-                        shown.insert(w);
-                    }
+                    let mut shown = self.shared.shown.lock().unwrap_or_else(|e| e.into_inner());
+                    shown.insert(w, info.clone());
                     self.send(ShellEvent::WindowUpserted(info));
                 }
             }
@@ -313,9 +316,9 @@ impl Tracker {
 
     fn remove(&mut self, w: Window) {
         if self.windows.remove(&w).is_some() {
-            if let Ok(mut shown) = self.shared.shown.lock() {
-                shown.remove(&w);
-            }
+            let shared = self.shared.clone();
+            let mut shown = shared.shown.lock().unwrap_or_else(|e| e.into_inner());
+            shown.remove(&w);
             if self.active == Some(w) {
                 self.active = None;
                 self.send(ShellEvent::ActiveChanged {
@@ -389,6 +392,9 @@ impl Tracker {
 
 fn describe(s: &Shared, w: Window) -> Option<WindowInfo> {
     let a = &s.atoms;
+    // Gone already (closed while we looked): no window, not one with no
+    // class, name or type, which every read of a gone window gives.
+    s.conn.get_window_attributes(w).ok()?.reply().ok()?;
     let types = get_atoms(&s.conn, w, a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM.into());
     if types.iter().any(|&t| is_ignored_type(a, t)) {
         return None;
