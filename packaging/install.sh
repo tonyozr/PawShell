@@ -50,73 +50,12 @@ if [ "$os" = Linux ]; then
     esac
 fi
 
-# How root is had, chosen once: a way that asks for nothing when there is
-# one (sudo or doas allowed without a password), else the system's usual:
-# su for the wheel group on the BSDs, where it is always there and sudo
-# and doas are not (root may have no password there:
-# then it asks nothing either), sudo on Linux. PAWSHELL_ROOT names one.
-root_tool() {
-    if [ -n "${PAWSHELL_ROOT:-}" ]; then
-        echo "$PAWSHELL_ROOT"
-        return
-    fi
-    for t in sudo doas; do
-        if command -v $t >/dev/null 2>&1 && $t -n true 2>/dev/null; then
-            echo $t
-            return
-        fi
-    done
-    candidates="sudo doas su"
-    if [ "$os" != Linux ] && id -Gn | tr ' ' '\n' | grep -qx wheel; then
-        candidates="su sudo doas"
-    fi
-    for t in $candidates; do
-        if command -v $t >/dev/null 2>&1; then
-            echo $t
-            return
-        fi
-    done
-    echo su
-}
-
-# Root for what the user cannot write, the way root_tool says.
-as_root() {
-    if [ "$(id -u)" = 0 ]; then
-        "$@"
-    elif [ "${tool:=$(root_tool)}" = sudo ]; then
-        sudo "$@"
-    elif [ "$tool" = doas ]; then
-        doas "$@"
-    else
-        # One command line for su, each word quoted.
-        line=
-        for word in "$@"; do
-            line="$line '$(printf '%s' "$word" | sed "s/'/'\\\\''/g")'"
-        done
-        su root -c "$line"
-    fi
-}
-
-# Runs a command as root when `path` (or the folder it would go in, or
-# that folder's parent...) is not writable by the user.
-for_path() {
-    dir=$1
-    shift
-    while [ ! -e "$dir" ]; do
-        dir=$(dirname "$dir")
-    done
-    if [ -w "$dir" ]; then
-        "$@"
-    else
-        as_root "$@"
-    fi
-}
-
-# put MODE SOURCE TARGET: one file, with the folders to it.
+# put MODE SOURCE TARGET: one file, with the folders to it. Run by whoever
+# may write there: the user, or this script again as root (below).
 put() {
     target="$DESTDIR$3"
-    for_path "$target" install -d "$(dirname "$target")"
-    for_path "$target" install -m "$1" "$2" "$target"
+    install -d "$(dirname "$target")"
+    install -m "$1" "$2" "$target"
 }
 
 # gone TARGET...: removes files or folders.
@@ -124,7 +63,7 @@ gone() {
     for target in "$@"; do
         target="$DESTDIR$target"
         [ -e "$target" ] || continue
-        for_path "$target" rm -rf "$target"
+        rm -rf "$target"
     done
 }
 
@@ -151,9 +90,10 @@ if [ "$action" = install ] && [ -z "$prebuilt" ]; then
     cargo build --release -p paw-shell
 fi
 
-# Whether any place written to is not the user's to write.
+# The folders written to, and whether any is not the user's to write.
 needs_root() {
-    for place in "$DESTDIR$PREFIX/bin" "$DESTDIR$PREFIX/share" "$DESTDIR$SESSIONS" \
+    for place in "$DESTDIR$PREFIX/bin" "$DESTDIR$share" \
+        "$DESTDIR$PREFIX/share/xdg-desktop-portal" "$DESTDIR$SESSIONS" \
         ${units:+"$DESTDIR$units"}; do
         while [ ! -e "$place" ]; do
             place=$(dirname "$place")
@@ -163,25 +103,81 @@ needs_root() {
     return 1
 }
 
-# Root asked for once, for the whole of it: this script again, as root,
-# with what it was given (su for every file otherwise).
+# Runs a command as root through `tool`: sudo, doas or su.
+as_root() {
+    tool=$1
+    shift
+    case "$tool" in
+        sudo | doas) "$tool" "$@" ;;
+        *)
+            # One command line for su, each word quoted.
+            line=
+            for word in "$@"; do
+                line="$line '$(printf '%s' "$word" | sed "s/'/'\\\\''/g")'"
+            done
+            su root -c "$line"
+            ;;
+    esac
+}
+
+# Whether `tool` gives root asking for nothing: sudo and doas told not to
+# ask (-n), su given an empty input (its password is read from there:
+# refused at once when root has one).
+silent_root() {
+    command -v "$1" >/dev/null 2>&1 || return 1
+    case "$1" in
+        sudo | doas) "$1" -n true 2>/dev/null ;;
+        *) su root -c true </dev/null >/dev/null 2>&1 ;;
+    esac
+}
+
+# Root, had once for the whole of it: this script again, as root, with
+# what it was given. The same on every system: first a way that needs no
+# password (sudo or doas allowed without one, su when root has none);
+# else each one installed in turn, sudo, doas, su, each asking for its
+# password the way it does. One that does not let us in is followed by the
+# next; one that does and then fails is not tried again with another.
+# PAWSHELL_ROOT names the one to use.
 if [ "$(id -u)" != 0 ] && needs_root; then
-    # Said once: sudo, doas or su ask for a password themselves when they
-    # want one.
-    tool=$(root_tool)
-    if [ "$action" = install ]; then
-        echo "PawShell goes to $PREFIX and $SESSIONS: installing as root ($tool)."
-    else
-        echo "Removing PawShell from $PREFIX and $SESSIONS as root ($tool)."
+    tools=${PAWSHELL_ROOT:-}
+    if [ -z "$tools" ]; then
+        for tool in sudo doas su; do
+            if silent_root "$tool"; then
+                tools=$tool
+                break
+            fi
+        done
     fi
-    if as_root env PREFIX="$PREFIX" DESTDIR="$DESTDIR" SESSIONS="$SESSIONS" \
-        ${UNITS:+UNITS="$UNITS"} HOME="$HOME" \
-        sh "$PWD/packaging/install.sh" --prebuilt "$@"; then
-        exit 0
+    if [ -z "$tools" ]; then
+        for tool in sudo doas su; do
+            command -v "$tool" >/dev/null 2>&1 && tools="$tools $tool"
+        done
     fi
-    echo "PawShell was not ${action}ed: root was refused, or the ${action} failed." >&2
+    # The root run leaves a mark here as it starts: without it, root was
+    # not had.
+    mark=$(mktemp -d)
+    trap 'rm -rf "$mark"' EXIT
+    for tool in $tools; do
+        if [ "$action" = install ]; then
+            echo "PawShell goes to $PREFIX and $SESSIONS: installing as root ($tool)."
+        else
+            echo "Removing PawShell from $PREFIX and $SESSIONS as root ($tool)."
+        fi
+        if as_root "$tool" env PREFIX="$PREFIX" DESTDIR="$DESTDIR" SESSIONS="$SESSIONS" \
+            ${UNITS:+UNITS="$UNITS"} HOME="$HOME" PAWSHELL_STARTED="$mark/started" \
+            sh "$PWD/packaging/install.sh" --prebuilt "$@"; then
+            exit 0
+        fi
+        if [ -e "$mark/started" ]; then
+            echo "PawShell was not ${action}ed: the ${action} failed." >&2
+            exit 1
+        fi
+        echo "$tool did not give root." >&2
+    done
+    echo "PawShell was not ${action}ed: no way to root (sudo, doas, su) let us in." >&2
     exit 1
 fi
+[ -n "${PAWSHELL_STARTED:-}" ] && : >"$PAWSHELL_STARTED"
 
 case "$action" in
     uninstall)
