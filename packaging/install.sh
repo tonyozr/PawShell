@@ -50,13 +50,42 @@ if [ "$os" = Linux ]; then
     esac
 fi
 
-# Root for what the user cannot write: sudo, doas (the BSDs' usual), or su.
+# How root is had, chosen once: a way that asks for nothing when there is
+# one (sudo or doas allowed without a password), else the system's usual:
+# su for the wheel group on the BSDs, where it is always there and sudo
+# and doas are not (root may have no password there:
+# then it asks nothing either), sudo on Linux. PAWSHELL_ROOT names one.
+root_tool() {
+    if [ -n "${PAWSHELL_ROOT:-}" ]; then
+        echo "$PAWSHELL_ROOT"
+        return
+    fi
+    for t in sudo doas; do
+        if command -v $t >/dev/null 2>&1 && $t -n true 2>/dev/null; then
+            echo $t
+            return
+        fi
+    done
+    candidates="sudo doas su"
+    if [ "$os" != Linux ] && id -Gn | tr ' ' '\n' | grep -qx wheel; then
+        candidates="su sudo doas"
+    fi
+    for t in $candidates; do
+        if command -v $t >/dev/null 2>&1; then
+            echo $t
+            return
+        fi
+    done
+    echo su
+}
+
+# Root for what the user cannot write, the way root_tool says.
 as_root() {
     if [ "$(id -u)" = 0 ]; then
         "$@"
-    elif command -v sudo >/dev/null 2>&1; then
+    elif [ "${tool:=$(root_tool)}" = sudo ]; then
         sudo "$@"
-    elif command -v doas >/dev/null 2>&1; then
+    elif [ "$tool" = doas ]; then
         doas "$@"
     else
         # One command line for su, each word quoted.
@@ -64,7 +93,6 @@ as_root() {
         for word in "$@"; do
             line="$line '$(printf '%s' "$word" | sed "s/'/'\\\\''/g")'"
         done
-        echo "su: root's password, once for all of it." >&2
         su root -c "$line"
     fi
 }
@@ -136,9 +164,16 @@ needs_root() {
 }
 
 # Root asked for once, for the whole of it: this script again, as root,
-# with what it was given (a password per file otherwise, with su).
+# with what it was given (su for every file otherwise).
 if [ "$(id -u)" != 0 ] && needs_root; then
-    echo "PawShell goes to $PREFIX and $SESSIONS: that needs root."
+    # Said once: sudo, doas or su ask for a password themselves when they
+    # want one.
+    tool=$(root_tool)
+    if [ "$action" = install ]; then
+        echo "PawShell goes to $PREFIX and $SESSIONS: installing as root ($tool)."
+    else
+        echo "Removing PawShell from $PREFIX and $SESSIONS as root ($tool)."
+    fi
     if as_root env PREFIX="$PREFIX" DESTDIR="$DESTDIR" SESSIONS="$SESSIONS" \
         ${UNITS:+UNITS="$UNITS"} HOME="$HOME" \
         sh "$PWD/packaging/install.sh" --prebuilt "$@"; then
