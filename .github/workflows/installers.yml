@@ -16,7 +16,17 @@ permissions:
   contents: read
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        if: github.ref_type == 'tag'
+      - name: Check release tag, workspace members and lockfile
+        if: github.ref_type == 'tag'
+        run: python3 .github/scripts/check-release-version.py "$GITHUB_REF_NAME"
+
   windows:
+    needs: version
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -64,6 +74,7 @@ jobs:
           path: target/dist/*.msi
 
   linux:
+    needs: version
     # The oldest supported runner: the binary runs on systems with this
     # glibc or newer.
     runs-on: ubuntu-22.04
@@ -101,6 +112,7 @@ jobs:
           path: target/dist/*.run
 
   freebsd:
+    needs: version
     # GitHub has no FreeBSD runners: a FreeBSD VM on a Linux one. The
     # oldest supported 15.x: the package repository is built there (its
     # packages need that libc), and so the package runs on it and later.
@@ -135,19 +147,40 @@ jobs:
           path: target/dist/*.pkg
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [windows, linux, freebsd]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: dist
-          merge-multiple: true
-      - name: Release
+      - name: Select all three final installers
+        id: installers
+        shell: bash
+        run: |
+          prefix="PawShell-${GITHUB_REF_NAME#v}"
+          files=("dist/windows-msi/$prefix-windows-x86_64.msi"
+                 "dist/linux-run/$prefix-linux-x86_64.run"
+                 "dist/freebsd-pkg/$prefix-freebsd15-x86_64.pkg")
+          for file in "${files[@]}"; do
+            [[ -f "$file" && -s "$file" ]] || { echo "Missing or empty installer: $file" >&2; exit 1; }
+          done
+          printf '%s\n' 'paths<<EOF' "${files[@]}" EOF >> "$GITHUB_OUTPUT"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ steps.installers.outputs.paths }}
+      - name: Publish verified installers
         env:
           GH_TOKEN: ${{ github.token }}
+          INSTALLERS: ${{ steps.installers.outputs.paths }}
+        shell: bash
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
-            --title "PawShell $GITHUB_REF_NAME" --generate-notes
+          mapfile -t files <<< "$INSTALLERS"
+          python3 .github/scripts/publish-installers.py "${files[@]}"
