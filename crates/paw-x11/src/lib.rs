@@ -11,6 +11,9 @@
 pub mod appmenu;
 mod atoms;
 mod backend;
+pub mod dockapp;
+#[cfg(unix)]
+pub mod dockapps;
 pub mod input;
 pub mod roles;
 pub mod xsettings;

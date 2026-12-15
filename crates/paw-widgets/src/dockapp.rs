@@ -298,15 +298,55 @@ impl DockApp {
         Ok(())
     }
 
-    /// A core font by pixel size (the server picks the face it has).
+    /// A core font by pixel size (the server picks the face it has). Our
+    /// server has every size; Xorg's Helvetica is bitmaps of a few sizes:
+    /// then the nearest it has, not larger if it can, else `fixed`.
     pub fn font(&self, bold: bool, pixels: u16) -> Result<u32> {
+        let weight = if bold { "bold" } else { "medium" };
+        let pixels = pixels.max(6);
+        let pattern =
+            |size: &str| format!("-*-helvetica-{weight}-r-normal--{size}-*-*-*-*-*-iso8859-1");
         let font = self.conn.generate_id()?;
-        let name = format!(
-            "-*-helvetica-{}-r-normal--{}-*-*-*-*-*-iso8859-1",
-            if bold { "bold" } else { "medium" },
-            pixels.max(6)
-        );
-        self.conn.open_font(font, name.as_bytes())?;
+        if self
+            .conn
+            .open_font(font, pattern(&pixels.to_string()).as_bytes())?
+            .check()
+            .is_ok()
+        {
+            return Ok(font);
+        }
+        // XLFD: "-foundry-family-weight-slant-width-style-pixels-...".
+        let sizes: Vec<u16> = self
+            .conn
+            .list_fonts(400, pattern("*").as_bytes())?
+            .reply()?
+            .names
+            .iter()
+            .filter_map(|n| {
+                String::from_utf8_lossy(&n.name)
+                    .split('-')
+                    .nth(7)?
+                    .parse()
+                    .ok()
+            })
+            .filter(|&s| s > 0)
+            .collect();
+        let nearest = sizes
+            .iter()
+            .copied()
+            .filter(|&s| s <= pixels)
+            .max()
+            .or_else(|| sizes.iter().copied().min());
+        if let Some(size) = nearest
+            && self
+                .conn
+                .open_font(font, pattern(&size.to_string()).as_bytes())?
+                .check()
+                .is_ok()
+        {
+            return Ok(font);
+        }
+        self.conn.open_font(font, b"fixed")?.check()?;
         Ok(font)
     }
 

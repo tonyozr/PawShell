@@ -227,9 +227,11 @@ pub struct DockView {
     pin_centres: Vec<f32>,
     /// Widgets' pictures, by widget id.
     widget_painters: HashMap<String, paw_xserver::ui::Painter>,
-    /// A widget given a button press (it takes clicks): it gets the
+    /// A left press on a widget that takes clicks: held back where it was
+    /// (a click for it if let go without a drag; dragged, it never hears
+    /// of it), or, Alt held, given to it as it is (`None`): it gets the
     /// release too.
-    widget_press: Option<String>,
+    widget_press: Option<(String, Option<(i32, i32)>)>,
     /// Redrawn when the widgets change (once they exist).
     widgets_seen: Option<gpui::Subscription>,
     /// A full-screen app is in front on the dock's screen: it slides away.
@@ -525,6 +527,10 @@ impl DockView {
             return;
         };
         self.dragged = true;
+        // Picked up: a held press is nobody's.
+        if matches!(self.widget_press, Some((_, Some(_)))) {
+            self.widget_press = None;
+        }
         self.press_origin = None;
         self.pressed = None;
         self.press.go(key, 0., RELEASE);
@@ -1378,15 +1384,17 @@ impl DockView {
                 el.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                        // Its own clicks (Alt held: picked up instead).
-                        if takes
-                            && !event.modifiers.alt
-                            && let Some((x, y)) = inside(event.position)
-                            && let Some(w) = crate::widgets::widgets(cx)
-                        {
-                            w.read(cx).pointer(&press_id, Pointer::Press(1), x, y, 0);
-                            this.widget_press = Some(press_id.clone());
-                            return;
+                        // Its own clicks: held back, a click if not
+                        // dragged; Alt held, the press is its own as it is.
+                        if takes && let Some((x, y)) = inside(event.position) {
+                            if event.modifiers.alt {
+                                if let Some(w) = crate::widgets::widgets(cx) {
+                                    w.read(cx).pointer(&press_id, Pointer::Press(1), x, y, 0);
+                                }
+                                this.widget_press = Some((press_id.clone(), None));
+                                return;
+                            }
+                            this.widget_press = Some((press_id.clone(), Some((x, y))));
                         }
                         let p = event.position;
                         this.press_down(down.clone(), (f32::from(p.x), f32::from(p.y)), cx)
@@ -1445,14 +1453,29 @@ impl DockView {
     }
 
     /// The button let go after it was pressed on a widget that takes
-    /// clicks: the widget gets the release.
+    /// clicks: a held press becomes a click (let go on it), one given as
+    /// it was gets its release.
     fn widget_release(&mut self, id: &str, at: Option<(i32, i32)>, cx: &mut Context<Self>) {
-        if self.widget_press.as_deref() != Some(id) {
+        let Some((pressed, held)) = self.widget_press.take() else {
+            return;
+        };
+        if pressed != id {
+            self.widget_press = Some((pressed, held));
             return;
         }
-        self.widget_press = None;
-        if let (Some(w), Some((x, y))) = (crate::widgets::widgets(cx), at) {
-            w.read(cx).pointer(id, Pointer::Release(1), x, y, 0);
+        let Some(w) = crate::widgets::widgets(cx) else {
+            return;
+        };
+        match (held, at) {
+            (Some((px, py)), Some((x, y))) => {
+                w.read(cx).pointer(id, Pointer::Press(1), px, py, 0);
+                w.read(cx).pointer(id, Pointer::Release(1), x, y, 0);
+            }
+            (Some(_), None) => {}
+            (None, at) => {
+                let (x, y) = at.unwrap_or((-1, -1));
+                w.read(cx).pointer(id, Pointer::Release(1), x, y, 0);
+            }
         }
     }
 }

@@ -24,9 +24,9 @@ clicked (ours: `paw-widgets hello`).
 
 As Control Center tiles stand for tray icons, widgets stand for dockapps.
 
-Status: first round on our X server (Windows), see *Implemented*. Not
-yet: the dock, Unix with another X server, classic dockapps' needs
-(SHAPE, bitmaps), restarts after crashes.
+Status: on our X server (Windows) and, on Unix, on the X server the
+shell runs on (Xorg, next to its window manager), see *Implemented*.
+Not yet: classic dockapps' needs (SHAPE, bitmaps).
 
 ## Implemented
 
@@ -44,6 +44,38 @@ yet: the dock, Unix with another X server, classic dockapps' needs
   scene at any scale (lines, shapes and text at the new size), `Painter`
   keeps the textures, images enlarged whole times without smoothing.
   `ui::attach` hands dockapps to the shell (`DockAppEvent`).
+- **What a dockapp is** (`paw-x11/src/dockapp.rs`): `DockApp`, which
+  leader is one and which window it shows, `_PAW_WIDGET`; shared by our
+  server and the Xorg host.
+- **On Unix, another X server** (`paw-x11/src/dockapps.rs`,
+  `DockHost`): with an X display there already the shell starts no
+  server of its own; it takes the display's dockapps from its window
+  manager. Not being the window manager, it never sees the map request:
+  Openbox puts the icon window in its dock, Fluxbox in its slit, others
+  leave it. A leader whose properties have settled (250 ms: ours set
+  `WM_HINTS` before `WM_CLASS`) is taken: its icon window goes into a
+  holder of ours, an override-redirect window at (-20000, -20000) with
+  its visual (a 32-bit one keeps its alpha), and is itself made
+  override-redirect and put in the save-set. A dock that loses it lets
+  it go (Openbox puts it back on the root); it is taken again from
+  there, at most 8 times. The leader is moved there too (Openbox leaves
+  it mapped at 0,0; one a window manager framed is unmapped). When the
+  shell ends, the save-set gives the icon window back to the root,
+  mapped there, out of sight and unframed, and the next start takes it
+  again: the dockapps found at start are known before the shell looks
+  what to start, so none is started twice. The picture: the holder is
+  redirected (Composite), read with `NameWindowPixmap` and `GetImage`
+  when Damage says it changed. Input: sent events (ButtonPress/Release,
+  MotionNotify, Enter/Leave) to the window under the pointer that
+  listens, a press's window keeping the release (as an implicit grab).
+  Sizes: ConfigureWindow on the icon window. Trash: `KillClient`.
+  Openbox's dock takes no room (`noStrut` in PawShell's `rc.xml`, also
+  put into older copies by `pawshell --openbox`): while the first
+  widgets start it holds them for a moment, and its strut moved the
+  desktop, placed then, aside. GPUI paints a drag in every window that
+  draws meanwhile: a widget's is drawn only on its own desktop (the dock
+  showed a piece of it). Needs Composite, Damage and XFixes. Not done: apps that read the
+  pointer themselves (`XQueryPointer`) see the real one.
 - **Model** (`paw-core/src/widgets.rs`): the widgets kept, as
   `[[widget]]` in `config.toml` (earlier versions' `widgets.toml` is
   taken over once), the layout of rails and free places, where a dropped
@@ -76,7 +108,12 @@ yet: the dock, Unix with another X server, classic dockapps' needs
   dock's Trash: forgotten, cut off, its process ended (ours, or by
   `_NET_WM_PID` when `WM_CLIENT_MACHINE` is this machine). Right click:
   sizes, Open at Login, Remove Widget. Clicks on the picture go to the
-  app when it takes them; Alt+drag or the frame moves it then.
+  app when it takes them (many do without using them: `wmgeneral`
+  listens for buttons in every app), and dragging it still moves the
+  widget: a left press is held back, given to the app as a click when
+  let go without a drag, never if dragged. Alt held, the press is the
+  app's as it is (sliders, drags inside it). Middle and right buttons
+  are the app's (the menu then from the frame).
 - **Faded behind windows**: while any app window is on the screen (not
   minimized), the desktop's widgets are half see-through and their
   colours barely there (less saturation and contrast; pictures under a
@@ -108,7 +145,8 @@ yet: the dock, Unix with another X server, classic dockapps' needs
   draws the live widget; over a desktop its outline shows where it
   lands (rail or free), over the Trash it is removed. Menus: Move to
   Dock on the desktop, Move to Desktop in the dock. Clicks go to
-  widgets that take them (Alt+drag picks them up); a widget not running
+  widgets that take them, as on the desktop (dragged, it is picked up;
+  Alt held, the press is its own); a widget not running
   shows its initial, a click starts it.
 - **First run** (no `widgets.toml`): Clock and Calendar on the left rail.
 - **Adding**: desktop menu → Add Widget ▸ (ours, then More Dockapps…),
@@ -130,7 +168,8 @@ yet: the dock, Unix with another X server, classic dockapps' needs
   Maker's dock or Fluxbox's slit. Modern, see-through, any of their
   sizes: `clock` (dial, 2×2, 1×1, 3×3), `calendar` (the month, today in
   red, white plate; 2×2, 3×3), `system` (CPU and memory rings, dark
-  plate; 2×2, 2×1, 4×2). Old-school, 64×64 pictures through `PutImage`
+  plate; 2×2, 2×1, 4×2). Text in core fonts (Helvetica): on Xorg
+  only bitmaps of a few sizes, so the nearest one it has, else `fixed`. Old-school, 64×64 pictures through `PutImage`
   (grey face, sunken wells, LCD digits, a 3×5 pixel font): `lcdclock`
   (time, day, month and year), `load` (CPU history graph, memory bar).
   Hidden: `hello` (`hello.c` from the spec: takes clicks). CPU and
@@ -174,7 +213,9 @@ yet: the dock, Unix with another X server, classic dockapps' needs
   already antialiased; on other X servers they are not, so our example
   widgets render themselves (tiny-skia / cairo) at the real device size.
 - **Platforms**: Windows and Unix both in the first round; tested on
-  Windows first, then Unix.
+  Windows first, then Unix. On Unix with an X display (the PawShell
+  session: Xorg and Openbox) the dockapps are the display's, taken from
+  the window manager's dock, not clients of a server of ours.
 
 ## Reference look (macOS screenshots, 2026-12-15)
 

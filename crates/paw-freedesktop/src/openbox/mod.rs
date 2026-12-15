@@ -53,7 +53,8 @@ pub fn apply(look: &WindowLook) -> anyhow::Result<bool> {
         .font
         .as_ref()
         .map(|(family, size)| (family.as_str(), *size));
-    changed |= write_if_changed(&rc, edit_rc(&text, THEME, &layout(look), font).as_bytes())?;
+    let edited = with_dock(&edit_rc(&text, THEME, &layout(look), font));
+    changed |= write_if_changed(&rc, edited.as_bytes())?;
     Ok(changed)
 }
 
@@ -138,6 +139,42 @@ fn edit_rc(rc: &str, theme: &str, layout: &str, font: Option<(&str, f32)>) -> St
     }
     out.push_str(rest);
     format!("{}{}{}", &rc[..start], out, &rc[end..])
+}
+
+/// Openbox's dock, for dockapps, which are PawShell's widgets: the shell
+/// takes them out of it as they come. Till then it must take no room: a
+/// strut moves the desktop (placed while the first widgets start) aside.
+/// Copies made before there was one get PawShell's;
+/// one of the user's own keeps all but its strut.
+const DOCK: &str = "  <!-- Dockapps are PawShell's widgets: the shell takes them out of this
+       dock as they come. Till then the dock takes no room (no strut: the
+       desktop is not placed around it; a floating dock would take some
+       anyway), under windows. Not hidden: Openbox then places the
+       desktop aside of the dock's edge. -->
+  <dock>
+    <position>TopRight</position>
+    <noStrut>yes</noStrut>
+    <stacking>Below</stacking>
+  </dock>
+";
+
+fn with_dock(rc: &str) -> String {
+    let Some(start) = rc.find("<dock>") else {
+        return match rc.rfind("</openbox_config>") {
+            Some(end) => format!("{}{DOCK}{}", &rc[..end], &rc[end..]),
+            None => rc.to_string(),
+        };
+    };
+    let Some(end) = rc[start..].find("</dock>").map(|e| start + e) else {
+        return rc.to_string();
+    };
+    let section = &rc[start..end];
+    let section = if section.contains("<noStrut>") {
+        replace_element(section, "noStrut", "yes")
+    } else {
+        section.replacen("<dock>", "<dock>\n    <noStrut>yes</noStrut>", 1)
+    };
+    format!("{}{section}{}", &rc[..start], &rc[end..])
 }
 
 /// The first `<tag>…</tag>` in `text` with `value` inside (escaped).
@@ -257,6 +294,24 @@ mod tests {
         // No font known: the fonts stay.
         let same = edit_rc(RC, "PawShell-Dark", "LIMC", None);
         assert_eq!(same, RC);
+    }
+
+    #[test]
+    fn dock_takes_no_room() {
+        // None yet: PawShell's, before the end.
+        let out = with_dock(RC);
+        assert!(out.contains("<noStrut>yes</noStrut>"));
+        assert!(out.ends_with("  </dock>\n</openbox_config>\n"));
+        // Once there, left as it is.
+        assert_eq!(with_dock(&out), out);
+        // The user's own: only its strut.
+        let own = "<openbox_config><dock><position>Left</position><noStrut>no</noStrut></dock></openbox_config>";
+        assert_eq!(
+            with_dock(own),
+            "<openbox_config><dock><position>Left</position><noStrut>yes</noStrut></dock></openbox_config>"
+        );
+        let bare = "<openbox_config><dock><position>Left</position></dock></openbox_config>";
+        assert!(with_dock(bare).contains("<dock>\n    <noStrut>yes</noStrut><position>Left"));
     }
 
     #[test]

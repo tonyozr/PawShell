@@ -143,6 +143,22 @@ fn main() {
         }
         platform::start_xsettings(config.x11.display.as_deref(), config.x11.xsettings);
     }
+    // Widgets: our server's dockapps, else (Unix) the display's, taken from
+    // its window manager's dock.
+    let widget_host = match x_server {
+        Some(server) => Some(widgets::Host::Ours(server)),
+        #[cfg(unix)]
+        None if backends.x11.is_some() => {
+            match paw_x11::dockapps::start(config.x11.display.as_deref()) {
+                Ok((host, events)) => Some(widgets::Host::xorg(host, events)),
+                Err(err) => {
+                    log::warn!("widgets unavailable: {err:#}");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
 
     #[cfg(windows)]
     {
@@ -182,10 +198,10 @@ fn main() {
         .run(move |cx: &mut App| {
             cx.set_global(notify::MenuBarHeight(config.menubar.height));
             let state = cx.new(|cx| ShellState::new(config, backends, cx));
-            // X clients' windows, drawn by GPUI; their dockapps are our
-            // widgets.
-            if let Some(server) = x_server {
-                widgets::start(server, state.clone(), cx);
+            // Dockapps are our widgets; our server's other X clients'
+            // windows are drawn by GPUI.
+            if let Some(host) = widget_host {
+                widgets::start(host, state.clone(), cx);
             }
             if std::env::var_os("PAWSHELL_DEMO_CC_ITEMS").is_some() {
                 let icon = platform::file_icon(std::path::Path::new(r"C:\Windows\notepad.exe"), 32);

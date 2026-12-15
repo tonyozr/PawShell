@@ -1,8 +1,9 @@
 //! Widgets: dockapps (X11, Window Maker's kind) shown on the desktop in
 //! a tile of ours, as macOS shows its widgets (see `docs/WIDGETS.md`).
 //!
-//! Our X server tells which X clients are dockapps (`paw_xserver::ui`,
-//! `DockAppEvent`); `Widgets` keeps them (`widgets.toml`: how to start
+//! The X server tells which X clients are dockapps: ours
+//! (`paw_xserver::ui`, `DockAppEvent`), or on Unix the X server the shell
+//! runs on, through `paw_x11::dockapps` (`Host`). `Widgets` keeps them (`widgets.toml`: how to start
 //! each again, where it is) and starts them with the shell. Each desktop
 //! draws its display's widgets (`WidgetsView`), under every window:
 //! stacked on the left, right or top rail, or anywhere, kept in proportion
@@ -28,7 +29,7 @@ use gpui::{
 use paw_core::MenuItem;
 use paw_core::widgets::{self as model, BuiltIn, CELL, Place, Rect, WidgetsFile};
 use paw_xserver::ui::{DockAppEvent, Painter};
-use paw_xserver::{DockApp, Pointer, Server};
+use paw_xserver::{DockApp, Layer, Pointer, Server};
 
 use crate::menu::{self, Placement};
 use crate::state::ShellState;
@@ -48,7 +49,7 @@ const COMING_UP: Duration = Duration::from_secs(20);
 
 /// The shell's widgets.
 pub struct Widgets {
-    server: Option<Server>,
+    host: Option<Host>,
     /// The dock's entries: a widget in the dock is one of them.
     state: Entity<ShellState>,
     file: WidgetsFile,
@@ -100,7 +101,7 @@ fn backoff(failures: u32) -> Duration {
 struct WidgetsGlobal(Entity<Widgets>);
 impl gpui::Global for WidgetsGlobal {}
 
-/// The shell's widgets, if our X server runs (they are its clients).
+/// The shell's widgets, if there is an X server to show them from.
 pub fn widgets(cx: &App) -> Option<Entity<Widgets>> {
     cx.try_global::<WidgetsGlobal>().map(|g| g.0.clone())
 }
@@ -177,9 +178,9 @@ pub fn add_from_menu(index: usize, cx: &mut App) {
     }
 }
 
-/// Starts keeping widgets: our X server's dockapps from now on, the kept
-/// ones started and watched (started again when they end).
-pub fn start(server: Server, state: Entity<ShellState>, cx: &mut App) {
+/// Starts keeping widgets: the host's dockapps from now on, the kept ones
+/// started and watched (started again when they end).
+pub fn start(host: Host, state: Entity<ShellState>, cx: &mut App) {
     let (mut file, first_run) = WidgetsFile::load();
     if first_run {
         // A first layout: some of ours on the left rail.
@@ -210,7 +211,7 @@ pub fn start(server: Server, state: Entity<ShellState>, cx: &mut App) {
         }
     }
     let entity = cx.new(|cx| Widgets {
-        server: Some(server.clone()),
+        host: Some(host.clone()),
         state,
         file,
         live: HashMap::new(),
@@ -228,9 +229,168 @@ pub fn start(server: Server, state: Entity<ShellState>, cx: &mut App) {
     });
     cx.set_global(WidgetsGlobal(entity.clone()));
     entity.update(cx, |w, cx| w.match_dock(cx));
-    paw_xserver::ui::attach(server, cx, move |event, cx| {
+    let dockapps = move |event, cx: &mut App| {
         entity.update(cx, |w, cx| w.dockapp_event(event, cx));
-    });
+    };
+    match host {
+        Host::Ours(server) => paw_xserver::ui::attach(server, cx, dockapps),
+        #[cfg(unix)]
+        Host::Xorg(xorg) => {
+            use paw_x11::dockapps::DockEvent;
+            let event_of = |event| match event {
+                DockEvent::Added(icon) => DockAppEvent::Added(icon),
+                DockEvent::Changed(icon) => DockAppEvent::Changed(icon),
+                DockEvent::Gone(icon) => DockAppEvent::Gone(icon),
+            };
+            // The ones running already (the shell started again), known
+            // before the first look at what should run: not started twice.
+            let events = xorg.events.clone();
+            while let Ok(event) = events.try_recv() {
+                dockapps(event_of(event), cx);
+            }
+            cx.spawn(async move |cx| {
+                while let Ok(event) = events.recv().await {
+                    cx.update(|cx| dockapps(event_of(event), cx));
+                }
+            })
+            .detach();
+        }
+    }
+}
+
+/// Where the dockapps shown as widgets are: X clients of our own server,
+/// or (Unix) of the X server the shell runs on, taken from its window
+/// manager.
+#[derive(Clone)]
+pub enum Host {
+    Ours(Server),
+    #[cfg(unix)]
+    Xorg(XorgHost),
+}
+
+/// Dockapps' last pictures as bitmaps to paint, by window, with the
+/// frame each was made from.
+#[cfg(unix)]
+type Pictures = std::sync::Arc<
+    std::sync::Mutex<HashMap<u32, (u64, std::sync::Arc<paw_xserver::draw::Bitmap>)>>,
+>;
+
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct XorgHost {
+    host: paw_x11::dockapps::DockHost,
+    events: async_channel::Receiver<paw_x11::dockapps::DockEvent>,
+    /// Each one's last picture, as a bitmap to paint.
+    pictures: Pictures,
+}
+
+impl Host {
+    #[cfg(unix)]
+    pub fn xorg(
+        host: paw_x11::dockapps::DockHost,
+        events: async_channel::Receiver<paw_x11::dockapps::DockEvent>,
+    ) -> Self {
+        Host::Xorg(XorgHost {
+            host,
+            events,
+            pictures: Default::default(),
+        })
+    }
+
+    fn dockapp(&self, icon: u32) -> Option<DockApp> {
+        match self {
+            Host::Ours(s) => s.dockapp(icon),
+            #[cfg(unix)]
+            Host::Xorg(x) => x.host.dockapp(icon),
+        }
+    }
+
+    /// What `icon` shows, to paint with `paw_xserver::ui::paint`.
+    fn scene(&self, icon: u32) -> Vec<Layer> {
+        match self {
+            Host::Ours(s) => s.scene(icon),
+            #[cfg(unix)]
+            Host::Xorg(x) => {
+                let Some(frame) = x.host.frame(icon) else {
+                    return Vec::new();
+                };
+                let mut pictures = x.pictures.lock().unwrap_or_else(|e| e.into_inner());
+                let bitmap = match pictures.get(&icon) {
+                    Some((serial, b)) if *serial == frame.serial => b.clone(),
+                    _ => {
+                        let b = std::sync::Arc::new(paw_xserver::draw::Bitmap {
+                            // Apart from our server's ids.
+                            id: 1 << 63 | frame.serial,
+                            width: frame.width,
+                            height: frame.height,
+                            bgra: frame.bgra.clone(),
+                        });
+                        pictures.insert(icon, (frame.serial, b.clone()));
+                        b
+                    }
+                };
+                vec![Layer {
+                    x: 0,
+                    y: 0,
+                    width: frame.width,
+                    height: frame.height,
+                    background: None,
+                    ops: vec![paw_xserver::draw::Op::Image { x: 0, y: 0, bitmap }],
+                }]
+            }
+        }
+    }
+
+    /// Where its picture is on the screen now (our server tells clients
+    /// that ask; on Xorg it stays off screen).
+    fn moved(&self, icon: u32, x: i32, y: i32) {
+        match self {
+            Host::Ours(s) => s.moved(icon, x, y),
+            #[cfg(unix)]
+            Host::Xorg(_) => {}
+        }
+    }
+
+    fn resized(&self, icon: u32, width: u32, height: u32) {
+        match self {
+            Host::Ours(s) => s.resized(icon, width, height),
+            #[cfg(unix)]
+            Host::Xorg(x) => x.host.resize(icon, width, height),
+        }
+    }
+
+    fn pointer(&self, icon: u32, what: Pointer, x: i32, y: i32, mods: u16) {
+        match self {
+            Host::Ours(s) => s.pointer(icon, what, x, y, mods),
+            #[cfg(unix)]
+            Host::Xorg(h) => {
+                use paw_x11::dockapps::Pointer as P;
+                let what = match what {
+                    Pointer::Move => P::Move,
+                    Pointer::Press(b) => P::Press(b),
+                    Pointer::Release(b) => P::Release(b),
+                    Pointer::Leave => P::Leave,
+                };
+                h.host.pointer(icon, what, x, y, mods)
+            }
+        }
+    }
+
+    fn kill_client(&self, icon: u32) {
+        match self {
+            Host::Ours(s) => {
+                s.kill_client(icon);
+            }
+            #[cfg(unix)]
+            Host::Xorg(x) => {
+                x.host.kill_client(icon);
+                x.pictures
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&icon);
+            }
+        }
+    }
 }
 
 /// Starts a program for a widget, without a console window.
@@ -250,8 +410,8 @@ fn spawn(command: &[String]) -> std::io::Result<Child> {
 }
 
 impl Widgets {
-    pub fn server(&self) -> Option<&Server> {
-        self.server.as_ref()
+    pub fn host(&self) -> Option<&Host> {
+        self.host.as_ref()
     }
 
     fn save(&self) {
@@ -287,7 +447,7 @@ impl Widgets {
     /// up, again after it ends (each time waiting longer if it keeps
     /// ending soon, giving up after a few).
     fn watch(&mut self, cx: &mut Context<Self>) {
-        if self.server.is_none() {
+        if self.host.is_none() {
             return;
         }
         let now = Instant::now();
@@ -397,7 +557,7 @@ impl Widgets {
     fn dockapp_event(&mut self, event: DockAppEvent, cx: &mut Context<Self>) {
         match event {
             DockAppEvent::Added(icon) => {
-                let Some(app) = self.server().and_then(|s| s.dockapp(icon)) else {
+                let Some(app) = self.host().and_then(|s| s.dockapp(icon)) else {
                     return;
                 };
                 let id = self.adopt(&app);
@@ -419,7 +579,7 @@ impl Widgets {
                 self.live.insert(icon, (id, app));
             }
             DockAppEvent::Changed(icon) => {
-                let app = self.server().and_then(|s| s.dockapp(icon));
+                let app = self.host().and_then(|s| s.dockapp(icon));
                 if let (Some((_, live)), Some(app)) = (self.live.get_mut(&icon), app) {
                     *live = app;
                 }
@@ -532,8 +692,8 @@ impl Widgets {
         if let Some(icon) = self.icon_of(id)
             && let Some((_, app)) = self.live.remove(&icon)
         {
-            if let Some(server) = self.server() {
-                server.kill_client(icon);
+            if let Some(host) = self.host() {
+                host.kill_client(icon);
             }
             let ours = run.as_ref().is_some_and(|r| r.child.is_some());
             if !ours
@@ -648,7 +808,7 @@ impl Widgets {
     /// Tells a widget's program where its window is now (screen, logical
     /// px) and, if it redraws at any size, the size it is drawn at.
     pub fn show_at(&self, id: &str, x: f32, y: f32, size: Option<(u32, u32)>) {
-        let (Some(server), Some(icon)) = (self.server(), self.icon_of(id)) else {
+        let (Some(server), Some(icon)) = (self.host(), self.icon_of(id)) else {
             return;
         };
         server.moved(icon, x.round() as i32, y.round() as i32);
@@ -662,7 +822,7 @@ impl Widgets {
     /// A button or the pointer on a widget's picture, in its window's
     /// pixels.
     pub fn pointer(&self, id: &str, what: Pointer, x: i32, y: i32, mods: u16) {
-        if let (Some(server), Some(icon)) = (self.server(), self.icon_of(id)) {
+        if let (Some(server), Some(icon)) = (self.host(), self.icon_of(id)) {
             server.pointer(icon, what, x, y, mods);
         }
     }
@@ -867,7 +1027,11 @@ struct DraggedWidget {
     argb: bool,
     plate: Hsla,
     rim: Hsla,
-    server: Server,
+    host: Host,
+    /// The desktop it is dragged on: GPUI paints a drag in every window
+    /// that draws meanwhile (at that window's pointer), and the dock
+    /// draws all the time; only here is it shown.
+    source: gpui::WindowId,
 }
 
 /// The widget under the pointer while it is dragged: plate and picture,
@@ -880,8 +1044,11 @@ struct DragPicture {
 impl Render for DragPicture {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let w = &self.widget;
+        if window.window_handle().window_id() != w.source {
+            return div();
+        }
         let look = w.look;
-        let layers = w.server.scene(w.icon);
+        let layers = w.host.scene(w.icon);
         let factor = (look.scale * window.scale_factor()).round().max(1.) as u32;
         let images = self.painter.prepare(&layers, factor, window);
         let argb = w.argb;
@@ -983,7 +1150,7 @@ pub fn small_tile(
     let live = widgets
         .icon_of(id)
         .and_then(|icon| Some((icon, &widgets.live.get(&icon)?.1)));
-    let (Some(server), Some((icon, app))) = (widgets.server(), live) else {
+    let (Some(server), Some((icon, app))) = (widgets.host(), live) else {
         let letter = title(widget)
             .chars()
             .next()
@@ -1073,6 +1240,13 @@ pub struct WidgetsView {
     painters: HashMap<u32, Painter>,
     /// Where the pointer took hold of a widget (in it), for the drag.
     grip: Option<(u32, Point<Pixels>)>,
+    /// A left press on the picture of a widget whose app takes clicks,
+    /// held back: a click for the app if let go where it is, nothing for
+    /// it if the widget is dragged instead (icon, where, modifiers).
+    press: Option<(u32, (i32, i32), u16)>,
+    /// A press given to the app as it is (Alt held): its release goes
+    /// there too.
+    direct: Option<u32>,
     /// A widget being dragged: where it would be now.
     dragged: Option<(u32, Rect)>,
     /// The menu open for a widget.
@@ -1120,6 +1294,8 @@ impl WidgetsView {
             primary,
             painters: HashMap::new(),
             grip: None,
+            press: None,
+            direct: None,
             dragged: None,
             menu: None,
             windows_shown,
@@ -1411,7 +1587,7 @@ impl Render for WidgetsView {
             .is_some_and(|d| d.over_target);
 
         let widgets = self.widgets.read(cx);
-        let Some(server) = widgets.server().cloned() else {
+        let Some(server) = widgets.host().cloned() else {
             return div().id("widgets");
         };
         let mut mine = self.mine(widgets);
@@ -1633,9 +1809,11 @@ impl Render for WidgetsView {
                 x >= 0 && y >= 0 && (x as u32) < look.window.0 && (y as u32) < look.window.1
             };
 
-            // Clicks on the picture are the app's when it takes them
-            // (unless Alt is held); the rest are the widget's: dragged, or
-            // its menu.
+            // Clicks on the picture are the app's when it takes them; a
+            // left press dragged moves the widget instead (the app never
+            // hears of it), unless Alt is held: then it is the app's, as
+            // it is (sliders and the like). The rest are the widget's:
+            // dragged, or its menu.
             let mut hit = div()
                 .id(("widget-app", icon as u64))
                 .absolute()
@@ -1644,19 +1822,66 @@ impl Render for WidgetsView {
                 .w(picture_size.width)
                 .h(picture_size.height);
             if s.takes_clicks {
-                for (button, b) in [
-                    (MouseButton::Left, 1),
-                    (MouseButton::Middle, 2),
-                    (MouseButton::Right, 3),
-                ] {
+                let (down, up, up_out) = (server.clone(), server.clone(), server.clone());
+                hit = hit
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, e: &MouseDownEvent, _, cx| {
+                            let (x, y) = inside(e.position);
+                            let mods = x_mods(&e.modifiers);
+                            if e.modifiers.alt {
+                                down.pointer(icon, Pointer::Press(1), x, y, mods);
+                                view.direct = Some(icon);
+                                cx.stop_propagation();
+                            } else {
+                                // On to the tile: held, or dragged.
+                                view.press = Some((icon, (x, y), mods));
+                            }
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |view, e: &MouseUpEvent, _, cx| {
+                            let (x, y) = inside(e.position);
+                            let mods = x_mods(&e.modifiers);
+                            if view.direct == Some(icon) {
+                                view.direct = None;
+                                up.pointer(icon, Pointer::Release(1), x, y, mods);
+                            } else if let Some((i, at, held)) = view.press.take()
+                                && i == icon
+                                && !cx.has_active_drag()
+                            {
+                                up.pointer(icon, Pointer::Press(1), at.0, at.1, held);
+                                up.pointer(icon, Pointer::Release(1), x, y, mods);
+                            }
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(move |view, e: &MouseUpEvent, _, _| {
+                            // Every other tile hears of a release outside it.
+                            if view.press.is_some_and(|p| p.0 == icon) {
+                                view.press = None;
+                            }
+                            if view.direct == Some(icon) {
+                                view.direct = None;
+                                let (x, y) = inside(e.position);
+                                up_out.pointer(
+                                    icon,
+                                    Pointer::Release(1),
+                                    x,
+                                    y,
+                                    x_mods(&e.modifiers),
+                                );
+                            }
+                        }),
+                    );
+                for (button, b) in [(MouseButton::Middle, 2), (MouseButton::Right, 3)] {
                     let down = server.clone();
                     let up = server.clone();
                     let up_out = server.clone();
                     hit = hit
                         .on_mouse_down(button, move |e: &MouseDownEvent, _, cx| {
-                            if e.modifiers.alt {
-                                return;
-                            }
                             let (x, y) = inside(e.position);
                             down.pointer(icon, Pointer::Press(b), x, y, x_mods(&e.modifiers));
                             cx.stop_propagation();
@@ -1681,7 +1906,8 @@ impl Render for WidgetsView {
                 argb,
                 plate: s.plate,
                 rim,
-                server: server.clone(),
+                host: server.clone(),
+                source: window.window_handle().window_id(),
             };
             let tile = tile
                 .bg(s.plate)
@@ -1744,6 +1970,8 @@ impl Render for WidgetsView {
                 |view, e: &gpui::DragMoveEvent<DraggedWidget>, window, cx| {
                     let d = e.drag(cx);
                     let (icon, tile) = (d.icon, d.look.tile);
+                    // Dragged: the held press is nobody's.
+                    view.press = None;
                     let grip = view
                         .grip
                         .filter(|g| g.0 == icon)
@@ -1772,6 +2000,7 @@ impl Render for WidgetsView {
                 let icon = d.icon;
                 let dropped = view.dragged.take().filter(|x| x.0 == icon);
                 view.grip = None;
+                view.press = None;
                 cx.notify();
                 let Some(id) = view.widgets.read(cx).live.get(&icon).map(|l| l.0.clone()) else {
                     return;

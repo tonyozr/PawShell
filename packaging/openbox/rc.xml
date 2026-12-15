@@ -5,7 +5,8 @@
   PawShell keeps four things in it as the home desktop has them (KDE
   Plasma, GNOME): the theme's <name> (PawShell, which it writes, light or
   dark, in that desktop's colours), <titleLayout> (the buttons around the
-  title) and the fonts' <name> and <size>. The rest is yours.
+  title) and the fonts' <name> and <size>. And the <dock> takes no room
+  (<noStrut>; a copy without one gets the one below). The rest is yours.
 -->
 <openbox_config xmlns="http://openbox.org/3.4/rc" xmlns:xi="http://www.w3.org/2001/XInclude">
   <resistance>
@@ -308,4 +309,14 @@
       <desktop>all</desktop>
     </application>
   </applications>
+  <!-- Dockapps are PawShell's widgets: the shell takes them out of this
+       dock as they come. Till then the dock takes no room (no strut: the
+       desktop is not placed around it; a floating dock would take some
+       anyway), under windows. Not hidden: Openbox then places the
+       desktop aside of the dock's edge. -->
+  <dock>
+    <position>TopRight</position>
+    <noStrut>yes</noStrut>
+    <stacking>Below</stacking>
+  </dock>
 </openbox_config>
