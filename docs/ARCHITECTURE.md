@@ -511,11 +511,13 @@ Near term
 - [x] Notifications on Unix: `org.freedesktop.Notifications` service.
 - [x] X11 session (Linux, FreeBSD): `pawshell-session` with a window manager, desktop
       entries, icon themes, sound, Control Center, power.
-- [ ] Tray on Unix, at least both mechanisms: XEmbed (`_NET_SYSTEM_TRAY_Sn`
+- [x] Tray on Unix: XEmbed (`_NET_SYSTEM_TRAY_Sn`
       selection, `_NET_SYSTEM_TRAY_OPCODE` dock requests) for legacy X11
       apps, and StatusNotifierItem (`org.kde.StatusNotifierWatcher` on D-Bus,
-      icon pixmaps/names, `com.canonical.dbusmenu` menus) for modern ones;
-      both feed the same `TrayIcon` model as Windows.
+      icon pixmaps/names, `com.canonical.dbusmenu` menus) for modern ones.
+      Both feed the same `TrayIcon` model as Windows. XEmbed reuses the
+      dockapp capture and input code on a separate X connection. Its IDs
+      are XIDs. StatusNotifierItem IDs start above the XID range.
 - [ ] freedesktop: XDG autostart, global menu
       (dbusmenu), Wayland (layer-shell, foreign-toplevel) for wlroots
       compositors.

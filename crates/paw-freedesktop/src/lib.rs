@@ -6,6 +6,7 @@
 //! - [`apps`]: desktop entries (`.desktop` files): the Apps window, pins,
 //!   launching, and finding a window's app.
 //! - [`icons`]: icon theme lookup and rendering (PNG and SVG).
+//! - [`tray`]: StatusNotifierWatcher and StatusNotifierItem host.
 //! - [`notify`]: our own `org.freedesktop.Notifications` service.
 //! - [`audio`]: the default sound output (PulseAudio or PipeWire, `pactl`).
 //! - [`home`]: what the shell follows and from where (dark or light, accent,
@@ -27,6 +28,7 @@ pub mod icons;
 pub mod notify;
 pub mod openbox;
 pub mod session;
+pub mod tray;
 
 use std::process::{Command, Stdio};
 

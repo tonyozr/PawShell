@@ -71,6 +71,12 @@ pub enum ShellEvent {
     /// A status (tray / notification-area) icon appeared or changed.
     TrayUpserted(TrayIcon),
     TrayRemoved(u64),
+    #[cfg(unix)]
+    TrayMenu {
+        id: u64,
+        at: (i32, i32),
+        items: Vec<crate::MenuItem>,
+    },
     /// Something to tell the user: shown as a banner by the shell.
     Notification(Notification),
 }

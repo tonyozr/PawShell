@@ -274,17 +274,17 @@ impl AppMenus for Menus {
                         path: path.clone(),
                     },
                 );
-                let Some(root) = self.layout(&service, &path, 0, 1) else {
+                let Some(root) = self.dbusmenu().layout(&service, &path, 0, 1) else {
                     return MenuOpen::Nothing;
                 };
                 let Some(title) = visible(&root.children).nth(index) else {
                     return MenuOpen::Nothing;
                 };
                 if !title.is_submenu() {
-                    self.click(&service, &path, title.id);
+                    self.dbusmenu().click(&service, &path, title.id);
                     return MenuOpen::Invoked;
                 }
-                let menu = self.open_dbusmenu(&service, &path, title.id);
+                let menu = self.dbusmenu().open_dbusmenu(&service, &path, title.id);
                 MenuOpen::Items(
                     menu.map(|n| dbusmenu_items(&n.children))
                         .unwrap_or_default(),
@@ -317,7 +317,7 @@ impl AppMenus for Menus {
         let source = self.sources.lock().unwrap().get(&window).cloned();
         match source {
             Some(Source::DBusMenu { service, path }) => {
-                self.click(&service, &path, command as i32);
+                self.dbusmenu().click(&service, &path, command as i32);
             }
             Some(Source::Gtk { bus_name, commands }) => {
                 let Some(c) = (command as usize)
@@ -357,13 +357,14 @@ impl AppMenus for Menus {
                         path: path.clone(),
                     },
                 );
-                let Some(root) = self.layout(&service, &path, 0, 1) else {
+                let Some(root) = self.dbusmenu().layout(&service, &path, 0, 1) else {
                     return Vec::new();
                 };
                 visible(&root.children)
                     .map(|title| {
                         if title.is_submenu() {
                             let children = self
+                                .dbusmenu()
                                 .open_dbusmenu(&service, &path, title.id)
                                 .map(|n| dbusmenu_items(&n.children))
                                 .unwrap_or_default();
@@ -446,7 +447,8 @@ impl Menus {
                         path: path.clone(),
                     },
                 );
-                self.layout(&service, &path, 0, 1)
+                self.dbusmenu()
+                    .layout(&service, &path, 0, 1)
                     .map(|root| {
                         visible(&root.children)
                             .map(|n| strip_mnemonic(&n.label()))
@@ -465,7 +467,24 @@ impl Menus {
         }
     }
 
-    // DBusMenu.
+    fn dbusmenu(&self) -> DbusMenu<'_> {
+        DbusMenu {
+            client: &self.client,
+        }
+    }
+}
+
+/// DBusMenu transport shared by global menus and status icons.
+pub(crate) struct DbusMenu<'a> {
+    pub(crate) client: &'a Connection,
+}
+
+impl DbusMenu<'_> {
+    pub(crate) fn items(&self, service: &str, path: &str) -> Vec<MenuItem> {
+        self.open_dbusmenu(service, path, 0)
+            .map(|n| dbusmenu_items(&n.children))
+            .unwrap_or_default()
+    }
 
     fn layout(&self, service: &str, path: &str, parent: i32, depth: i32) -> Option<Node> {
         let properties: Vec<&str> = Vec::new();
@@ -514,7 +533,7 @@ impl Menus {
             .call_method(Some(service), path, Some(DBUSMENU), "AboutToShow", &(id,));
     }
 
-    fn click(&self, service: &str, path: &str, id: i32) {
+    pub(crate) fn click(&self, service: &str, path: &str, id: i32) {
         let timestamp: u32 = 0;
         let result = self.client.call_method(
             Some(service),
@@ -527,7 +546,9 @@ impl Menus {
             log::warn!("global menus: clicking {id} in {service}{path}: {err}");
         }
     }
+}
 
+impl Menus {
     // GTK.
 
     /// The menu bar of a GTK app as menu items, each title a submenu; its

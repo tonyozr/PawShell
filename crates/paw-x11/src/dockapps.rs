@@ -88,7 +88,10 @@ pub struct DockHost {
     shared: Arc<Shared>,
 }
 
+pub mod tray;
+
 struct Shared {
+    tray: Option<tray::Manager>,
     conn: RustConnection,
     root: Window,
     root_visual: u32,
@@ -112,6 +115,7 @@ struct Held {
     damage: u32,
     frame: Option<Arc<Frame>>,
     dirty: bool,
+    mapped: bool,
     takes: u32,
     /// Pointer input: inside, buttons held (X's state bits), and the
     /// window that has the implicit grab of a press.
@@ -126,6 +130,13 @@ static SERIAL: AtomicU64 = AtomicU64::new(1);
 /// those that come; what happens to them comes through the receiver.
 pub fn start(
     display: Option<&str>,
+) -> anyhow::Result<(DockHost, async_channel::Receiver<DockEvent>)> {
+    connect(display, false)
+}
+
+fn connect(
+    display: Option<&str>,
+    tray: bool,
 ) -> anyhow::Result<(DockHost, async_channel::Receiver<DockEvent>)> {
     let (conn, screen) = RustConnection::connect(display)?;
     let setup = conn.setup();
@@ -147,12 +158,18 @@ pub fn start(
         .context("no Damage extension")?;
     let net_wm_pid = conn.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
     let paw_widget = conn.intern_atom(false, b"_PAW_WIDGET")?.reply()?.atom;
-    conn.change_window_attributes(
-        root,
-        &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
-    )?;
+    let manager = if tray {
+        Some(tray::Manager::claim(&conn, screen)?)
+    } else {
+        conn.change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
+        )?;
+        None
+    };
     let (events, receiver) = async_channel::unbounded();
     let shared = Arc::new(Shared {
+        tray: manager,
         conn,
         root,
         root_visual,
@@ -163,15 +180,17 @@ pub fn start(
         pending: Mutex::default(),
         events,
     });
-    // The ones there already.
-    let tree = shared.conn.query_tree(root)?.reply()?;
-    for &w in &tree.children {
-        shared.watch(w);
+    if !tray {
+        // The ones there already.
+        let tree = shared.conn.query_tree(root)?.reply()?;
+        for &w in &tree.children {
+            shared.watch(w);
+        }
+        for &w in &tree.children {
+            shared.consider(w, true);
+        }
+        shared.capture();
     }
-    for &w in &tree.children {
-        shared.consider(w, true);
-    }
-    shared.capture();
     shared.conn.flush()?;
     let thread = shared.clone();
     std::thread::Builder::new()
@@ -181,7 +200,7 @@ pub fn start(
                 log::warn!("dockapps: connection lost: {err}");
             }
         })?;
-    log::info!("dockapps: shown as widgets from this X server");
+
     Ok((DockHost { shared }, receiver))
 }
 
@@ -288,9 +307,28 @@ impl Shared {
 
     fn handle(&self, event: Event) {
         match event {
+            Event::ClientMessage(e) if self.tray.is_some() => {
+                if let Err(err) = self.dock_tray(e) {
+                    log::debug!("tray: {err}");
+                }
+            }
+            Event::SelectionClear(e)
+                if self
+                    .tray
+                    .as_ref()
+                    .is_some_and(|t| t.selection == e.selection) =>
+            {
+                for (icon, held) in std::mem::take(&mut *self.apps()) {
+                    self.let_go(icon, held, false);
+                    self.send(DockEvent::Gone(icon));
+                }
+            }
             Event::CreateNotify(e) if e.parent == self.root && !e.override_redirect => {
                 self.watch(e.window);
                 self.consider(e.window, false);
+            }
+            Event::PropertyNotify(e) if self.tray.as_ref().is_some_and(|t| t.info == e.atom) => {
+                self.sync_mapped(e.window);
             }
             Event::PropertyNotify(e) => {
                 let leader_of = self
@@ -328,6 +366,14 @@ impl Shared {
                 {
                     // A window manager's dock took it (or gave it back).
                     h.takes += 1;
+                    if self.tray.is_some() {
+                        let held = apps.remove(&e.window).unwrap();
+                        drop(apps);
+                        let _ = self.conn.change_save_set(SetMode::DELETE, e.window);
+                        self.let_go(e.window, held, true);
+                        self.send(DockEvent::Gone(e.window));
+                        return;
+                    }
                     if h.takes > MAX_TAKES {
                         log::warn!(
                             "dockapps: {}.{} is taken back each time; left to it",
@@ -546,6 +592,7 @@ impl Shared {
                 damage,
                 frame: None,
                 dirty: true,
+                mapped: true,
                 takes: 0,
                 inside: false,
                 buttons: 0,
@@ -667,7 +714,7 @@ impl Shared {
         let dirty: Vec<(Window, Window, u8, u32, u32)> = self
             .apps()
             .iter_mut()
-            .filter(|(_, h)| h.dirty)
+            .filter(|(_, h)| h.dirty && h.mapped)
             .map(|(&icon, h)| {
                 h.dirty = false;
                 (icon, h.holder, h.depth, h.app.width, h.app.height)
@@ -745,7 +792,12 @@ impl Shared {
         };
         // Bits of the buttons held, as before this event.
         let state = mods & 0xff | h.buttons;
-        let (root_x, root_y) = (AWAY.saturating_add(x), AWAY.saturating_add(y));
+        let (root_x, root_y) = if self.tray.is_some() {
+            let pointer = c.query_pointer(self.root)?.reply()?;
+            (pointer.root_x, pointer.root_y)
+        } else {
+            (AWAY.saturating_add(x), AWAY.saturating_add(y))
+        };
         match what {
             Pointer::Press(b) | Pointer::Release(b) => {
                 let press = matches!(what, Pointer::Press(_));
