@@ -414,18 +414,12 @@ fn dist(root: &Path) -> anyhow::Result<()> {
     // Vulkan, and EGL (libglvnd) for its GL fallback.
     for name in [
         "dbus",
-        "glib",
         "openbox",
         "setxkbmap",
         "xdg-utils",
-        "dconf",
         "picom",
         "vulkan-loader",
         "libglvnd",
-        // The look GNOME's settings name by default: Cantarell, the
-        // Adwaita background.
-        "cantarell-fonts",
-        "gnome-backgrounds",
     ] {
         if !deps.iter().any(|(n, _, _)| n == name) {
             deps.push(package(name)?);

@@ -36,6 +36,14 @@ fn main() {
         "info,usvg=error,tiny_skia=error,zbus=warn,tracing=warn,wgpu_hal=error",
     ))
     .init();
+    // The session script asks which desktop the session goes with (its
+    // XDG_CURRENT_DESKTOP, Qt's theme): the home desktop's name, or nothing.
+    if std::env::args().nth(1).as_deref() == Some("--desktop") {
+        if let Some(name) = platform::home_desktop_name(Config::load_or_create().desktop.home) {
+            println!("{name}");
+        }
+        return;
+    }
     paw_ui::crash::install("pawshell");
     // What we start inherits it: the user's folder, not System32.
     #[cfg(windows)]
@@ -85,6 +93,7 @@ fn main() {
             .control_center
             .extend([desktop::KEYBOARD_KEY.into(), "tray:demo.exe#1".into()]);
     }
+    platform::configure_home(config.desktop.home);
     let (events_tx, events_rx) = async_channel::unbounded();
     let mut backends = Backends::default();
 

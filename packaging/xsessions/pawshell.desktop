@@ -4,6 +4,6 @@ Comment=Minimal desktop shell with a global menu bar and dock (X11)
 Exec=pawshell-session
 TryExec=pawshell-session
 Type=Application
-# GNOME too: PawShell runs on GNOME's settings and services, so GNOME's
-# defaults (mimeapps), menus entries and GNOME Settings apply.
-DesktopNames=PawShell;GNOME;
+# pawshell-session adds the desktop the session goes with (the user's
+# home desktop: KDE, else GNOME) to XDG_CURRENT_DESKTOP.
+DesktopNames=PawShell;

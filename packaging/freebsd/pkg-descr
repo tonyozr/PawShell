@@ -2,8 +2,9 @@ PawShell is a minimal desktop shell: a menu bar on top with the active
 application's global menu, a dock at the bottom, and nothing else. It is
 drawn with GPUI and runs as an X11 session next to a window manager
 (Openbox by default, with its own configuration and themes), taking its
-look, background, icons and applications from the freedesktop and GNOME
-settings.
+look, background, icons and applications from the freedesktop settings
+and from the desktop the user works in (KDE Plasma or GNOME), whose
+settings apps change them.
 
 The package installs the "PawShell" session for display managers (SDDM,
 LightDM, GDM) and pawshell-session for startx.

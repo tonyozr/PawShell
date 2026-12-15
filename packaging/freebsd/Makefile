@@ -24,16 +24,13 @@ ONLY_FOR_ARCHS_REASON=	GPUI and its dependency crates support only these
 # the session is not. Fonts come through fontdb, not fontconfig.
 LIB_DEPENDS=	libxkbcommon.so:x11/libxkbcommon \
 		libvulkan.so:graphics/vulkan-loader
-# The session around the shell: the window manager, the settings it reads
-# (GSettings, stored by dconf), D-Bus, opening files, keyboard layouts.
+# The session around the shell: the window manager, D-Bus, opening files,
+# keyboard layouts. The look comes from the desktop the user has (KDE's or
+# GNOME's files, read when installed), so none is a dependency.
 RUN_DEPENDS=	dbus-run-session:devel/dbus \
-		gsettings:devel/glib20 \
 		openbox:x11-wm/openbox \
-		${LOCALBASE}/share/backgrounds/gnome/adwaita-l.jxl:x11-themes/gnome-backgrounds \
-		${LOCALBASE}/share/fonts/cantarell-fonts/Cantarell-VF.otf:x11-fonts/cantarell-fonts \
 		setxkbmap:x11/setxkbmap \
-		xdg-open:devel/xdg-utils \
-		${LOCALBASE}/lib/gio/modules/libdconfsettings.so:devel/dconf
+		xdg-open:devel/xdg-utils
 
 USES=		cargo gl xorg
 USE_GL=		egl

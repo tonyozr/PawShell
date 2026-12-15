@@ -258,16 +258,19 @@ dragged out of the panel.
   start ends the session.
   User settings: `~/.config/PawShell/session.env` (`PAWSHELL_WM`,
   `PAWSHELL_COMPOSITOR=off`).
-  `XDG_CURRENT_DESKTOP=PawShell:GNOME` (`DesktopNames` in the session
-  entry): GNOME-compatible, so GNOME's `gnome-mimeapps.list`, entries
-  shown only in GNOME and GNOME Settings apply. The session starts
+  `XDG_CURRENT_DESKTOP` after the home desktop (`pawshell --desktop`):
+  `KDE:PawShell` with KDE Plasma (Plasma's portal backends and Qt theme),
+  else `PawShell:GNOME`, GNOME-compatible, so GNOME's
+  `gnome-mimeapps.list`, entries shown only in GNOME and GNOME Settings
+  apply. The session starts
   `pawshell-session.target` (`packaging/systemd/`), bound to
   `graphical-session.target`, which xdg-desktop-portal requires; the
   portal's backends come from `pawshell-portals.conf` (GTK: settings such
   as dark mode, file chooser; GNOME's backend needs GNOME Shell).
-- **Qt apps**: `QT_QPA_PLATFORMTHEME=xdgdesktopportal`, Qt's own theme for
-  desktops with the portal: light or dark from GNOME's `color-scheme`, live,
-  as GTK apps; KDE's platform theme by choice in `session.env`.
+- **Qt apps**: with KDE Plasma as home, KDE's platform theme
+  (`QT_QPA_PLATFORMTHEME=kde`: `kdeglobals`, live); otherwise
+  `xdgdesktopportal`, Qt's own theme for desktops with the portal: light
+  or dark from GNOME's `color-scheme`, live, as GTK apps.
 - **Global menus**: the shell serves `com.canonical.AppMenu.Registrar`
   (Qt's own themes, Chromium, Electron) and owns `org.kde.kappmenu`
   (KDE's Qt theme exports menus only then), as Plasma's menu does; menus

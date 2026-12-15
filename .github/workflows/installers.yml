@@ -115,8 +115,7 @@ jobs:
           prepare: |
             pkg install -y rustup-init pkgconf \
               libxcb libxkbcommon vulkan-loader libglvnd \
-              dbus glib dconf openbox picom setxkbmap xdg-utils \
-              cantarell-fonts gnome-backgrounds
+              dbus openbox picom setxkbmap xdg-utils
           run: |
             rustup-init -y --profile minimal --default-toolchain none
             . "$HOME/.cargo/env"

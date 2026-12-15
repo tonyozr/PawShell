@@ -11,16 +11,37 @@
 #   - "Quit PawShell", "Sign Out", or a crash right at start: the session
 #     ends and the display manager comes back.
 
-# PawShell, compatible with GNOME: it runs on GNOME's settings and
-# services, so GNOME's default apps and GNOME Settings apply (as the
-# session entry's DesktopNames says to display managers).
-export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-PawShell:GNOME}"
+# The session goes with the user's home desktop, the desktop environment
+# whose settings PawShell follows (`pawshell --desktop`: as config.toml's
+# desktop.home says, else the one whose session ran last):
+#   - KDE Plasma: KDE:PawShell. Apps are as in Plasma: the portal takes
+#     Plasma's backends (kde-portals.conf, found first), Qt apps KDE's own
+#     platform theme (kdeglobals: Breeze, the colour scheme, live).
+#   - GNOME, or none: PawShell:GNOME, as always: GNOME's default apps and
+#     GNOME Settings apply; the portal's backends are PawShell's
+#     (pawshell-portals.conf: GTK's, as GNOME's need GNOME Shell), and Qt
+#     apps take light or dark from the portal, as GTK does.
+# The display manager may have set it from the session entry's
+# DesktopNames (PawShell): only that, or nothing, is replaced.
+case "${XDG_CURRENT_DESKTOP:-}" in
+    "" | PawShell | PawShell: | PawShell:GNOME | PawShell:GNOME:)
+        case "$(pawshell --desktop 2>/dev/null)" in
+            KDE)
+                XDG_CURRENT_DESKTOP=KDE:PawShell
+                qt_theme=kde
+                ;;
+            *)
+                XDG_CURRENT_DESKTOP=PawShell:GNOME
+                qt_theme=xdgdesktopportal
+                ;;
+        esac
+        ;;
+    *) qt_theme=xdgdesktopportal ;;
+esac
+export XDG_CURRENT_DESKTOP
 export XDG_SESSION_DESKTOP="${XDG_SESSION_DESKTOP:-pawshell}"
 export XDG_SESSION_TYPE=x11
-# Qt apps take their look from the portal, as GTK does: GNOME's light or
-# dark setting, live. (QT_QPA_PLATFORMTHEME=kde in session.env for KDE's
-# own platform theme, when plasma-integration is installed.)
-export QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME:-xdgdesktopportal}"
+export QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME:-$qt_theme}"
 # PawShell is drawn with X11 here: no Wayland display to mislead apps.
 unset WAYLAND_DISPLAY
 

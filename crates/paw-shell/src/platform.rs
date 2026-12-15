@@ -863,7 +863,9 @@ pub fn open_sound_settings() {
     #[cfg(windows)]
     launch("ms-settings:sound", &[]);
     #[cfg(not(windows))]
-    if !freedesktop_settings(Some("sound")) && paw_freedesktop::on_path("pavucontrol") {
+    if !freedesktop_settings(paw_freedesktop::home::SettingsPage::Sound)
+        && paw_freedesktop::on_path("pavucontrol")
+    {
         launch("pavucontrol", &[]);
     }
 }
@@ -881,7 +883,7 @@ pub fn open_background_settings() {
         }
     });
     #[cfg(not(windows))]
-    freedesktop_settings(Some("background"));
+    freedesktop_settings(paw_freedesktop::home::SettingsPage::Background);
 }
 
 /// A page of the system's settings the shell links to (Control Center's
@@ -904,13 +906,12 @@ pub fn open_settings_page(page: SettingsPage) {
         },
         &[],
     );
-    // GNOME Settings' panel names.
     #[cfg(not(windows))]
-    freedesktop_settings(Some(match page {
-        SettingsPage::Network => "network",
-        SettingsPage::WiFi => "wifi",
-        SettingsPage::Bluetooth => "bluetooth",
-    }));
+    freedesktop_settings(match page {
+        SettingsPage::Network => paw_freedesktop::home::SettingsPage::Network,
+        SettingsPage::WiFi => paw_freedesktop::home::SettingsPage::WiFi,
+        SettingsPage::Bluetooth => paw_freedesktop::home::SettingsPage::Bluetooth,
+    });
 }
 
 /// What "Show in …" names: the platform's file manager.
@@ -934,35 +935,47 @@ pub fn open_system_settings() {
         }
     });
     #[cfg(not(windows))]
-    freedesktop_settings(None);
+    freedesktop_settings(paw_freedesktop::home::SettingsPage::Main);
 }
 
-/// Opens the first settings app found, at `panel` where it has one.
-/// GNOME Settings runs in the session, which says it is GNOME-compatible
-/// (`XDG_CURRENT_DESKTOP=PawShell:GNOME`). Returns whether one was found.
+/// Opens the settings app at `page`: the home desktop's, so that what is
+/// changed there is what PawShell follows. Returns whether one was found.
 #[cfg(not(windows))]
-fn freedesktop_settings(panel: Option<&str>) -> bool {
-    if paw_freedesktop::on_path("gnome-control-center") {
-        let mut command = std::process::Command::new("gnome-control-center");
-        command.args(panel);
-        if let Err(err) = paw_freedesktop::spawn(&mut command) {
-            log::error!("gnome-control-center: {err}");
-        }
-        return true;
+fn freedesktop_settings(page: paw_freedesktop::home::SettingsPage) -> bool {
+    let Some(command) = paw_freedesktop::home::settings_app(page) else {
+        log::warn!("no settings app found");
+        return false;
+    };
+    let mut process = std::process::Command::new(&command[0]);
+    process.args(&command[1..]);
+    if let Err(err) = paw_freedesktop::spawn(&mut process) {
+        log::error!("{}: {err}", command[0]);
     }
-    for app in [
-        "systemsettings",
-        "xfce4-settings-manager",
-        "mate-control-center",
-        "lxqt-config",
-    ] {
-        if paw_freedesktop::on_path(app) {
-            launch(app, &[]);
-            return true;
-        }
+    true
+}
+
+/// The name (as in `XDG_CURRENT_DESKTOP`) of the desktop environment the
+/// shell follows, chosen as `setting` says; none on Windows.
+pub fn home_desktop_name(setting: paw_core::config::HomeDesktop) -> Option<&'static str> {
+    #[cfg(windows)]
+    {
+        let _ = setting;
+        None
     }
-    log::warn!("no settings app found");
-    false
+    #[cfg(not(windows))]
+    {
+        paw_freedesktop::home::configure(setting);
+        paw_freedesktop::home::home().desktop.map(|d| d.name())
+    }
+}
+
+/// Chooses the desktop environment whose settings the shell follows
+/// (freedesktop: `desktop.home`); before anything reads them.
+pub fn configure_home(setting: paw_core::config::HomeDesktop) {
+    #[cfg(windows)]
+    let _ = setting;
+    #[cfg(not(windows))]
+    paw_freedesktop::home::configure(setting);
 }
 
 /// The screen rectangle (physical px: x, y, width, height) a full-screen

@@ -115,9 +115,12 @@ winit and GPUI read DPI from `RESOURCE_MANAGER` and XSETTINGS.
   `on` takes it over, `off` never.
 - **`RESOURCE_MANAGER`.** `Xft.*` and `Xcursor.*`, merged into what `xrdb`
   loaded: a key the user set in `~/.Xresources` is theirs and stays.
-- **`XDG_CURRENT_DESKTOP=PawShell:<home desktop>`.** The portal picks the
-  home desktop's backend from it, `xdg-mime` its `mimeapps.list`, apps
-  their `OnlyShowIn`. The session script asks `pawshell --desktop`.
+- **`XDG_CURRENT_DESKTOP`** after the home desktop (the session script
+  asks `pawshell --desktop`): `KDE:PawShell` with Plasma, KDE first so
+  that the portal takes Plasma's `kde-portals.conf` and Qt KDE's platform
+  theme; `PawShell:GNOME` otherwise, with `pawshell-portals.conf` (GTK's
+  backends). `xdg-mime` takes its `mimeapps.list` from it, apps their
+  `OnlyShowIn`.
 - **The window manager's look**: Openbox's theme from the same values, not
   from a separate `gsettings monitor` in the script.
 
@@ -159,11 +162,17 @@ Changes: the portal's `SettingChanged`; the home desktop's files and
    namespace (`org.kde.kdeglobals.General`) but kept `color-scheme` at its
    old value; any change makes PawShell read the standard keys again, and
    step 3 derives light or dark from KDE's scheme itself when KDE is home.
-3. The inventory and the home desktop; settings from its store and
-   `settings.ini`; `XDG_CURRENT_DESKTOP`; the script stops starting
-   `gsd-xsettings`; GNOME's packages become optional.
-4. Background, keyboard, display modes, terminal and dock from the home
-   desktop; Openbox's theme.
+3. The home desktop *(done: KDE and GNOME, `desktop.home`)*; settings
+   from its store *(done: KDE's colour scheme, accent and font come before
+   the portal, whose KDE backend misses changes outside Plasma)* and
+   `settings.ini`; `XDG_CURRENT_DESKTOP` *(done)*; the script stops
+   starting `gsd-xsettings`; GNOME's packages optional *(done for the
+   FreeBSD package)*.
+4. Background *(done: Plasma's `appletsrc`; PawShell answers
+   `org.kde.plasmashell` where Plasma's shell does not run, so System
+   Settings' Wallpaper page and `plasma-apply-wallpaperimage` work)*,
+   keyboard, display modes, terminal and dock from the home desktop;
+   Openbox's theme.
 
 Open questions: Linux (GNOME's traces, Wayland sessions, systemd's user
 services) gets its own testing session.

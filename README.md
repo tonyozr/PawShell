@@ -93,9 +93,14 @@ What the session starts around the shell is in `packaging/pawshell-session`:
   through which apps learn about dark mode (`pawshell-portals.conf` picks
   its GTK backend).
 
-The session calls itself `PawShell:GNOME` (`XDG_CURRENT_DESKTOP`): it runs
-on GNOME's settings and services, so GNOME's default apps and GNOME
-Settings apply in it.
+The session goes with the user's *home desktop* (docs/DESKTOP-SETTINGS.md),
+the desktop environment whose settings PawShell follows: as
+`config.toml` says (`[desktop] home = "kde"`, `"gnome"`, `"none"`), else
+the installed one whose session ran last. With KDE Plasma it calls itself
+`KDE:PawShell` (`XDG_CURRENT_DESKTOP`): apps are as in Plasma (its portal
+backends, Qt apps with KDE's platform theme), and the background is
+Plasma's, changed with System Settings. Otherwise `PawShell:GNOME`: GNOME's
+default apps, GNOME Settings and its background apply.
 
 Settings for the session go in `~/.config/PawShell/session.env`, one
 `NAME=value` per line:
@@ -103,7 +108,7 @@ Settings for the session go in `~/.config/PawShell/session.env`, one
 | Setting | Effect |
 |---|---|
 | `PAWSHELL_WM=xfwm4` | Another window manager instead of Openbox. |
-| `QT_QPA_PLATFORMTHEME=kde` | Qt apps with KDE's platform theme (needs `plasma-integration`) instead of the portal's. |
+| `QT_QPA_PLATFORMTHEME=kde` | Qt apps with KDE's platform theme (needs `plasma-integration`) instead of the portal's; the default with KDE Plasma as the home desktop. |
 | `PAWSHELL_COMPOSITOR=off` | No compositor (square windows), e.g. if picom misbehaves with your graphics driver. |
 | `PAWSHELL_PICOM_BACKEND=glx` | picom's backend. By default GLX (`picom.conf`); `xrender` when the OpenGL is software, as `glxinfo` (mesa-demos) reports, or, without it, when there is no GPU driver: no render node in `/dev/dri`, no `/dev/nvidiactl` (virtual machines): GLX there leaves windows black. In that case picom also repaints the whole screen (`--no-use-damage`): repainting only what changed leaves black patches on some drivers. |
 | `PAWSHELL_XRANDR="--output HDMI-1 --mode 2560x1440"` | Display modes at session start, as xrandr's arguments. Without it, KDE Plasma's saved display layout (KScreen) is applied when there is one. |
@@ -138,7 +143,7 @@ The FreeBSD way is a package, which pkg(8) tracks, updates and removes:
 
 ```sh
 pkg install rustup-init pkgconf libxcb libxkbcommon vulkan-loader libglvnd \
-  dbus glib dconf openbox picom setxkbmap xdg-utils cantarell-fonts gnome-backgrounds
+  dbus openbox picom setxkbmap xdg-utils
 rustup-init -y --profile minimal --default-toolchain none   # as yourself
 cargo xtask dist                         # = make dist: target/dist/PawShell-<version>-freebsd15-x86_64.pkg
 pkg install ./target/dist/PawShell-*.pkg # as root; pkg delete pawshell removes it

@@ -165,6 +165,22 @@ pub struct DesktopConfig {
     pub wallpaper: Option<PathBuf>,
     /// How the explicit wallpaper covers the display.
     pub wallpaper_fit: crate::WallpaperFit,
+    /// Freedesktop systems: the desktop environment whose settings PawShell
+    /// follows where no standard says (background, font) and whose tools
+    /// it opens. `auto`: the installed one whose session ran last.
+    pub home: HomeDesktop,
+}
+
+/// See [`DesktopConfig::home`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HomeDesktop {
+    #[default]
+    Auto,
+    Kde,
+    Gnome,
+    /// None: PawShell's own defaults.
+    None,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

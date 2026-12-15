@@ -98,7 +98,7 @@ pub(super) fn wallpaper(dark: bool) -> Wallpaper {
     Wallpaper { image, fit, color }
 }
 
-fn file_of_uri(uri: &str) -> Option<PathBuf> {
+pub(super) fn file_of_uri(uri: &str) -> Option<PathBuf> {
     let path = uri.strip_prefix("file://").unwrap_or(uri);
     // Percent-decoding: spaces and non-ASCII names.
     let bytes = path.as_bytes();
@@ -125,7 +125,7 @@ fn file_of_uri(uri: &str) -> Option<PathBuf> {
 /// GNOME's timed backgrounds (XML) by their first picture; JPEG XL and SVG
 /// (what GNOME and Fedora ship) converted once to a PNG in the cache, as
 /// Windows keeps a transcoded copy of its wallpaper.
-fn displayable(path: &Path, dark: bool) -> Option<PathBuf> {
+pub(super) fn displayable(path: &Path, dark: bool) -> Option<PathBuf> {
     let ext = path.extension()?.to_str()?.to_lowercase();
     match ext.as_str() {
         "xml" => {
@@ -226,6 +226,19 @@ fn decode_jxl(path: &Path) -> Option<image::DynamicImage> {
         3 => image::RgbImage::from_raw(w, h, buf).map(image::DynamicImage::ImageRgb8),
         _ => None,
     }
+}
+
+/// GNOME Settings' panel for `page`.
+pub(super) fn settings_panel(page: super::SettingsPage) -> Option<&'static str> {
+    use super::SettingsPage::*;
+    Some(match page {
+        Main => return None,
+        Background => "background",
+        Sound => "sound",
+        Network => "network",
+        WiFi => "wifi",
+        Bluetooth => "bluetooth",
+    })
 }
 
 /// Calls `changed` (on a thread of its own) whenever the look or the
