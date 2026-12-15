@@ -377,7 +377,22 @@ impl Tracker {
             });
         }
         if pid == self.own_pid {
-            return None;
+            // The shell's own app windows (Settings): their title names them.
+            if !crate::shell_role::is_marked_app_window(window) {
+                return None;
+            }
+            let title = window_title(window);
+            return Some(WindowInfo {
+                id: WindowId {
+                    backend: BackendKind::Win32,
+                    raw: window.0 as usize as u64,
+                },
+                app: AppId(format!("pawshell:{}", title.to_lowercase())),
+                app_name: title.clone(),
+                title,
+                minimized: unsafe { IsIconic(window).as_bool() },
+                exe_path: None,
+            });
         }
         let host_path = self.process(pid)?.path.clone();
         let app_pid = process::effective_pid(window, pid, &host_path);
@@ -549,8 +564,9 @@ impl WindowBackend for Win32Backend {
 
     fn window_icon(&self, window: WindowId, size: u32) -> Option<IconData> {
         let h = hwnd(window.raw);
-        if x11_class(h).is_some() {
-            // An X client's: the icon it gave its window, not ours.
+        // An X client's, or one of the shell's own app windows: the icon
+        // given to the window, not the process's.
+        if x11_class(h).is_some() || crate::shell_role::is_marked_app_window(h) {
             return icon::window_hicon(h);
         }
         let host_pid = process::window_pid(h);

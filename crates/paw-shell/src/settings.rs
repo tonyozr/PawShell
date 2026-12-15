@@ -1,0 +1,1146 @@
+//! PawShell Settings: the everyday part of config.toml in a small window,
+//! after macOS' System Settings. A sidebar of sections; each section a few
+//! rounded groups of rows: a switch, a segmented choice or a stepper.
+//! Changes are saved and take effect at once (a few after a restart, which
+//! the window offers). The rest of the settings, and comments, stay in the
+//! file: "Edit config.toml…" at the bottom of the sidebar, or the paw
+//! menu's item with Alt held.
+//!
+//! An ordinary window of the platform's: its own title bar, moved,
+//! minimised and closed the system's way; one at a time.
+
+use std::cell::RefCell;
+
+use gpui::{
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, ElementId, Entity, FocusHandle,
+    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, TitlebarOptions,
+    Window, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
+    WindowHandle, WindowKind, WindowOptions, div, hsla, img, point, prelude::FluentBuilder, px,
+    size, svg,
+};
+use paw_core::WallpaperFit;
+use paw_core::config::{Config, HomeDesktop, SessionKind, Toggle};
+
+use crate::platform;
+use crate::state::ShellState;
+use crate::theme::ui_font;
+
+const WIDTH: f32 = 700.;
+const HEIGHT: f32 = 500.;
+const SIDEBAR: f32 = 210.;
+const ROW: f32 = 40.;
+
+thread_local! {
+    static OPEN: RefCell<Option<WindowHandle<SettingsView>>> = const { RefCell::new(None) };
+}
+
+const TITLE: &str = "PawShell Settings";
+
+/// Opens the Settings window, or brings it to the front if it is open.
+pub fn show(state: Entity<ShellState>, cx: &mut App) {
+    if let Some(handle) = OPEN.with(|o| *o.borrow())
+        && handle
+            .update(cx, |_, window, _| window.activate_window())
+            .is_ok()
+    {
+        return;
+    }
+    open(Section::MenuBar, state, cx);
+}
+
+/// Opens it at a section named by its title ("dock", "sign-in"; for
+/// development).
+pub fn open_at(name: &str, state: Entity<ShellState>, cx: &mut App) {
+    let section = Section::all()
+        .into_iter()
+        .find(|s| s.title().replace(' ', "-").eq_ignore_ascii_case(name))
+        .unwrap_or(Section::MenuBar);
+    open(section, state, cx);
+}
+
+fn open(section: Section, state: Entity<ShellState>, cx: &mut App) {
+    let Some(display) = cx.primary_display() else {
+        return;
+    };
+    let screen = display.bounds();
+    let panel = size(px(WIDTH), px(HEIGHT).min(screen.size.height - px(120.)));
+    let origin = point(
+        screen.origin.x + (screen.size.width - panel.width) / 2.,
+        screen.origin.y + (screen.size.height - panel.height) * 0.4,
+    );
+    let handle = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin,
+                size: panel,
+            })),
+            titlebar: Some(TitlebarOptions {
+                title: Some(TITLE.into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            focus: true,
+            show: true,
+            kind: WindowKind::Normal,
+            is_movable: true,
+            is_resizable: false,
+            is_minimizable: true,
+            display_id: Some(display.id()),
+            window_background: WindowBackgroundAppearance::Opaque,
+            // The title bar is the system's (the window manager's on X11).
+            window_decorations: Some(WindowDecorations::Server),
+            window_min_size: Some(size(px(560.), px(360.))),
+            app_id: Some("pawshell-settings".into()),
+            ..Default::default()
+        },
+        move |window, cx| {
+            platform::set_window_icon(
+                platform::native_handle(window),
+                window.scale_factor(),
+                paw_ui::settings_icon,
+            );
+            platform::mark_app_window(platform::native_handle(window));
+            window.activate_window();
+            cx.new(|cx| {
+                let mut view = SettingsView::new(state, window, cx);
+                view.section = section;
+                view
+            })
+        },
+    );
+    cx.spawn(async move |_| match handle.await {
+        Ok(handle) => OPEN.with(|o| *o.borrow_mut() = Some(handle)),
+        Err(err) => log::error!("Settings window: {err:#}"),
+    })
+    .detach();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    MenuBar,
+    Dock,
+    Desktop,
+    Session,
+    Windows,
+    X11,
+}
+
+impl Section {
+    /// The sections that mean something on this platform. Signing in
+    /// (pawsession), hosting Windows' own parts, and X11 as a guest (an X
+    /// server next to Windows, PawShell's own) are Windows'; on Linux and
+    /// the BSDs X11 is what the shell runs on, nothing to switch.
+    fn all() -> Vec<Section> {
+        let mut all = vec![Section::MenuBar, Section::Dock, Section::Desktop];
+        if cfg!(windows) {
+            all.extend([Section::Session, Section::Windows, Section::X11]);
+        }
+        all
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Section::MenuBar => "Menu Bar",
+            Section::Dock => "Dock",
+            Section::Desktop => "Desktop",
+            Section::Session => "Sign-in",
+            Section::Windows => "Windows",
+            Section::X11 => "X11",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Section::MenuBar => "menubar",
+            Section::Dock => "dock",
+            Section::Desktop => "picture",
+            Section::Session => "person",
+            Section::Windows => "windows",
+            Section::X11 => "x11",
+        }
+    }
+
+    /// The colour of the icon's tile.
+    fn color(self) -> Hsla {
+        match self {
+            Section::MenuBar => hsla(211. / 360., 0.95, 0.53, 1.),
+            Section::Dock => hsla(250. / 360., 0.55, 0.58, 1.),
+            Section::Desktop => hsla(190. / 360., 0.80, 0.45, 1.),
+            Section::Session => hsla(140. / 360., 0.55, 0.45, 1.),
+            Section::Windows => hsla(205. / 360., 0.85, 0.45, 1.),
+            Section::X11 => hsla(25. / 360., 0.90, 0.55, 1.),
+        }
+    }
+}
+
+pub struct SettingsView {
+    state: Entity<ShellState>,
+    focus: FocusHandle,
+    section: Section,
+    /// What is on disk, as last read or saved.
+    config: Config,
+    /// The file could not be understood: nothing is saved over it.
+    broken: Option<String>,
+    /// Something was changed that only a restart applies.
+    restart: bool,
+}
+
+impl SettingsView {
+    fn new(state: Entity<ShellState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Back in front: the file may have been edited meanwhile.
+        cx.observe_window_activation(window, |view, window, cx| {
+            if window.is_window_active() {
+                view.reread(cx);
+            }
+        })
+        .detach();
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let (config, broken) = match Config::load() {
+            Ok(config) => (config, None),
+            Err(err) => {
+                log::warn!("settings: {err:#}");
+                (state.read(cx).config.clone(), Some(format!("{err:#}")))
+            }
+        };
+        SettingsView {
+            state,
+            focus,
+            section: Section::MenuBar,
+            config,
+            broken,
+            restart: false,
+        }
+    }
+
+    fn reread(&mut self, cx: &mut Context<Self>) {
+        match Config::load() {
+            Ok(config) => {
+                self.config = config;
+                self.broken = None;
+            }
+            Err(err) => self.broken = Some(format!("{err:#}")),
+        }
+        cx.notify();
+    }
+
+    /// Asks for a picture and makes it the wallpaper.
+    fn choose_wallpaper(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.change(|c| c.desktop.wallpaper = Some(path), false, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Changes a setting: on disk first (re-read, so edits made to the file
+    /// meanwhile stay), then in the running shell.
+    fn change(&mut self, edit: impl FnOnce(&mut Config), restart: bool, cx: &mut Context<Self>) {
+        if self.broken.is_some() {
+            return;
+        }
+        let mut config = match Config::load() {
+            Ok(config) => config,
+            Err(err) => {
+                self.broken = Some(format!("{err:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        edit(&mut config);
+        if let Err(err) = config.save() {
+            log::error!("settings: {err:#}");
+            return;
+        }
+        self.config = config.clone();
+        self.restart |= restart;
+        self.state
+            .update(cx, |state, cx| state.set_config(config, cx));
+        cx.notify();
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let sections = Section::all();
+        let at = sections
+            .iter()
+            .position(|s| *s == self.section)
+            .unwrap_or(0);
+        match event.keystroke.key.as_str() {
+            "up" if at > 0 => self.section = sections[at - 1],
+            "down" if at + 1 < sections.len() => self.section = sections[at + 1],
+            _ => return,
+        }
+        cx.notify();
+    }
+}
+
+/// Colours of the window.
+struct Palette {
+    text: Hsla,
+    dim: Hsla,
+    background: Hsla,
+    sidebar: Hsla,
+    group: Hsla,
+    separator: Hsla,
+    /// Track of switches that are off, segmented controls' background.
+    well: Hsla,
+    /// The chosen segment.
+    chosen: Hsla,
+    hover: Hsla,
+    accent: Hsla,
+}
+
+fn palette(appearance: WindowAppearance) -> Palette {
+    let menu = crate::menu::colors(appearance);
+    let dark = matches!(
+        appearance,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    );
+    if dark {
+        Palette {
+            text: menu.text,
+            dim: hsla(0., 0., 1., 0.5),
+            background: hsla(240. / 360., 0.03, 0.12, 1.),
+            sidebar: hsla(240. / 360., 0.03, 0.15, 1.),
+            group: hsla(0., 0., 1., 0.06),
+            separator: hsla(0., 0., 1., 0.08),
+            well: hsla(0., 0., 1., 0.12),
+            chosen: hsla(0., 0., 1., 0.24),
+            hover: hsla(0., 0., 1., 0.07),
+            accent: menu.accent,
+        }
+    } else {
+        Palette {
+            text: menu.text,
+            dim: hsla(0., 0., 0.08, 0.5),
+            background: hsla(0., 0., 0.955, 1.),
+            sidebar: hsla(0., 0., 0.925, 1.),
+            group: hsla(0., 0., 1., 0.75),
+            separator: hsla(0., 0., 0., 0.07),
+            well: hsla(0., 0., 0., 0.08),
+            chosen: hsla(0., 0., 1., 1.),
+            hover: hsla(0., 0., 0., 0.05),
+            accent: menu.accent,
+        }
+    }
+}
+
+/// One line of a group: the setting's name (and a note under it) on the
+/// left, its control on the right.
+fn row(
+    p: &Palette,
+    label: impl Into<SharedString>,
+    note: Option<SharedString>,
+    control: AnyElement,
+) -> AnyElement {
+    div()
+        .min_h(px(ROW))
+        .px(px(12.))
+        .py(px(6.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(16.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .child(div().text_size(px(13.)).child(label.into()))
+                .children(note.map(|n| div().text_size(px(11.)).text_color(p.dim).child(n))),
+        )
+        .child(div().flex_none().child(control))
+        .into_any_element()
+}
+
+/// Rows on one rounded plate, hairlines between them.
+fn group(p: &Palette, rows: Vec<AnyElement>) -> AnyElement {
+    let count = rows.len();
+    let mut plate = div().rounded(px(10.)).bg(p.group).flex().flex_col();
+    for (i, row) in rows.into_iter().enumerate() {
+        plate = plate.child(row);
+        if i + 1 < count {
+            plate = plate.child(div().mx(px(12.)).h(px(1.)).bg(p.separator));
+        }
+    }
+    plate.into_any_element()
+}
+
+/// A few words under a group.
+fn footnote(p: &Palette, text: &'static str) -> AnyElement {
+    div()
+        .px(px(12.))
+        .mt(px(-6.))
+        .text_size(px(11.))
+        .text_color(p.dim)
+        .child(text)
+        .into_any_element()
+}
+
+fn button(p: &Palette, id: impl Into<ElementId>, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px(px(10.))
+        .h(px(24.))
+        .flex()
+        .items_center()
+        .rounded(px(6.))
+        .bg(p.well)
+        .text_size(px(12.))
+        .cursor_pointer()
+        .hover(|s| s.bg(p.chosen))
+        .child(label)
+}
+
+impl SettingsView {
+    /// An on/off switch.
+    fn switch(
+        &self,
+        p: &Palette,
+        id: &'static str,
+        on: bool,
+        set: fn(&mut Config, bool),
+        restart: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const W: f32 = 34.;
+        const H: f32 = 20.;
+        const KNOB: f32 = 16.;
+        div()
+            .id(id)
+            .w(px(W))
+            .h(px(H))
+            .rounded_full()
+            .relative()
+            .cursor_pointer()
+            .bg(if on { p.accent } else { p.well })
+            .child(
+                div()
+                    .absolute()
+                    .top(px((H - KNOB) / 2.))
+                    .left(px(if on { W - KNOB - 2. } else { 2. }))
+                    .size(px(KNOB))
+                    .rounded_full()
+                    .bg(gpui::white())
+                    .shadow_sm(),
+            )
+            .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                view.change(|c| set(c, !on), restart, cx);
+            }))
+            .into_any_element()
+    }
+
+    /// One of a few choices side by side. A value set in the file that
+    /// is not among them shows as "Custom".
+    #[allow(clippy::too_many_arguments)]
+    fn segmented<L: Into<SharedString>, T: PartialEq + Clone + 'static>(
+        &self,
+        p: &Palette,
+        id: &'static str,
+        options: Vec<(L, T)>,
+        current: T,
+        set: fn(&mut Config, T),
+        restart: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut options: Vec<(SharedString, T)> =
+            options.into_iter().map(|(l, v)| (l.into(), v)).collect();
+        if !options.iter().any(|(_, v)| *v == current) {
+            options.push(("Custom".into(), current.clone()));
+        }
+        div()
+            .flex()
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(7.))
+            .bg(p.well)
+            .children(options.into_iter().enumerate().map(|(i, (label, value))| {
+                let chosen = value == current;
+                div()
+                    .id((id, i))
+                    .px(px(10.))
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .when(chosen, |d| {
+                        d.bg(p.chosen).shadow_sm().font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!chosen, |d| d.hover(|s| s.bg(p.hover)))
+                    .child(label)
+                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                        let value = value.clone();
+                        view.change(|c| set(c, value), restart, cx);
+                    }))
+            }))
+            .into_any_element()
+    }
+
+    /// − value +
+    fn stepper(
+        &self,
+        p: &Palette,
+        id: &'static str,
+        shown: String,
+        down: Option<fn(&mut Config)>,
+        up: Option<fn(&mut Config)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let step = |n: usize, sign: &'static str, edit: Option<fn(&mut Config)>| {
+            div()
+                .id((id, n))
+                .size(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .text_size(px(14.))
+                .when_some(edit, |d, edit| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(p.chosen))
+                        .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                            view.change(edit, false, cx);
+                        }))
+                })
+                .when(edit.is_none(), |d| d.text_color(p.dim))
+                .child(sign)
+        };
+        div()
+            .flex()
+            .items_center()
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(7.))
+            .bg(p.well)
+            .child(step(0, "−", down))
+            .child(
+                div()
+                    .min_w(px(44.))
+                    .flex()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .child(shown),
+            )
+            .child(step(1, "+", up))
+            .into_any_element()
+    }
+
+    fn sidebar(&self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let items = Section::all().into_iter().map(|section| {
+            let chosen = section == self.section;
+            div()
+                .id(("section", section as usize))
+                .h(px(30.))
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .rounded(px(7.))
+                .cursor_pointer()
+                .when(chosen, |d| d.bg(p.accent).text_color(gpui::white()))
+                .when(!chosen, |d| d.hover(|s| s.bg(p.hover)))
+                .child(
+                    div()
+                        .size(px(20.))
+                        .flex_none()
+                        .rounded(px(5.))
+                        .bg(section.color())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .path(paw_ui::status_icon(section.icon()))
+                                .size(px(13.))
+                                .text_color(gpui::white()),
+                        ),
+                )
+                .child(div().text_size(px(13.)).child(section.title()))
+                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    view.section = section;
+                    cx.notify();
+                }))
+        });
+        div()
+            .w(px(SIDEBAR))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .p(px(10.))
+            .gap(px(2.))
+            .bg(p.sidebar)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(6.))
+                    .pt(px(6.))
+                    .pb(px(14.))
+                    .child(img(paw_ui::paw(0, 28., window)).size(px(28.)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("PawShell"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(p.dim)
+                                    .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
+                            ),
+                    ),
+            )
+            .children(items)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("edit-file")
+                    .px(px(6.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .text_color(p.dim)
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(p.text))
+                    .child("Edit config.toml…")
+                    .on_click(|_, _, _| crate::desktop::open_config_file()),
+            )
+            .into_any_element()
+    }
+
+    fn page(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let c = self.config.clone();
+        match self.section {
+            Section::MenuBar => {
+                let now = jiff::Zoned::now();
+                let clock = |format: &str| now.strftime(format).to_string();
+                let formats = [
+                    "%a %-d %b  %H:%M",
+                    "%a %H:%M",
+                    "%H:%M",
+                    "%a %-d %b  %-I:%M %p",
+                ];
+                vec![
+                    group(
+                        p,
+                        vec![
+                            row(
+                                p,
+                                "Show the app's menus",
+                                Some("The menus of the window in front, in the menu bar".into()),
+                                self.switch(
+                                    p,
+                                    "global-menu",
+                                    c.menubar.global_menu,
+                                    |c, v| c.menubar.global_menu = v,
+                                    false,
+                                    cx,
+                                ),
+                            ),
+                            row(
+                                p,
+                                "Notification banners",
+                                Some("After restarting PawShell".into()),
+                                self.switch(
+                                    p,
+                                    "notifications",
+                                    c.menubar.notifications,
+                                    |c, v| c.menubar.notifications = v,
+                                    true,
+                                    cx,
+                                ),
+                            ),
+                        ],
+                    ),
+                    group(
+                        p,
+                        vec![row(
+                            p,
+                            "Clock",
+                            None,
+                            self.segmented(
+                                p,
+                                "clock",
+                                formats.iter().map(|f| (clock(f), f.to_string())).collect(),
+                                c.menubar.clock_format.clone(),
+                                |c, v| c.menubar.clock_format = v,
+                                false,
+                                cx,
+                            ),
+                        )],
+                    ),
+                    footnote(
+                        p,
+                        "Drag the icons of the menu bar to arrange them; \
+                         drag one onto Control Center to keep it there.",
+                    ),
+                ]
+            }
+            Section::Dock => vec![
+                group(
+                    p,
+                    vec![
+                        row(
+                            p,
+                            "Size",
+                            None,
+                            self.segmented(
+                                p,
+                                "icon-size",
+                                vec![("Small", 36.), ("Medium", 48.), ("Large", 64.)],
+                                c.dock.icon_size,
+                                |c, v| c.dock.icon_size = v,
+                                false,
+                                cx,
+                            ),
+                        ),
+                        row(
+                            p,
+                            "Magnification",
+                            None,
+                            self.segmented(
+                                p,
+                                "magnification",
+                                vec![("Off", 1.), ("Small", 1.4), ("Large", 1.8)],
+                                c.dock.magnification,
+                                |c, v| c.dock.magnification = v,
+                                false,
+                                cx,
+                            ),
+                        ),
+                    ],
+                ),
+                group(
+                    p,
+                    vec![
+                        row(
+                            p,
+                            "Show running apps",
+                            Some("Apps that are not kept in the dock, while they run".into()),
+                            self.switch(
+                                p,
+                                "show-running",
+                                c.dock.show_running,
+                                |c, v| c.dock.show_running = v,
+                                false,
+                                cx,
+                            ),
+                        ),
+                        row(
+                            p,
+                            "Show Trash",
+                            None,
+                            self.switch(
+                                p,
+                                "trash",
+                                c.dock.trash,
+                                |c, v| c.dock.trash = v,
+                                false,
+                                cx,
+                            ),
+                        ),
+                    ],
+                ),
+                footnote(
+                    p,
+                    "Drag an app into the dock to keep it there, out of it to remove it.",
+                ),
+            ],
+            Section::Desktop => {
+                let mut rows = Vec::new();
+                match &c.desktop.wallpaper {
+                    Some(path) => {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.display().to_string());
+                        rows.push(row(
+                            p,
+                            "Wallpaper",
+                            Some(name.into()),
+                            div()
+                                .flex()
+                                .gap(px(6.))
+                                .child(button(p, "system-wallpaper", "Use the System's").on_click(
+                                    cx.listener(|view, _: &ClickEvent, _, cx| {
+                                        view.change(|c| c.desktop.wallpaper = None, false, cx);
+                                    }),
+                                ))
+                                .child(button(p, "choose-wallpaper", "Choose…").on_click(
+                                    cx.listener(|view, _: &ClickEvent, _, cx| {
+                                        view.choose_wallpaper(cx)
+                                    }),
+                                ))
+                                .into_any_element(),
+                        ));
+                        rows.push(row(
+                            p,
+                            "Fit",
+                            None,
+                            self.segmented(
+                                p,
+                                "fit",
+                                vec![
+                                    ("Fill", WallpaperFit::Fill),
+                                    ("Fit", WallpaperFit::Fit),
+                                    ("Stretch", WallpaperFit::Stretch),
+                                    ("Center", WallpaperFit::Center),
+                                    ("Tile", WallpaperFit::Tile),
+                                ],
+                                c.desktop.wallpaper_fit,
+                                |c, v| c.desktop.wallpaper_fit = v,
+                                false,
+                                cx,
+                            ),
+                        ));
+                    }
+                    None => rows.push(row(
+                        p,
+                        "Wallpaper",
+                        Some("The system's, as its settings set it".into()),
+                        div()
+                            .flex()
+                            .gap(px(6.))
+                            .child(button(p, "system-settings", "System Settings…").on_click(
+                                |_, _, _| {
+                                    platform::open_settings_page(platform::SettingsPage::Wallpaper)
+                                },
+                            ))
+                            .child(button(p, "choose-wallpaper", "Choose…").on_click(
+                                cx.listener(|view, _: &ClickEvent, _, cx| {
+                                    view.choose_wallpaper(cx)
+                                }),
+                            ))
+                            .into_any_element(),
+                    )),
+                }
+                let mut page = vec![group(p, rows)];
+                if !cfg!(windows) {
+                    page.push(group(
+                        p,
+                        vec![
+                            row(
+                                p,
+                                "Follow the settings of",
+                                Some(
+                                    "Its background, font and tools. After restarting PawShell"
+                                        .into(),
+                                ),
+                                self.segmented(
+                                    p,
+                                    "home",
+                                    vec![
+                                        ("Automatic", HomeDesktop::Auto),
+                                        ("KDE", HomeDesktop::Kde),
+                                        ("GNOME", HomeDesktop::Gnome),
+                                        ("None", HomeDesktop::None),
+                                    ],
+                                    c.desktop.home,
+                                    |c, v| c.desktop.home = v,
+                                    true,
+                                    cx,
+                                ),
+                            ),
+                            row(
+                                p,
+                                "Tell X apps the look",
+                                Some(
+                                    "Theme, icons and font, through XSETTINGS, when no other \
+                                 desktop's service does. After restarting PawShell"
+                                        .into(),
+                                ),
+                                self.segmented(
+                                    p,
+                                    "xsettings",
+                                    vec![
+                                        ("Automatic", Toggle::Auto),
+                                        ("Always", Toggle::On),
+                                        ("Never", Toggle::Off),
+                                    ],
+                                    c.x11.xsettings,
+                                    |c, v| c.x11.xsettings = v,
+                                    true,
+                                    cx,
+                                ),
+                            ),
+                        ],
+                    ));
+                }
+                page
+            }
+            Section::Session => {
+                let secs = c.session.timeout_secs;
+                vec![
+                    group(
+                        p,
+                        vec![
+                            row(
+                                p,
+                                "Start",
+                                Some("The session started after signing in".into()),
+                                self.segmented(
+                                    p,
+                                    "session",
+                                    vec![
+                                        ("PawShell", SessionKind::PawShell),
+                                        ("Explorer", SessionKind::Native),
+                                    ],
+                                    c.session.default,
+                                    |c, v| c.session.default = v,
+                                    false,
+                                    cx,
+                                ),
+                            ),
+                            row(
+                                p,
+                                "Remember the last choice",
+                                None,
+                                self.switch(
+                                    p,
+                                    "remember",
+                                    c.session.remember_last,
+                                    |c, v| c.session.remember_last = v,
+                                    false,
+                                    cx,
+                                ),
+                            ),
+                            row(
+                                p,
+                                "Time to choose",
+                                Some(if secs == 0 {
+                                    "Starts at once; hold Shift while signing in to choose".into()
+                                } else {
+                                    "Before the session starts by itself".into()
+                                }),
+                                self.stepper(
+                                    p,
+                                    "timeout",
+                                    if secs == 0 {
+                                        "None".into()
+                                    } else {
+                                        format!("{secs} s")
+                                    },
+                                    (secs > 0).then_some(
+                                        (|c: &mut Config| c.session.timeout_secs -= 1)
+                                            as fn(&mut Config),
+                                    ),
+                                    (secs < 30).then_some(
+                                        (|c: &mut Config| c.session.timeout_secs += 1)
+                                            as fn(&mut Config),
+                                    ),
+                                    cx,
+                                ),
+                            ),
+                        ],
+                    ),
+                    footnote(p, "Takes effect the next time you sign in."),
+                ]
+            }
+            Section::Windows => vec![group(
+                p,
+                vec![row(
+                    p,
+                    "Host the immersive shell",
+                    Some(
+                        "Lets Settings, Calculator and other Store apps start \
+                             without Explorer. After restarting PawShell"
+                            .into(),
+                    ),
+                    self.switch(
+                        p,
+                        "immersive",
+                        c.windows.immersive_shell,
+                        |c, v| c.windows.immersive_shell = v,
+                        true,
+                        cx,
+                    ),
+                )],
+            )],
+            Section::X11 => {
+                let toggles = || {
+                    vec![
+                        ("Auto", Toggle::Auto),
+                        ("On", Toggle::On),
+                        ("Off", Toggle::Off),
+                    ]
+                };
+                vec![
+                    group(
+                        p,
+                        vec![
+                            row(
+                                p,
+                                "Connect to an X display",
+                                Some("Auto: when DISPLAY is set".into()),
+                                self.segmented(
+                                    p,
+                                    "x11",
+                                    toggles(),
+                                    c.x11.enabled,
+                                    |c, v| c.x11.enabled = v,
+                                    true,
+                                    cx,
+                                ),
+                            ),
+                            row(
+                                p,
+                                "PawShell's own X server",
+                                Some("Auto: when there is no X display. Experimental".into()),
+                                self.segmented(
+                                    p,
+                                    "x-server",
+                                    toggles(),
+                                    c.x11.server,
+                                    |c, v| c.x11.server = v,
+                                    true,
+                                    cx,
+                                ),
+                            ),
+                        ],
+                    ),
+                    footnote(p, "These take effect after restarting PawShell."),
+                ]
+            }
+        }
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(crate::theme::appearance(window));
+        let sidebar = self.sidebar(&p, window, cx);
+        let page = self.page(&p, cx);
+        let notice = if let Some(err) = &self.broken {
+            Some(
+                div()
+                    .m(px(16.))
+                    .mt(px(0.))
+                    .p(px(12.))
+                    .rounded(px(10.))
+                    .bg(hsla(0., 0.8, 0.5, 0.15))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("config.toml has a mistake: nothing is saved until it is fixed"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.dim)
+                            .child(err.clone()),
+                    )
+                    .into_any_element(),
+            )
+        } else if self.restart {
+            Some(
+                div()
+                    .m(px(16.))
+                    .mt(px(0.))
+                    .px(px(12.))
+                    .h(px(44.))
+                    .rounded(px(10.))
+                    .bg(p.group)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .child("Some changes take effect when PawShell restarts."),
+                    )
+                    .child(
+                        div()
+                            .id("restart")
+                            .px(px(12.))
+                            .h(px(26.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.))
+                            .bg(p.accent)
+                            .text_color(gpui::white())
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .child("Restart PawShell")
+                            .on_click(|_, _, cx| crate::desktop::restart_shell(cx)),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+        let content = div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .child(
+                div()
+                    .px(px(24.))
+                    .pt(px(20.))
+                    .pb(px(14.))
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(self.section.title()),
+            )
+            .child(
+                div()
+                    .id("page")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .px(px(16.))
+                    .pb(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .children(page),
+            )
+            .children(notice);
+        div()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down))
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .font_family(ui_font())
+            .text_color(p.text)
+            .bg(p.background)
+            .child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .flex()
+                    .child(sidebar)
+                    .child(div().w(px(1.)).h_full().bg(p.separator))
+                    .child(content),
+            )
+    }
+}

@@ -274,6 +274,18 @@ impl Config {
         }
     }
 
+    /// Reads the config as it is on disk; an error when the file cannot
+    /// be read or understood (so it is not overwritten with defaults).
+    /// The defaults when there is no file yet.
+    pub fn load() -> anyhow::Result<Config> {
+        let path = Self::path().context("no config directory")?;
+        match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("{}", path.display())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
     pub fn save(&self) -> anyhow::Result<()> {
         let path = Self::path().context("no config directory")?;
         if let Some(dir) = path.parent() {

@@ -326,3 +326,68 @@ pub(crate) fn difference(small: &IconData, big: &IconData) -> f32 {
     }
     total / (sw * sh * 4) as f32
 }
+
+/// Gives a window of ours its own icon (title bar, Alt+Tab, taskbar):
+/// `small` for the title bar, `big` for the rest. The handles live as long
+/// as the process, as such window icons usually do.
+pub fn set_window_icon(hwnd: isize, small: &IconData, big: &IconData) {
+    use windows::Win32::UI::WindowsAndMessaging::{ICON_SMALL, SendMessageW, WM_SETICON};
+    let window = HWND(hwnd as *mut _);
+    for (kind, icon) in [(ICON_SMALL, small), (ICON_BIG, big)] {
+        match make_hicon(icon) {
+            Some(handle) => unsafe {
+                SendMessageW(
+                    window,
+                    WM_SETICON,
+                    Some(WPARAM(kind as usize)),
+                    Some(LPARAM(handle.0 as isize)),
+                );
+            },
+            None => log::warn!("window icon: cannot make a {} px icon", icon.width),
+        }
+    }
+}
+
+/// An HICON from straight BGRA pixels.
+fn make_hicon(icon: &IconData) -> Option<HICON> {
+    use windows::Win32::Graphics::Gdi::{CreateBitmap, CreateDIBSection};
+    use windows::Win32::UI::WindowsAndMessaging::CreateIconIndirect;
+    let (w, h) = (icon.width as i32, icon.height as i32);
+    if w <= 0 || h <= 0 || icon.bgra.len() != (w * h * 4) as usize {
+        return None;
+    }
+    unsafe {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let color = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(color.0));
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(icon.bgra.as_ptr(), bits as *mut u8, icon.bgra.len());
+        // The alpha channel does the masking; the mask only has to exist.
+        let mask_bytes = vec![0u8; (((w + 15) / 16) * 2 * h) as usize];
+        let mask = CreateBitmap(w, h, 1, 1, Some(mask_bytes.as_ptr() as *const _));
+        let made = CreateIconIndirect(&ICONINFO {
+            fIcon: true.into(),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask,
+            hbmColor: color,
+        });
+        let _ = DeleteObject(HGDIOBJ(color.0));
+        let _ = DeleteObject(HGDIOBJ(mask.0));
+        made.ok()
+    }
+}

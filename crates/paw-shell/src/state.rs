@@ -941,6 +941,20 @@ impl ShellState {
         cx.notify();
     }
 
+    /// Takes settings changed in the Settings window (already saved):
+    /// lighter than a reload, the pins and their icons stay.
+    pub fn set_config(&mut self, config: Config, cx: &mut Context<Self>) {
+        let desktop_changed = self.config.desktop.wallpaper != config.desktop.wallpaper
+            || self.config.desktop.wallpaper_fit != config.desktop.wallpaper_fit;
+        self.config = config;
+        if desktop_changed {
+            self.reload_appearance(cx);
+        }
+        self.refresh_menu(cx);
+        cx.notify();
+        cx.refresh_windows();
+    }
+
     pub fn reload_config(&mut self, cx: &mut Context<Self>) {
         self.config = Config::load_or_create();
         self.pins = self

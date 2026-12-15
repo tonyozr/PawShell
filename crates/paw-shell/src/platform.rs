@@ -17,6 +17,47 @@ pub enum ShellRole {
     Banner,
 }
 
+/// An ordinary window of the shell's own (Settings): the dock lists it
+/// like an app's. (X11 lists every ordinary window already.)
+pub fn mark_app_window(handle: NativeHandle) {
+    #[cfg(windows)]
+    if let NativeHandle::Win32(hwnd) = handle {
+        paw_win32::shell_role::mark_app_window(hwnd);
+    }
+    #[cfg(not(windows))]
+    let _ = handle;
+}
+
+/// Gives one of our ordinary windows its own icon (GPUI gives every
+/// window the executable's).
+/// `scale`: the window's scale factor (Windows draws its icon in device px).
+pub fn set_window_icon(handle: NativeHandle, scale: f32, icon: fn(u32) -> paw_core::IconData) {
+    #[cfg(not(windows))]
+    let _ = scale;
+    match handle {
+        #[cfg(windows)]
+        NativeHandle::Win32(hwnd) => {
+            let small = icon((16. * scale).round() as u32);
+            // Big enough for the dock too (Windows scales it down for Alt+Tab).
+            let big = icon((64. * scale).round().max(128.) as u32);
+            paw_win32::set_window_icon(hwnd, &small, &big);
+        }
+        NativeHandle::X11(xid) => {
+            if let Some(client) = x11_roles() {
+                let sizes: Vec<_> = [16, 32, 48, 64, 128].map(icon).into();
+                let icons: Vec<_> = sizes
+                    .iter()
+                    .map(|i| (i.width, i.height, i.bgra.as_slice()))
+                    .collect();
+                if let Err(err) = client.set_icon(xid, &icons) {
+                    log::warn!("X11: window icon: {err:#}");
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Native handle of one of our own GPUI windows.
 #[derive(Clone, Copy, Debug)]
 pub enum NativeHandle {
@@ -893,6 +934,7 @@ pub enum SettingsPage {
     Network,
     WiFi,
     Bluetooth,
+    Wallpaper,
 }
 
 /// Opens a page of the system's settings.
@@ -903,6 +945,7 @@ pub fn open_settings_page(page: SettingsPage) {
             SettingsPage::Network => "ms-settings:network",
             SettingsPage::WiFi => "ms-settings:network-wifi",
             SettingsPage::Bluetooth => "ms-settings:bluetooth",
+            SettingsPage::Wallpaper => "ms-settings:personalization-background",
         },
         &[],
     );
@@ -911,6 +954,7 @@ pub fn open_settings_page(page: SettingsPage) {
         SettingsPage::Network => paw_freedesktop::home::SettingsPage::Network,
         SettingsPage::WiFi => paw_freedesktop::home::SettingsPage::WiFi,
         SettingsPage::Bluetooth => paw_freedesktop::home::SettingsPage::Bluetooth,
+        SettingsPage::Wallpaper => paw_freedesktop::home::SettingsPage::Background,
     });
 }
 

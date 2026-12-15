@@ -30,7 +30,7 @@ pub mod wallpaper_service;
 pub mod win_key;
 mod window_bands;
 
-pub use icon::file_icon;
+pub use icon::{file_icon, set_window_icon};
 pub use tracker::{Win32Backend, start};
 
 use windows::Win32::Foundation::HWND;

@@ -186,11 +186,15 @@ impl DesktopView {
             })
             .detach();
         }
-        if std::env::var_os("PAWSHELL_DEMO_MENU").is_some() {
+        if let Some(demo) = std::env::var_os("PAWSHELL_DEMO_MENU") {
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let _ =
                     this.update_in(cx, |view, window, cx| view.show_menu(SLOT_LOGO, window, cx));
+                // PAWSHELL_DEMO_MENU=paw: the paw menu stays open.
+                if demo == "paw" {
+                    return;
+                }
                 // Then switch menus, as pointing at another title does.
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let _ =
@@ -424,6 +428,7 @@ const CMD_SHUT_DOWN: u64 = 13;
 const CMD_APPS: u64 = 6;
 const CMD_ABOUT: u64 = 7;
 const CMD_TASK_MANAGER: u64 = 8;
+const CMD_SETTINGS_FILE: u64 = 9;
 
 /// The paw menu.
 fn shell_menu() -> Vec<MenuItem> {
@@ -433,7 +438,9 @@ fn shell_menu() -> Vec<MenuItem> {
         MenuItem::command("System Settings…", CMD_SYSTEM_SETTINGS),
         // What macOS calls Force Quit…: see what runs, end what hangs.
         MenuItem::command("Task Manager…", CMD_TASK_MANAGER).shortcut(TASK_MANAGER_SHORTCUT),
-        MenuItem::command("PawShell Settings…", CMD_SETTINGS),
+        // With Alt held: the file the settings are kept in, as text.
+        MenuItem::command("PawShell Settings…", CMD_SETTINGS)
+            .alternate(MenuItem::command("Edit config.toml…", CMD_SETTINGS_FILE)),
         MenuItem::command("Reload Settings", CMD_RELOAD),
         MenuItem::separator(),
         MenuItem::command("Lock Screen", CMD_LOCK),
@@ -458,11 +465,8 @@ fn run_shell_command(id: u64, state: &Entity<ShellState>, cx: &mut App) {
     match id {
         CMD_APPS => crate::apps::toggle(cx),
         CMD_ABOUT => crate::about::toggle(cx),
-        CMD_SETTINGS => {
-            if let Some(path) = paw_core::config::Config::path() {
-                platform::open_path(&path);
-            }
-        }
+        CMD_SETTINGS => crate::settings::show(state.clone(), cx),
+        CMD_SETTINGS_FILE => open_config_file(),
         CMD_SYSTEM_SETTINGS => {
             platform::open_system_settings();
         }
@@ -472,25 +476,38 @@ fn run_shell_command(id: u64, state: &Entity<ShellState>, cx: &mut App) {
         CMD_SIGN_OUT => platform::power(platform::Power::SignOut),
         CMD_RESTART => platform::power(platform::Power::Restart),
         CMD_SHUT_DOWN => platform::power(platform::Power::ShutDown),
-        CMD_RESTART_SHELL => {
-            // Restarting by hand is also how to try what failed again.
-            platform::retry_immersive();
-            if std::env::var_os("PAWSHELL_SUPERVISED").is_some() {
-                // pawsession starts us again.
-                platform::exit(RESTART_EXIT_CODE);
-            }
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = std::process::Command::new(exe).spawn();
-            }
-            platform::exiting();
-            cx.quit();
-        }
+        CMD_RESTART_SHELL => restart_shell(cx),
         CMD_QUIT_SHELL => {
             platform::exiting();
             cx.quit();
         }
         _ => {}
     }
+}
+
+/// Opens config.toml in the text editor (the settings in full).
+pub fn open_config_file() {
+    if let Some(path) = paw_core::config::Config::path() {
+        if !path.exists() {
+            paw_core::config::Config::load_or_create();
+        }
+        platform::open_path(&path);
+    }
+}
+
+/// Starts PawShell again (pawsession does when it supervises us).
+pub fn restart_shell(cx: &mut App) {
+    // Restarting by hand is also how to try what failed again.
+    platform::retry_immersive();
+    if std::env::var_os("PAWSHELL_SUPERVISED").is_some() {
+        // pawsession starts us again.
+        platform::exit(RESTART_EXIT_CODE);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).spawn();
+    }
+    platform::exiting();
+    cx.quit();
 }
 
 /// Is this the app's Help menu title (in common languages)?

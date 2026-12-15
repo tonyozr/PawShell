@@ -13,7 +13,7 @@ use std::time::Duration;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, FocusHandle, Hsla, InteractiveElement,
     IntoElement, KeyDownEvent, ModifiersChangedEvent, ParentElement, Pixels, Point, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, WindowAppearance,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, font, hsla, point,
     prelude::FluentBuilder, px, size,
 };
@@ -527,6 +527,10 @@ struct MenuView {
     /// Alt is held: rows with an alternate show it.
     alt: bool,
     _activation: Subscription,
+    /// Watches Alt: the menu does not always have the keyboard (on
+    /// Windows the app it belongs to may keep it), so the key's changes
+    /// would not reach it.
+    _alt_watch: Option<Task<()>>,
 }
 
 impl MenuView {
@@ -540,6 +544,8 @@ impl MenuView {
     ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // As the app gave them, whatever Alt does.
+        let own_items = items.clone();
         // Opened with Alt held: the alternates show from the start.
         let alt = crate::platform::alt_held();
         if alt {
@@ -558,10 +564,23 @@ impl MenuView {
         } else {
             None
         };
+        let alt_watch = cfg!(windows).then(|| {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(40))
+                        .await;
+                    let held = crate::platform::alt_held();
+                    if this.update(cx, |view, cx| view.set_alt(held, cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
         MenuView {
             press: None,
             session,
-            own_items: items.clone(),
+            own_items,
             items,
             search,
             query: String::new(),
@@ -572,6 +591,18 @@ impl MenuView {
             focus,
             alt,
             _activation: activation,
+            _alt_watch: alt_watch,
+        }
+    }
+
+    /// Alt pressed or let go: rows with an alternate show the other one.
+    fn set_alt(&mut self, alt: bool, cx: &mut Context<Self>) {
+        if alt != self.alt {
+            self.alt = alt;
+            for item in &mut self.items {
+                item.swap_alternate();
+            }
+            cx.notify();
         }
     }
 
@@ -725,6 +756,11 @@ impl MenuView {
         }
         if self.query.trim().is_empty() {
             self.items = self.own_items.clone();
+            if self.alt {
+                for item in &mut self.items {
+                    item.swap_alternate();
+                }
+            }
             self.showing_results = false;
             self.selected = None;
         } else {
@@ -988,13 +1024,7 @@ impl Render for MenuView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .on_modifiers_changed(cx.listener(|view, event: &ModifiersChangedEvent, _, cx| {
-                if event.modifiers.alt != view.alt {
-                    view.alt = event.modifiers.alt;
-                    for item in &mut view.items {
-                        item.swap_alternate();
-                    }
-                    cx.notify();
-                }
+                view.set_alt(event.modifiers.alt, cx)
             }))
             .size_full()
             .flex()

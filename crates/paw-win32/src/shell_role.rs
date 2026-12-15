@@ -313,3 +313,28 @@ pub fn set_client_shape(raw_hwnd: isize, shape: Option<(i32, i32, i32, i32, i32)
         SetWindowRgn(window, Some(region), true);
     }
 }
+
+/// Marks a window of the shell's process as an app window of its own (the
+/// Settings window): listed in the dock under its title, unlike the shell's
+/// surfaces, which the window tracker leaves out.
+pub fn mark_app_window(raw_hwnd: isize) {
+    let window = HWND(raw_hwnd as *mut _);
+    unsafe {
+        let _ = SetPropW(
+            window,
+            APP_WINDOW_PROP,
+            Some(windows::Win32::Foundation::HANDLE(std::ptr::dangling_mut())),
+        );
+        // A name change makes the tracker look at the window again.
+        let mut title = [0u16; 256];
+        let len = GetWindowTextW(window, &mut title) as usize;
+        let _ = SetWindowTextW(window, windows::core::PCWSTR(title[..=len].as_ptr()));
+    }
+}
+
+/// See [`mark_app_window`].
+pub(crate) fn is_marked_app_window(window: HWND) -> bool {
+    unsafe { !GetPropW(window, APP_WINDOW_PROP).is_invalid() }
+}
+
+const APP_WINDOW_PROP: windows::core::PCWSTR = w!("PawShell.AppWindow");

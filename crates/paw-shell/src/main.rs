@@ -13,6 +13,7 @@ mod menu;
 mod motion;
 mod notify;
 mod platform;
+mod settings;
 mod sound;
 mod state;
 mod theme;
@@ -254,6 +255,17 @@ fn main() {
                             sound::toggle(anchor, audio, cx)
                         });
                     }
+                })
+                .detach();
+            }
+            // The Settings window, at a section: PAWSHELL_DEMO_SETTINGS=dock.
+            if let Ok(section) = std::env::var("PAWSHELL_DEMO_SETTINGS") {
+                let state = state.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(3))
+                        .await;
+                    cx.update(|cx| settings::open_at(&section, state, cx));
                 })
                 .detach();
             }

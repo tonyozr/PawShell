@@ -233,6 +233,32 @@ impl RoleClient {
         Ok(())
     }
 
+    /// Gives a window of ours its icons (`_NET_WM_ICON`): each straight
+    /// BGRA, as many sizes as given.
+    pub fn set_icon(&self, window: Window, icons: &[(u32, u32, &[u8])]) -> anyhow::Result<()> {
+        let mut data: Vec<u32> = Vec::new();
+        for &(w, h, bgra) in icons {
+            data.push(w);
+            data.push(h);
+            // ARGB in a CARDINAL each: BGRA bytes read little-endian.
+            data.extend(
+                bgra.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| u32::from_le_bytes(*p)),
+            );
+        }
+        self.conn.change_property32(
+            PropMode::REPLACE,
+            window,
+            self.atoms._NET_WM_ICON,
+            AtomEnum::CARDINAL,
+            &data,
+        )?;
+        self.conn.flush()?;
+        Ok(())
+    }
+
     /// Moves and resizes a window (physical px, root coordinates).
     pub fn configure(&self, window: Window, x: i32, y: i32, w: u32, h: u32) -> anyhow::Result<()> {
         self.conn.configure_window(
