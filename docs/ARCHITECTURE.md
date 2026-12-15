@@ -550,6 +550,18 @@ Own X server (started: proof of concept in `paw-xserver`)
       minimize and restore, focus). See *Own X server* above.
 - [x] Started by the shell when there is no X display (`x11.server`), with
       `DISPLAY` set for the apps it starts.
+- [x] Experimental: in front of an X display there already
+      (`x11.server = "on"` on Unix). The shell stays on that display; the
+      apps and widgets it starts get our server's `DISPLAY` and
+      `XAUTHORITY` (`paw_core::launch`), and their windows are GPUI's, drawn
+      on that display (`native::x11_display`: its size, pointer, icons,
+      pop-ups' places). What it is for: X apps and dockapps drawn by GPUI,
+      smoothed, wherever GPUI runs. Not shown to the clients: the display's
+      own windows; not shared: its clipboard. Programs the shell runs for
+      itself (screen lock, on-screen keyboard, restart) stay on the display.
+      `x11.server = "widgets"`: the server runs (also with a display
+      there, on Windows too) for the widgets the shell starts only; apps
+      stay on the display there is.
 - [x] Windows X clients create, shown as GPUI windows: core drawing
       primitives and core fonts painted by GPUI, pointer and keys as X
       events, Expose/ConfigureNotify/Map/Unmap/Destroy, WM_DELETE_WINDOW.

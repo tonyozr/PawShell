@@ -202,10 +202,8 @@ pub struct X11Config {
     /// Their native windows mirror X11 windows, so the Win32 backend skips
     /// them while the X11 backend is connected.
     pub server_processes: Vec<String>,
-    /// PawShell's own X server (proof of concept), whose windows are the
-    /// platform's: `auto` starts it when there is no X display, `on` always;
-    /// apps started from PawShell get its `DISPLAY`. Off by default.
-    pub server: Toggle,
+    /// PawShell's own X server (proof of concept): see [`XServer`].
+    pub server: XServer,
     /// PawShell's session tells X apps (GTK above all) the look it follows
     /// through XSETTINGS: `auto` when no other manager (a desktop's own
     /// daemon) does, `on` taking over from one, `off` never.
@@ -218,10 +216,27 @@ impl Default for X11Config {
             enabled: Toggle::Auto,
             display: None,
             server_processes: vec!["vcxsrv.exe".into(), "xwin.exe".into(), "xming.exe".into()],
-            server: Toggle::Off,
+            server: XServer::Off,
             xsettings: Toggle::Auto,
         }
     }
+}
+
+/// When PawShell's own X server runs, and for whom. Its windows are the
+/// platform's (drawn by GPUI); with an X display there already (Unix,
+/// experimental) the shell stays on that display and shows them there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum XServer {
+    /// When there is no X display; then for every app started here.
+    Auto,
+    /// Always, for every app started from PawShell.
+    On,
+    /// Always, for the widgets PawShell starts only (smoothed, drawn by
+    /// GPUI); apps stay on the display there is.
+    Widgets,
+    /// Never (the default).
+    Off,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,9 +322,9 @@ impl Config {
     /// Whether to start PawShell's own X server (see `X11Config::server`).
     pub fn x_server_wanted(&self) -> bool {
         match self.x11.server {
-            Toggle::On => true,
-            Toggle::Off => false,
-            Toggle::Auto => !self.x11_wanted(),
+            XServer::On | XServer::Widgets => true,
+            XServer::Off => false,
+            XServer::Auto => !self.x11_wanted(),
         }
     }
 
@@ -325,6 +340,14 @@ impl Config {
 #[cfg(test)]
 mod dock_tests {
     use super::*;
+
+    #[test]
+    fn x_server_modes() {
+        let parse = |text: &str| toml::from_str::<X11Config>(text).unwrap().server;
+        assert_eq!(parse("server = \"on\""), XServer::On);
+        assert_eq!(parse("server = \"widgets\""), XServer::Widgets);
+        assert_eq!(parse(""), XServer::Off);
+    }
 
     #[test]
     fn folders_round_trip() {

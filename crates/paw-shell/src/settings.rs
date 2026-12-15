@@ -20,7 +20,7 @@ use gpui::{
     size, svg,
 };
 use paw_core::WallpaperFit;
-use paw_core::config::{Config, HomeDesktop, SessionKind, Toggle};
+use paw_core::config::{Config, HomeDesktop, SessionKind, Toggle, XServer};
 
 use crate::platform;
 use crate::state::ShellState;
@@ -143,13 +143,14 @@ enum Section {
 impl Section {
     /// The sections that mean something on this platform. Signing in
     /// (pawsession), hosting Windows' own parts, and X11 as a guest (an X
-    /// server next to Windows, PawShell's own) are Windows'; on Linux and
-    /// the BSDs X11 is what the shell runs on, nothing to switch.
+    /// server next to Windows) are Windows'. On Linux and the BSDs X11 is
+    /// what the shell runs on: its section has only PawShell's own server.
     fn all() -> Vec<Section> {
         let mut all = vec![Section::MenuBar, Section::Dock, Section::Desktop];
         if cfg!(windows) {
-            all.extend([Section::Session, Section::Windows, Section::X11]);
+            all.extend([Section::Session, Section::Windows]);
         }
+        all.push(Section::X11);
         all
     }
 
@@ -1098,41 +1099,59 @@ impl SettingsView {
                         ("Off", Toggle::Off),
                     ]
                 };
-                vec![
-                    group(
+                // Connecting is Windows' choice (an X server next to it);
+                // elsewhere the shell runs on X11 anyway.
+                let mut rows = Vec::new();
+                if cfg!(windows) {
+                    rows.push(row(
                         p,
-                        vec![
-                            row(
-                                p,
-                                "Connect to an X display",
-                                Some("Auto: when DISPLAY is set".into()),
-                                self.segmented(
-                                    p,
-                                    "x11",
-                                    toggles(),
-                                    c.x11.enabled,
-                                    |c, v| c.x11.enabled = v,
-                                    true,
-                                    cx,
-                                ),
-                            ),
-                            row(
-                                p,
-                                "PawShell's own X server",
-                                Some("Auto: when there is no X display. Experimental".into()),
-                                self.segmented(
-                                    p,
-                                    "x-server",
-                                    toggles(),
-                                    c.x11.server,
-                                    |c, v| c.x11.server = v,
-                                    true,
-                                    cx,
-                                ),
-                            ),
-                        ],
+                        "Connect to an X display",
+                        Some("Auto: when DISPLAY is set".into()),
+                        self.segmented(
+                            p,
+                            "x11",
+                            toggles(),
+                            c.x11.enabled,
+                            |c, v| c.x11.enabled = v,
+                            true,
+                            cx,
+                        ),
+                    ));
+                }
+                rows.push(row(
+                    p,
+                    "PawShell's own X server",
+                    Some(
+                        "Auto: when there is no X display. On: also in \
+                         front of one, for the apps started here. Widgets: \
+                         for widgets only. Experimental"
+                            .into(),
                     ),
-                    footnote(p, "These take effect after restarting PawShell."),
+                    self.segmented(
+                        p,
+                        "x-server",
+                        vec![
+                            ("Auto", XServer::Auto),
+                            ("On", XServer::On),
+                            ("Widgets", XServer::Widgets),
+                            ("Off", XServer::Off),
+                        ],
+                        c.x11.server,
+                        |c, v| c.x11.server = v,
+                        true,
+                        cx,
+                    ),
+                ));
+                vec![
+                    group(p, rows),
+                    footnote(
+                        p,
+                        if cfg!(windows) {
+                            "These take effect after restarting PawShell."
+                        } else {
+                            "Takes effect after restarting PawShell."
+                        },
+                    ),
                 ]
             }
         }

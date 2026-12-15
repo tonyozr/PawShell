@@ -352,7 +352,7 @@ pub fn launch(entry: &DesktopEntry, files: &[String]) -> anyhow::Result<()> {
         .split_first()
         .ok_or_else(|| anyhow::anyhow!("{}: empty Exec", entry.path.display()))?;
     let mut command = Command::new(program);
-    command.args(args);
+    paw_core::launch::app_env(command.args(args));
     if let Some(home) = dirs::home_dir() {
         command.current_dir(home);
     }

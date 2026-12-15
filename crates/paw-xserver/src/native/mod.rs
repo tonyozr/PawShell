@@ -5,6 +5,8 @@
 mod look;
 #[cfg(windows)]
 mod win32;
+#[cfg(unix)]
+mod x11;
 
 use std::sync::Arc;
 
@@ -128,6 +130,13 @@ pub fn platform() -> Arc<dyn Native> {
     {
         none()
     }
+}
+
+/// The X display `name` names (`$DISPLAY` when None), with our server in
+/// front of it (experimental): its size and pointer, our windows on it.
+#[cfg(unix)]
+pub fn x11_display(name: Option<&str>) -> anyhow::Result<Arc<dyn Native>> {
+    x11::X11Display::connect(name)
 }
 
 /// No native windows (Wayland and macOS come later): one empty screen.

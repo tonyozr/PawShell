@@ -54,6 +54,8 @@ gpui_platform = { workspace = true, features = ["x11", "wayland"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+# In front of another X display (`native::x11_display`).
+x11rb.workspace = true
 
 [dev-dependencies]
 x11rb = { workspace = true, features = ["xkb", "xinput", "sync", "present", "dri3", "randr", "cursor", "resource_manager", "glx"] }

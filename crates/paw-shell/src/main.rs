@@ -114,18 +114,51 @@ fn main() {
     let x11_wanted = config.x11_wanted();
     let mut x_server = None;
     if config.x_server_wanted() {
-        match paw_xserver::start(paw_xserver::native::platform()) {
-            Ok(server) => {
-                // Apps started from here find it. SAFETY: nothing reads the
-                // environment concurrently this early (the server's threads
-                // do not).
-                unsafe {
-                    std::env::set_var("DISPLAY", &server.env);
-                    std::env::set_var("XAUTHORITY", &server.xauthority);
+        // In front of an X display there already (experimental): the shell
+        // stays on it and draws our clients' windows there.
+        #[cfg(unix)]
+        let host = x11_wanted.then(|| config.x11.display.clone());
+        #[cfg(unix)]
+        let native = match &host {
+            Some(display) => paw_xserver::native::x11_display(display.as_deref())
+                .inspect_err(|err| log::warn!("X display for our X server: {err:#}"))
+                .ok(),
+            None => Some(paw_xserver::native::platform()),
+        };
+        #[cfg(not(unix))]
+        let native = Some(paw_xserver::native::platform());
+        #[cfg(unix)]
+        let in_front = host.is_some();
+        #[cfg(not(unix))]
+        let in_front = false;
+        match native.map(paw_xserver::start) {
+            Some(Ok(server)) => {
+                let vars = vec![
+                    ("DISPLAY".into(), server.env.clone().into()),
+                    ("XAUTHORITY".into(), server.xauthority.clone().into()),
+                ];
+                paw_core::launch::set_widget_env(vars.clone());
+                if config.x11.server == paw_core::config::XServer::Widgets {
+                    log::info!("X server {} for widgets only", server.env);
+                } else if in_front {
+                    log::info!(
+                        "X server {} in front of the X display (experimental)",
+                        server.env
+                    );
+                    paw_core::launch::set_app_env(vars);
+                } else {
+                    // Apps started from here find it. SAFETY: nothing reads
+                    // the environment concurrently this early (the server's
+                    // threads do not).
+                    unsafe {
+                        std::env::set_var("DISPLAY", &server.env);
+                        std::env::set_var("XAUTHORITY", &server.xauthority);
+                    }
                 }
                 x_server = Some(server);
             }
-            Err(err) => log::warn!("X server not started: {err:#}"),
+            Some(Err(err)) => log::warn!("X server not started: {err:#}"),
+            None => {}
         }
     }
 

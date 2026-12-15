@@ -364,8 +364,10 @@ pub fn launch(command: &str, args: &[String]) {
                 .flatten()
             {
                 Some(entry) => paw_freedesktop::apps::launch(&entry, &args),
-                None => paw_freedesktop::spawn(std::process::Command::new(&command).args(&args))
-                    .map_err(anyhow::Error::from),
+                None => paw_freedesktop::spawn(paw_core::launch::app_env(
+                    std::process::Command::new(&command).args(&args),
+                ))
+                .map_err(anyhow::Error::from),
             };
             if let Err(err) = result {
                 log::error!("cannot start {command}: {err:#}");
@@ -998,7 +1000,7 @@ fn freedesktop_settings(page: paw_freedesktop::home::SettingsPage) -> bool {
         return false;
     };
     let mut process = std::process::Command::new(&command[0]);
-    process.args(&command[1..]);
+    paw_core::launch::app_env(process.args(&command[1..]));
     if let Err(err) = paw_freedesktop::spawn(&mut process) {
         log::error!("{}: {err}", command[0]);
     }

@@ -399,7 +399,8 @@ fn spawn(command: &[String]) -> std::io::Result<Child> {
         .split_first()
         .ok_or_else(|| std::io::Error::other("no command"))?;
     let mut cmd = std::process::Command::new(program);
-    cmd.args(args);
+    // Our X server's DISPLAY, also where the shell itself is on another.
+    paw_core::launch::widget_env(cmd.args(args));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;

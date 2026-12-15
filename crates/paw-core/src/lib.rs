@@ -10,6 +10,7 @@ pub mod appearance;
 pub mod backend;
 pub mod config;
 pub mod icon;
+pub mod launch;
 pub mod menu;
 pub mod model;
 pub mod wallpaper;
