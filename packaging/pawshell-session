@@ -184,8 +184,9 @@ if [ "${PAWSHELL_COMPOSITOR:-auto}" != off ]; then
         # the desktop stays black, menus never show. The XRender backend
         # draws there, so it is the one when the GL is software: as glxinfo
         # (in mesa-demos) says, or, without glxinfo, when there is no GPU
-        # driver (no render node in /dev/dri). It repaints the whole screen
-        # each time: repainting only what changed, on such drivers
+        # driver: no render node in /dev/dri, and no NVIDIA driver (whose
+        # render node needs nvidia-drm). It repaints the whole screen each
+        # time: repainting only what changed, on such drivers
         # (VMware's without KMS) windows come out black, or in black
         # patches, until something repaints them. The whole screen costs
         # little: picom draws only when something changes. With a GPU
@@ -196,7 +197,7 @@ if [ "${PAWSHELL_COMPOSITOR:-auto}" != off ]; then
         if have glxinfo; then
             glxinfo -B 2>/dev/null | grep -q 'Accelerated: yes'
         else
-            ls /dev/dri/renderD* >/dev/null 2>&1
+            ls /dev/dri/renderD* >/dev/null 2>&1 || [ -e /dev/nvidiactl ]
         fi || software=1
         if [ -z "$backend" ] && [ -n "${software:-}" ]; then
             backend=xrender
