@@ -458,7 +458,7 @@ pub fn system_wallpaper(monitor: Option<&str>) -> paw_core::Wallpaper {
     #[cfg(not(windows))]
     {
         let _ = monitor;
-        paw_freedesktop::appearance::wallpaper()
+        paw_freedesktop::home::wallpaper()
     }
 }
 
@@ -482,7 +482,7 @@ pub fn ui_font_family() -> Option<String> {
     }
     #[cfg(not(windows))]
     {
-        paw_freedesktop::appearance::ui_font()
+        paw_freedesktop::home::ui_font()
     }
 }
 
@@ -494,7 +494,7 @@ pub fn system_appearance() -> paw_core::Appearance {
     }
     #[cfg(not(windows))]
     {
-        paw_freedesktop::appearance::current()
+        paw_freedesktop::home::appearance()
     }
 }
 
@@ -552,7 +552,7 @@ pub fn watch_appearance(events: paw_core::EventSender) {
         let _ = events.try_send(paw_core::ShellEvent::AppearanceChanged);
     });
     #[cfg(not(windows))]
-    paw_freedesktop::appearance::watch(move || {
+    paw_freedesktop::home::watch(move || {
         let _ = events.try_send(paw_core::ShellEvent::AppearanceChanged);
     });
 }

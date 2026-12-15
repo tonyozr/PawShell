@@ -153,8 +153,12 @@ Changes: the portal's `SettingChanged`; the home desktop's files and
    owns `_XSETTINGS_S0` in its session and publishes the appearance it
    reads today. *(The script still starts `gsd-xsettings` where it is
    installed; `auto` then leaves the selection to it.)*
-2. Reading through the portal (`org.freedesktop.appearance`, then the home
-   desktop's namespace), replacing `gsettings`.
+2. *(Done.)* Reading through the portal (`org.freedesktop.appearance`, then the home
+   desktop's namespace), before `gsettings`. Seen on FreeBSD without a
+   Plasma session: KDE's backend announced a new colour scheme in its own
+   namespace (`org.kde.kdeglobals.General`) but kept `color-scheme` at its
+   old value; any change makes PawShell read the standard keys again, and
+   step 3 derives light or dark from KDE's scheme itself when KDE is home.
 3. The inventory and the home desktop; settings from its store and
    `settings.ini`; `XDG_CURRENT_DESKTOP`; the script stops starting
    `gsd-xsettings`; GNOME's packages become optional.

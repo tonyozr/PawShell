@@ -1,15 +1,16 @@
-//! Dark or light, the accent colour and the desktop background, as the
-//! GNOME settings keep them (`org.gnome.desktop.interface`,
-//! `org.gnome.desktop.background`). GTK and libadwaita apps follow these
-//! wherever they run, and so does the XDG portal's GNOME/GTK backend, so
-//! the shell follows them too; GNOME Settings changes them.
+//! GNOME's store (GSettings: `org.gnome.desktop.interface`,
+//! `org.gnome.desktop.background`): dark or light, the accent colour, the
+//! interface font and the background, as GNOME Settings sets them. Read
+//! through `gsettings`, followed through `gsettings monitor`.
+//!
+//! A source for [`super`]: values the store does not hold, or holds at
+//! "no preference", are `None`, so that the next source answers.
 
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use paw_core::appearance::DEFAULT_ACCENT;
-use paw_core::{Appearance, Wallpaper, WallpaperFit};
+use paw_core::{Wallpaper, WallpaperFit};
 
 const INTERFACE: &str = "org.gnome.desktop.interface";
 const BACKGROUND: &str = "org.gnome.desktop.background";
@@ -20,12 +21,11 @@ fn get(schema: &str, key: &str) -> Option<String> {
     Some(value.trim_matches('\'').to_string())
 }
 
-/// The family of the desktop's interface font: GNOME's `font-name`
-/// ("Adwaita Sans 11", the size dropped), else fontconfig's sans-serif.
-pub fn ui_font() -> Option<String> {
+/// The family of GNOME's interface font, `font-name` ("Adwaita Sans
+/// 11", the size dropped).
+pub(super) fn ui_font() -> Option<String> {
     get(INTERFACE, "font-name")
         .and_then(|name| family_of(&name))
-        .or_else(|| crate::output("fc-match", &["-f", "%{family[0]}", "sans-serif"]))
         .filter(|family| !family.is_empty())
 }
 
@@ -40,34 +40,39 @@ fn family_of(description: &str) -> Option<String> {
     (!family.is_empty()).then(|| family.to_string())
 }
 
-pub fn current() -> Appearance {
-    let dark = get(INTERFACE, "color-scheme").map(|s| s == "prefer-dark");
-    // GNOME's accent names and the colours libadwaita gives them.
-    let accent = match get(INTERFACE, "accent-color").as_deref() {
-        Some("blue") => 0x3584e4,
-        Some("teal") => 0x2190a4,
-        Some("green") => 0x3a944a,
-        Some("yellow") => 0xc88800,
-        Some("orange") => 0xed5b00,
-        Some("red") => 0xe62d42,
-        Some("pink") => 0xd56199,
-        Some("purple") => 0x9141ac,
-        Some("slate") => 0x6f8396,
-        _ => DEFAULT_ACCENT,
-    };
-    let high_contrast =
-        get("org.gnome.desktop.a11y.interface", "high-contrast").is_some_and(|v| v == "true");
-    Appearance {
-        dark,
-        accent,
-        transparency: true,
-        high_contrast,
+/// `color-scheme`: `prefer-dark`, `prefer-light`; `default` says nothing.
+pub(super) fn dark() -> Option<bool> {
+    match get(INTERFACE, "color-scheme")?.as_str() {
+        "prefer-dark" => Some(true),
+        "prefer-light" => Some(false),
+        _ => None,
     }
 }
 
-/// The background GNOME's settings name: the dark picture when the dark
-/// style is on.
-pub fn wallpaper() -> Wallpaper {
+/// `accent-color`: GNOME's accent names and the colours libadwaita gives
+/// them.
+pub(super) fn accent() -> Option<u32> {
+    Some(match get(INTERFACE, "accent-color")?.as_str() {
+        "blue" => 0x3584e4,
+        "teal" => 0x2190a4,
+        "green" => 0x3a944a,
+        "yellow" => 0xc88800,
+        "orange" => 0xed5b00,
+        "red" => 0xe62d42,
+        "pink" => 0xd56199,
+        "purple" => 0x9141ac,
+        "slate" => 0x6f8396,
+        _ => return None,
+    })
+}
+
+pub(super) fn high_contrast() -> Option<bool> {
+    get("org.gnome.desktop.a11y.interface", "high-contrast").map(|v| v == "true")
+}
+
+/// The background GNOME's settings name: the dark picture for a dark
+/// look.
+pub(super) fn wallpaper(dark: bool) -> Wallpaper {
     let color = get(BACKGROUND, "primary-color")
         .and_then(|c| u32::from_str_radix(c.trim_start_matches('#').get(..6)?, 16).ok())
         .unwrap_or(0x2d3440);
@@ -80,7 +85,6 @@ pub fn wallpaper() -> Wallpaper {
         "spanned" => WallpaperFit::Span,
         _ => WallpaperFit::Fill,
     };
-    let dark = get(INTERFACE, "color-scheme").is_some_and(|s| s == "prefer-dark");
     let uri = [dark.then_some("picture-uri-dark"), Some("picture-uri")]
         .into_iter()
         .flatten()
@@ -226,8 +230,7 @@ fn decode_jxl(path: &Path) -> Option<image::DynamicImage> {
 
 /// Calls `changed` (on a thread of its own) whenever the look or the
 /// background settings change.
-pub fn watch(changed: impl Fn() + Send + Sync + 'static) {
-    let changed = std::sync::Arc::new(changed);
+pub(super) fn watch(changed: std::sync::Arc<dyn Fn() + Send + Sync>) {
     for schema in [INTERFACE, BACKGROUND] {
         let mut command = Command::new("gsettings");
         command

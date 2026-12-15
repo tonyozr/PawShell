@@ -8,19 +8,19 @@
 //! - [`icons`]: icon theme lookup and rendering (PNG and SVG).
 //! - [`notify`]: our own `org.freedesktop.Notifications` service.
 //! - [`audio`]: the default sound output (PulseAudio or PipeWire, `pactl`).
-//! - [`appearance`]: dark or light, accent colour and the background, from
-//!   the GNOME settings (`gsettings`), which other desktops' apps use too.
+//! - [`home`]: what the shell follows and from where (dark or light, accent,
+//!   font, background): the XDG portal, then the desktop's own store.
 //! - [`controls`]: Control Center's radios, network and media player
 //!   (NetworkManager, rfkill, MPRIS).
 //! - [`session`]: lock, sign out, restart, shut down (logind).
 
 #![cfg(unix)]
 
-pub mod appearance;
 pub mod appmenu;
 pub mod apps;
 pub mod audio;
 pub mod controls;
+pub mod home;
 pub mod icons;
 pub mod notify;
 pub mod session;
