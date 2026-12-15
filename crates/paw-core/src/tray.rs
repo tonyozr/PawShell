@@ -27,6 +27,23 @@ fn yes() -> bool {
     true
 }
 
+/// The display-name fallback for an executable: its file name, first
+/// letter uppercased (`paw-theme.exe` → `Paw-theme`).
+fn file_stem_title(command: &[String]) -> String {
+    let Some(stem) = command
+        .first()
+        .and_then(|path| std::path::Path::new(path).file_stem())
+    else {
+        return String::new();
+    };
+    let stem = stem.to_string_lossy();
+    let mut chars = stem.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
 /// The tray companions kept in `config.toml` as `[[tray]]`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TrayCompanionsFile {
@@ -65,12 +82,7 @@ impl TrayCompanionsFile {
 
     /// Remembers (or refreshes) a companion for a Control Center tray
     /// icon. Returns whether the file changed.
-    pub fn remember(
-        &mut self,
-        key: &str,
-        command: Vec<String>,
-        title: impl Into<String>,
-    ) -> bool {
+    pub fn remember(&mut self, key: &str, command: Vec<String>, title: impl Into<String>) -> bool {
         let title = title.into();
         if let Some(existing) = self.get_mut(key) {
             let mut changed = false;
@@ -78,7 +90,14 @@ impl TrayCompanionsFile {
                 existing.command = command;
                 changed = true;
             }
-            if existing.title.is_empty() && !title.is_empty() {
+            // The name comes from the program. Fill an empty one, and
+            // replace the file-name fallback (what the shell uses when the
+            // program has no description of its own).
+            if !title.is_empty()
+                && existing.title != title
+                && (existing.title.is_empty()
+                    || file_stem_title(&existing.command) == existing.title)
+            {
                 existing.title = title;
                 changed = true;
             }
@@ -139,20 +158,30 @@ mod tests {
     #[test]
     fn remember_and_forget() {
         let mut file = TrayCompanionsFile::default();
-        assert!(file.remember(
-            "tray:demo.exe#1",
-            vec!["/bin/demo".into()],
-            "Demo",
-        ));
+        assert!(file.remember("tray:demo.exe#1", vec!["/bin/demo".into()], "My demo",));
         assert_eq!(file.trays.len(), 1);
-        assert!(!file.remember(
-            "tray:demo.exe#1",
-            vec!["/bin/other".into()],
-            "Other",
-        ));
+        // A name that is not the file-name fallback stays.
+        assert!(!file.remember("tray:demo.exe#1", vec!["/bin/other".into()], "Other",));
         assert_eq!(file.trays[0].command, vec!["/bin/demo".to_string()]);
-        assert_eq!(file.trays[0].title, "Demo");
+        assert_eq!(file.trays[0].title, "My demo");
+        // The file-name fallback is replaced once the program names itself.
+        assert!(file.remember(
+            "tray:paw-theme.exe#1",
+            vec!["/usr/bin/paw-theme".into()],
+            "Paw-theme",
+        ));
+        assert!(file.remember(
+            "tray:paw-theme.exe#1",
+            vec!["/usr/bin/other".into()],
+            "Appearance",
+        ));
+        assert_eq!(file.trays[1].title, "Appearance");
+        assert_eq!(
+            file.trays[1].command,
+            vec!["/usr/bin/paw-theme".to_string()]
+        );
         assert!(file.forget("tray:demo.exe#1"));
+        assert!(file.forget("tray:paw-theme.exe#1"));
         assert!(file.trays.is_empty());
     }
 }

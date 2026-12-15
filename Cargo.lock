@@ -3977,6 +3977,7 @@ name = "paw-theme"
 version = "0.2.1"
 dependencies = [
  "anyhow",
+ "embed-resource",
  "env_logger",
  "log",
  "windows 0.62.2",

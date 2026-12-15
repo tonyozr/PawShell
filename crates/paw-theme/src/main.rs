@@ -2,9 +2,11 @@
 //! appearance. Shipped next to the shell and kept in Control Center by
 //! default (see `paw_core::tray::THEME_DEMO`).
 //!
-//! Click the icon to switch. The tooltip's first line is the app name
-//! ("Appearance"); the second is the current mode, shown as the Control
-//! Center tile's detail.
+//! Click the icon to switch. The tile's name is this program's own
+//! (`FileDescription`, "Appearance" — on Unix the item's title), the same
+//! way Stage Manager's name is taken from the program. The tooltip is only
+//! the mode, `Light` or `Dark`, shown as the tile's second line. The icon
+//! is a sun or a moon and changes with the mode.
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -30,21 +32,24 @@ mod windows {
 
     use anyhow::Context as _;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteObject, HGDIOBJ,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, RegCloseKey, RegCreateKeyExW, RegGetValueW,
-        RegSetValueExW, RRF_RT_REG_DWORD,
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, RRF_RT_REG_DWORD,
+        RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW,
     };
     use windows::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
         Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IDC_ARROW,
-        IDI_APPLICATION, LoadCursorW, LoadIconW, MSG, PostQuitMessage, RegisterClassW,
-        RegisterWindowMessageW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HWND_MESSAGE,
-        WINDOW_EX_STYLE, WM_APP, WM_CREATE, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
-        WS_OVERLAPPED,
+        CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateIconIndirect, CreateWindowExW, DefWindowProcW,
+        DispatchMessageW, GetMessageW, HICON, HWND_MESSAGE, ICONINFO, IDC_ARROW, LoadCursorW, MSG,
+        PostQuitMessage, RegisterClassW, RegisterWindowMessageW, WINDOW_EX_STYLE, WM_APP,
+        WM_CREATE, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
     };
     use windows::core::{PCWSTR, w};
 
@@ -66,7 +71,7 @@ mod windows {
                 hInstance: instance.into(),
                 lpszClassName: class,
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
-                hIcon: LoadIconW(None, IDI_APPLICATION)?,
+                hIcon: mode_icon(DARK.load(Ordering::Relaxed)),
                 ..Default::default()
             };
             RegisterClassW(&wc);
@@ -80,7 +85,7 @@ mod windows {
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 // Message-only: never shown.
-                HWND_MESSAGE,
+                Some(HWND_MESSAGE),
                 None,
                 Some(instance.into()),
                 None,
@@ -102,7 +107,9 @@ mod windows {
     ) -> LRESULT {
         match msg {
             WM_CREATE => {
-                let _ = add_icon(hwnd);
+                if let Err(err) = add_icon(hwnd) {
+                    log::error!("tray icon: {err:#}");
+                }
                 LRESULT(0)
             }
             m if m == taskbar_created() => {
@@ -131,11 +138,14 @@ mod windows {
         *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
     }
 
+    /// Only the mode. The shell shows the program's name as the title and
+    /// this as the second line (Stage Manager's tooltip is "Enabled" or
+    /// "Disabled", not the program's name again).
     fn tip() -> String {
         if DARK.load(Ordering::Relaxed) {
-            "Appearance\nDark".into()
+            "Dark".into()
         } else {
-            "Appearance\nLight".into()
+            "Light".into()
         }
     }
 
@@ -147,15 +157,100 @@ mod windows {
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: CALLBACK,
+            hIcon: mode_icon(DARK.load(Ordering::Relaxed)),
             ..Default::default()
         };
-        unsafe {
-            data.hIcon = LoadIconW(None, IDI_APPLICATION)?;
-        }
         for (i, c) in tip.encode_utf16().take(data.szTip.len() - 1).enumerate() {
             data.szTip[i] = c;
         }
         Ok(data)
+    }
+
+    /// Sun or moon, created once and kept for the life of the process.
+    fn mode_icon(dark: bool) -> HICON {
+        static ICONS: std::sync::OnceLock<[isize; 2]> = std::sync::OnceLock::new();
+        let icons = ICONS.get_or_init(|| {
+            [
+                make_icon(false).map(|icon| icon.0 as isize).unwrap_or(0),
+                make_icon(true).map(|icon| icon.0 as isize).unwrap_or(0),
+            ]
+        });
+        HICON(icons[usize::from(dark)] as *mut _)
+    }
+
+    /// 32 px, so the shell can show it without scaling a 16 px stock icon.
+    fn make_icon(dark: bool) -> Option<HICON> {
+        const N: i32 = 32;
+        let mut px = vec![0u8; (N * N * 4) as usize];
+        let put = |px: &mut [u8], x: i32, y: i32, bgr: [u8; 3], alpha: u8| {
+            if (0..N).contains(&x) && (0..N).contains(&y) {
+                let i = ((y * N + x) * 4) as usize;
+                px[i..i + 3].copy_from_slice(&bgr);
+                px[i + 3] = alpha;
+            }
+        };
+        let disc = |px: &mut [u8], cx: i32, cy: i32, radius: i32, bgr: [u8; 3], alpha: u8| {
+            for y in (cy - radius)..=(cy + radius) {
+                for x in (cx - radius)..=(cx + radius) {
+                    let (dx, dy) = (x - cx, y - cy);
+                    if dx * dx + dy * dy <= radius * radius {
+                        put(px, x, y, bgr, alpha);
+                    }
+                }
+            }
+        };
+        if dark {
+            // Crescent: a disc with a shifted disc cut out of it.
+            let color = [220, 140, 90];
+            disc(&mut px, 14, 16, 10, color, 255);
+            disc(&mut px, 20, 13, 8, color, 0);
+        } else {
+            let color = [60, 170, 230];
+            disc(&mut px, 16, 16, 7, color, 255);
+            for n in 0..8 {
+                let angle = n as f32 * std::f32::consts::FRAC_PI_4;
+                let (s, c) = (angle.sin(), angle.cos());
+                for d in 10..=14 {
+                    let x = 16 + (c * d as f32).round() as i32;
+                    let y = 16 + (s * d as f32).round() as i32;
+                    put(&mut px, x, y, color, 255);
+                    put(&mut px, x + 1, y, color, 255);
+                }
+            }
+        }
+        unsafe {
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: N,
+                    biHeight: -N,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let color = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            if bits.is_null() {
+                let _ = DeleteObject(HGDIOBJ(color.0));
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u8, px.len());
+            let mask_bytes = vec![0u8; (((N + 15) / 16) * 2 * N) as usize];
+            let mask = CreateBitmap(N, N, 1, 1, Some(mask_bytes.as_ptr() as *const _));
+            let made = CreateIconIndirect(&ICONINFO {
+                fIcon: true.into(),
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: mask,
+                hbmColor: color,
+            });
+            let _ = DeleteObject(HGDIOBJ(color.0));
+            let _ = DeleteObject(HGDIOBJ(mask.0));
+            made.ok()
+        }
     }
 
     fn add_icon(hwnd: HWND) -> anyhow::Result<()> {
@@ -207,7 +302,7 @@ mod windows {
     fn registry_dword(value: PCWSTR) -> Option<u32> {
         let mut data = 0u32;
         let mut size = 4u32;
-        unsafe {
+        let status = unsafe {
             RegGetValueW(
                 HKEY_CURRENT_USER,
                 PERSONALIZE,
@@ -217,9 +312,8 @@ mod windows {
                 Some(&mut data as *mut _ as *mut _),
                 Some(&mut size),
             )
-            .ok()?;
-        }
-        Some(data)
+        };
+        status.is_ok().then_some(data)
     }
 
     fn set_dword(value: PCWSTR, data: u32) {
@@ -231,7 +325,7 @@ mod windows {
                 PERSONALIZE,
                 None,
                 None,
-                Default::default(),
+                REG_OPTION_NON_VOLATILE,
                 KEY_SET_VALUE,
                 None,
                 &mut key,
@@ -291,21 +385,19 @@ mod unix {
 
         #[zbus(property)]
         fn icon_pixmap(&self) -> Pixmaps {
-            // 16×16 ARGB square: warm in light mode, cool in dark.
-            let dark = *self.dark.lock().unwrap();
-            let (r, g, b) = if dark { (90, 140, 220) } else { (230, 170, 60) };
-            let mut px = Vec::with_capacity(16 * 16 * 4);
-            for _ in 0..16 * 16 {
-                px.extend_from_slice(&[255, r, g, b]);
-            }
-            vec![(16, 16, px)]
+            vec![(32, 32, paint(*self.dark.lock().unwrap()))]
         }
 
         #[zbus(property)]
         fn tool_tip(&self) -> (String, Pixmaps, String, String) {
-            let dark = *self.dark.lock().unwrap();
-            let body = if dark { "Dark" } else { "Light" };
-            (String::new(), Vec::new(), "Appearance".into(), body.into())
+            let body = if *self.dark.lock().unwrap() {
+                "Dark"
+            } else {
+                "Light"
+            };
+            // Title stays empty: the item's title is the name, this is only
+            // the mode (the shell's second line).
+            (String::new(), Vec::new(), String::new(), body.into())
         }
 
         #[zbus(property)]
@@ -323,6 +415,8 @@ mod unix {
             *dark = !*dark;
             set_dark(*dark);
             log::info!("appearance: {}", if *dark { "dark" } else { "light" });
+            drop(dark);
+            notify_icon();
         }
 
         fn secondary_activate(&self, x: i32, y: i32) {
@@ -336,6 +430,7 @@ mod unix {
         let dark = Arc::new(Mutex::new(is_dark()));
         let item = Item { dark };
         let connection = Connection::session().context("session bus")?;
+        let _ = BUS.set(connection.clone());
         connection
             .object_server()
             .at(PATH, item)
@@ -367,6 +462,68 @@ mod unix {
         }
     }
 
+    static BUS: std::sync::OnceLock<Connection> = std::sync::OnceLock::new();
+
+    /// The shell re-reads the icon and tooltip when the item signals.
+    fn notify_icon() {
+        let Some(bus) = BUS.get() else {
+            return;
+        };
+        for signal in ["NewIcon", "NewToolTip"] {
+            let _ = bus.emit_signal(
+                None::<&str>,
+                PATH,
+                "org.kde.StatusNotifierItem",
+                signal,
+                &(),
+            );
+        }
+    }
+
+    /// 32×32 ARGB: a sun, or a crescent. Network byte order, as SNI wants.
+    fn paint(dark: bool) -> Vec<u8> {
+        const N: i32 = 32;
+        let mut px = vec![0u8; (N * N * 4) as usize];
+        let put = |px: &mut [u8], x: i32, y: i32, rgb: [u8; 3], alpha: u8| {
+            if (0..N).contains(&x) && (0..N).contains(&y) {
+                let i = ((y * N + x) * 4) as usize;
+                px[i] = alpha;
+                px[i + 1] = rgb[0];
+                px[i + 2] = rgb[1];
+                px[i + 3] = rgb[2];
+            }
+        };
+        let disc = |px: &mut [u8], cx: i32, cy: i32, radius: i32, rgb: [u8; 3], alpha: u8| {
+            for y in (cy - radius)..=(cy + radius) {
+                for x in (cx - radius)..=(cx + radius) {
+                    let (dx, dy) = (x - cx, y - cy);
+                    if dx * dx + dy * dy <= radius * radius {
+                        put(px, x, y, rgb, alpha);
+                    }
+                }
+            }
+        };
+        if dark {
+            let color = [90, 140, 220];
+            disc(&mut px, 14, 16, 10, color, 255);
+            disc(&mut px, 20, 13, 8, color, 0);
+        } else {
+            let color = [230, 170, 60];
+            disc(&mut px, 16, 16, 7, color, 255);
+            for n in 0..8 {
+                let angle = n as f32 * std::f32::consts::FRAC_PI_4;
+                let (s, c) = (angle.sin(), angle.cos());
+                for d in 10..=14 {
+                    let x = 16 + (c * d as f32).round() as i32;
+                    let y = 16 + (s * d as f32).round() as i32;
+                    put(&mut px, x, y, color, 255);
+                    put(&mut px, x + 1, y, color, 255);
+                }
+            }
+        }
+        px
+    }
+
     fn is_dark() -> bool {
         Command::new("gsettings")
             .args(["get", "org.gnome.desktop.interface", "color-scheme"])
@@ -377,11 +534,7 @@ mod unix {
     }
 
     fn set_dark(dark: bool) {
-        let value = if dark {
-            "prefer-dark"
-        } else {
-            "prefer-light"
-        };
+        let value = if dark { "prefer-dark" } else { "prefer-light" };
         let _ = Command::new("gsettings")
             .args(["set", "org.gnome.desktop.interface", "color-scheme", value])
             .status();
