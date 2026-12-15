@@ -16,14 +16,18 @@
 //! Linux and BSD: `packaging/install.sh` does the work (an X11 session for
 //! the display manager); its options and `PREFIX` apply.
 //!
-//! `dist` makes what `install` does into one file to hand out:
-//! - Windows: an MSI (`packaging/windows/PawShell.wxs`, WiX 5: `wix` on
-//!   PATH, or `PAWSHELL_WIX`: GitHub's runners set `WIX` to WiX 3), for this user, no administrator;
-//! - Linux: `pawshell-<version>-<arch>.run`, a script with a zip archive
-//!   appended (`packaging/linux/run-header.sh`): run, it installs; `unzip`
-//!   opens it. Needs `zip`.
-//! - FreeBSD: `pawshell-<version>.pkg`, a pkg(8) package with what the
-//!   port in `packaging/freebsd` installs; `pkg install ./pawshell-….pkg`.
+//! `dist` makes what `install` does into one file to hand out, named
+//! `PawShell-<version>-<system>-<processor>.<kind>` on every platform:
+//! - Windows: `PawShell-<version>-windows-<arch>.msi`
+//!   (`packaging/windows/PawShell.wxs`, WiX 5: `wix` on PATH, or
+//!   `PAWSHELL_WIX`: GitHub's runners set `WIX` to WiX 3), for this user,
+//!   no administrator;
+//! - Linux: `PawShell-<version>-linux-<arch>.run`, a script with a zip
+//!   archive appended (`packaging/linux/run-header.sh`): run, it installs;
+//!   `unzip` opens it. Needs `zip`.
+//! - FreeBSD: `PawShell-<version>-freebsd<major>-<arch>.pkg`, a pkg(8)
+//!   package with what the port in `packaging/freebsd` installs;
+//!   `pkg install ./PawShell-….pkg`.
 
 use std::path::Path;
 #[cfg(windows)]
@@ -255,6 +259,14 @@ fn aside_name(dir: &Path, file: &str) -> PathBuf {
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// An installer's file name, the same on every platform: what, which
+/// version, for which system and processor, then the kind of file
+/// (`PawShell-0.1.4-linux-x86_64.run`).
+fn dist_name(platform: &str, extension: &str) -> String {
+    let arch = std::env::consts::ARCH;
+    format!("PawShell-{VERSION}-{platform}-{arch}.{extension}")
+}
+
 /// A clean folder in target/dist.
 fn fresh_dir(path: &Path) -> anyhow::Result<()> {
     if path.exists() {
@@ -286,7 +298,7 @@ fn dist(root: &Path) -> anyhow::Result<()> {
         }
     }
     set_manifest(&stage.join("pawshell.exe"))?;
-    let msi = dist.join(format!("PawShell-{VERSION}-x64.msi"));
+    let msi = dist.join(dist_name("windows", "msi"));
     let wix = std::env::var_os("PAWSHELL_WIX").unwrap_or_else(|| "wix".into());
     let status = Command::new(&wix)
         .args([
@@ -332,7 +344,9 @@ fn dist(root: &Path) -> anyhow::Result<()> {
         stage.join("target/release/pawshell"),
     )?;
     copy_tree(&root.join("packaging"), &stage.join("packaging"))?;
-    let name = format!("pawshell-{VERSION}-{}", std::env::consts::ARCH);
+    let name = dist_name("linux", "run")
+        .trim_end_matches(".run")
+        .to_string();
     let zip = dist.join(format!("{name}.zip"));
     let _ = std::fs::remove_file(&zip);
     run_cmd(
@@ -357,13 +371,14 @@ fn dist(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// FreeBSD: a pkg(8) package, `pawshell-<version>.pkg`, with what the port
+/// FreeBSD: a pkg(8) package, `PawShell-<version>-freebsd<major>-<arch>.pkg`,
+/// with what the port
 /// (`packaging/freebsd`) puts in it: `install.sh` stages the files under
 /// `/usr/local`, and `pkg create` packs them, owned by root, with the
 /// port's description and post-install message. Its dependencies: the
 /// packages of the libraries `pawshell` links (as `ldd` finds them), and
 /// the programs the session runs; each as installed here, else as the
-/// repository has it. `pkg install ./pawshell-<version>.pkg` installs it
+/// repository has it. `pkg install ./PawShell-….pkg` installs it
 /// and fetches what it depends on.
 #[cfg(target_os = "freebsd")]
 fn dist(root: &Path) -> anyhow::Result<()> {
@@ -467,7 +482,12 @@ fn dist(root: &Path) -> anyhow::Result<()> {
             .arg("-o")
             .arg(&dist),
     )?;
-    println!("{}", dist.join(format!("pawshell-{VERSION}.pkg")).display());
+    // pkg names it name-version.pkg; renamed as the other installers are,
+    // with FreeBSD's major version (FreeBSD:15:amd64): it installs there.
+    let major = abi.split(':').nth(1).unwrap_or_default();
+    let pkg = dist.join(dist_name(&format!("freebsd{major}"), "pkg"));
+    std::fs::rename(dist.join(format!("pawshell-{VERSION}.pkg")), &pkg)?;
+    println!("{}", pkg.display());
     Ok(())
 }
 

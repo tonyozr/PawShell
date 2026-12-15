@@ -45,18 +45,18 @@ With make, the same as shortcuts: `make` / `make run` (debug), `make release`,
 ### Installers
 
 `cargo xtask dist` (or `make dist`) makes what `make install` does into one
-file, in `target/dist`; the *Installers* GitHub workflow builds both, and a
+file, in `target/dist`; the *Installers* GitHub workflow builds each, and a
 `v*` tag publishes them as a release:
 
-- Windows: `PawShell-<version>-x64.msi`, for the current user, no
+- Windows: `PawShell-<version>-windows-x86_64.msi`, for the current user, no
   administrator. Installs to `%LOCALAPPDATA%\Programs\PawShell` and makes
   the session chooser the user's shell; removing it gives the shell back to
   Explorer. Needs WiX 5 to build (`dotnet tool install --global wix --version 5.0.2`).
-- Linux: `pawshell-<version>-x86_64.run`, a shell script with a zip archive
-  appended. `sh pawshell-….run` installs (the options of
+- Linux: `PawShell-<version>-linux-x86_64.run`, a shell script with a zip archive
+  appended. `sh PawShell-….run` installs (the options of
   `packaging/install.sh` apply, `--uninstall` too); `--extract [DIR]`,
   `unzip` or an archive manager unpacks it.
-- FreeBSD: `pawshell-<version>.pkg`, an ordinary pkg(8) package (see
+- FreeBSD: `PawShell-<version>-freebsd15-x86_64.pkg`, an ordinary pkg(8) package (see
   *FreeBSD* under *X11 session* below).
 
 ### X11 session (Linux, BSD)
@@ -140,8 +140,8 @@ The FreeBSD way is a package, which pkg(8) tracks, updates and removes:
 pkg install rustup-init pkgconf libxcb libxkbcommon vulkan-loader libglvnd \
   dbus glib dconf openbox picom setxkbmap xdg-utils cantarell-fonts gnome-backgrounds
 rustup-init -y --profile minimal --default-toolchain none   # as yourself
-cargo xtask dist                         # = make dist: target/dist/pawshell-<version>.pkg
-pkg install ./target/dist/pawshell-*.pkg # as root; pkg delete pawshell removes it
+cargo xtask dist                         # = make dist: target/dist/PawShell-<version>-freebsd15-x86_64.pkg
+pkg install ./target/dist/PawShell-*.pkg # as root; pkg delete pawshell removes it
 ```
 
 A release build takes about 2 GB of memory per job: with less than that

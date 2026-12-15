@@ -1,7 +1,7 @@
 # Installers: what `make install` does, as one file per platform.
-#   Windows: PawShell-<version>-x64.msi (for the user, no administrator)
-#   Linux:   pawshell-<version>-x86_64.run (a script and a zip archive)
-#   FreeBSD: pawshell-<version>.pkg (a pkg(8) package)
+#   Windows: PawShell-<version>-windows-x86_64.msi (for the user, no administrator)
+#   Linux:   PawShell-<version>-linux-x86_64.run (a script and a zip archive)
+#   FreeBSD: PawShell-<version>-freebsd15-x86_64.pkg (a pkg(8) package)
 # Built on every push to main and by hand; a tag v* also makes a release
 # with them.
 name: Installers
