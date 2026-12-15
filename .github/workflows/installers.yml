@@ -147,7 +147,7 @@ jobs:
           path: target/dist/*.pkg
 
   release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [windows, linux, freebsd]
     runs-on: ubuntu-latest
     permissions:

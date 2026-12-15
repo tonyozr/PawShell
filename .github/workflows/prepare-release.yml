@@ -1,0 +1,61 @@
+name: Prepare Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version
+        required: true
+        type: string
+
+concurrency:
+  group: prepare-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Prepare and push version and tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin refs/heads/main
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git rev-parse FETCH_HEAD)" == "$GITHUB_SHA" ]] || {
+            echo "main has moved. Start Prepare Release again from current main." >&2
+            exit 1
+          }
+          [[ -z "$(git status --porcelain)" ]] || { echo "Working tree is dirty" >&2; exit 1; }
+          python3 .github/scripts/check-release-version.py --prepare "$VERSION"
+          tag="v$VERSION"
+          existing=$(git ls-remote --refs origin "refs/tags/$tag")
+          [[ -z "$existing" ]] || { echo "Tag $tag already exists" >&2; exit 1; }
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- Cargo.toml Cargo.lock
+          if ! git diff --cached --quiet; then
+            git commit -m "Release $VERSION"
+          fi
+          git tag -a "$tag" -m "PawShell $tag"
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/$tag:refs/tags/$tag"
+      - name: Start Installers on published tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          tag="v$VERSION"
+          if ! gh workflow run installers.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"; then
+            message="Tag $tag was pushed. Check the Installers runs for this tag. If none started, run: gh workflow run installers.yml --repo $GITHUB_REPOSITORY --ref $tag"
+            echo "::error::$message"
+            echo "$message" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
