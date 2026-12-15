@@ -44,9 +44,9 @@ that tag. For a new release: `DISTVERSION`, then `make makesum` and
   (`std::mem::DropGuard`): with an older `lang/rust` (1.98 at the time of
   writing) the build stops in `gpui/src/app.rs`. Until the ports tree has
   it, `cargo xtask dist` (rustup's toolchain) makes the package.
-- `vendor/gpui` and `vendor/gpui_renderer_wgpu` are in the source archive
-  and patched in through `Cargo.toml`, so the port builds them as they are;
-  the first is what makes GPUI build on FreeBSD at all (vendor/README.md).
+- GPUI comes from our fork (`docs/GPUI.md`), a git dependency pinned to
+  a commit: `make cargo-crates` lists it with the crates, and the port
+  fetches it as it does them. The fork is what makes GPUI build on FreeBSD.
 - fontdb (through GPUI) reads `/etc/fonts/fonts.conf`; on FreeBSD that is
   `/usr/local/etc/fonts/fonts.conf`, which PawShell points it to with
   `FONTCONFIG_FILE` at start (`crates/paw-shell/src/main.rs`).

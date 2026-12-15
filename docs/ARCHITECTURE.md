@@ -306,7 +306,7 @@ dragged out of the panel.
   Linux (Zed ships it), which systems rarely have: text then fell back to
   a face without weights, and bold did not show. The system fonts are
   variable fonts, which GPUI 0.3 drew at their default weight only:
-  `vendor/gpui_renderer_wgpu` passes the weight through (`vendor/README.md`).
+  our GPUI fork passes the weight through (`docs/GPUI.md`).
 - **Icons**: the icon theme of `org.gnome.desktop.interface icon-theme`,
   what it inherits, `hicolor`, then `pixmaps`; the closest size by the
   theme's directory rules; PNG through `image`, SVG through `resvg`. Files
