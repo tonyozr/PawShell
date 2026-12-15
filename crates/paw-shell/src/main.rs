@@ -4,6 +4,7 @@
 mod about;
 mod apps;
 mod center;
+mod companions;
 mod control;
 mod desktop;
 mod discover;
@@ -246,6 +247,7 @@ fn main() {
             if let Some(host) = widget_host {
                 widgets::start(host, state.clone(), cx);
             }
+            companions::start(state.clone(), cx);
             if std::env::var_os("PAWSHELL_DEMO_CC_ITEMS").is_some() {
                 let icon = platform::file_icon(std::path::Path::new(r"C:\Windows\notepad.exe"), 32);
                 state.update(cx, |state, cx| {
@@ -256,6 +258,7 @@ fn main() {
                             app: "Notepad".into(),
                             tooltip: "Notepad\nA demo status icon".into(),
                             icon,
+                            command: None,
                         }),
                         cx,
                     )

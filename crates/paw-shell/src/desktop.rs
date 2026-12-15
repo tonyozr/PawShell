@@ -1409,7 +1409,7 @@ impl Render for DesktopView {
                     })
                     .on_drop(move |dragged: &DraggedStatus, _, cx| {
                         state_entity.update(cx, |state, cx| {
-                            state.set_in_control_center(&dragged.key, true);
+                            state.set_in_control_center(&dragged.key, true, cx);
                             cx.notify();
                         });
                     })

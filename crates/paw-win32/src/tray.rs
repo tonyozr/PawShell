@@ -88,6 +88,8 @@ struct Entry {
     key: String,
     /// Display name of the owning app (for notifications).
     app: String,
+    /// How to start the owner again, when known.
+    command: Option<Vec<String>>,
     guid: Option<[u8; 16]>,
     tooltip: String,
     icon: Option<paw_core::IconData>,
@@ -238,14 +240,19 @@ impl Host {
                 let id = self.next_id;
                 self.next_id += 1;
                 let guid = (data.flags & NIF_GUID != 0).then_some(data.guid);
-                let exe = crate::process::image_path(crate::process::window_pid(HWND(
-                    data.hwnd as usize as *mut _,
-                )));
+                let hwnd = HWND(data.hwnd as usize as *mut _);
+                let exe = crate::process::image_path(crate::process::window_pid(hwnd));
                 let key = icon_key(exe.as_deref(), guid, data.uid);
                 let app = exe
                     .as_deref()
                     .map(crate::process::app_display_name)
                     .unwrap_or_default();
+                let command = exe.as_ref().map(|exe| {
+                    let args = crate::system::relaunch_args(data.hwnd as u64, exe);
+                    std::iter::once(exe.to_string_lossy().into_owned())
+                        .chain(args)
+                        .collect()
+                });
                 self.entries.insert(
                     id,
                     Entry {
@@ -257,6 +264,7 @@ impl Host {
                         },
                         key,
                         app,
+                        command,
                         guid,
                         tooltip: String::new(),
                         icon: None,
@@ -404,6 +412,7 @@ impl Host {
                 app: entry.app.clone(),
                 tooltip: entry.tooltip.clone(),
                 icon: entry.icon.clone(),
+                command: entry.command.clone(),
             }));
     }
 

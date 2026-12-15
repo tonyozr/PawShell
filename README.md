@@ -206,7 +206,10 @@ is written on first start. Edit it, then *🐾 → Reload Settings*.
 # Status items, left to right (drag them in the menu bar to change this).
 status_order = ["pawshell:volume", "pawshell:keyboard"]
 # Status items kept in Control Center as tiles (drag them onto its icon),
-# and the order of its small tiles (drag them around in it).
+# and the order of its small tiles (drag them around in it). A tray icon
+# moved in is also recorded as [[tray]] (how to start it again); the shell
+# starts those that are not already up after sign-in. First run pins the
+# Appearance demo (paw-theme) here.
 control_center = []
 tile_order = []
 

@@ -152,9 +152,12 @@ dragged out of the panel.
   controls (`paw-win32/src/controls.rs`); Do Not Disturb holds back banners.
   App icons dragged onto its menu bar icon become tiles of their own (round
   icon, app name, tooltip; a click is the icon's click), listed in
-  `menubar.control_center`; small tiles are reordered by dragging
-  (`menubar.tile_order`) and dropped on the strip shown while dragging to go
-  back to the menu bar. WinRT and COM
+  `menubar.control_center`; how to start each again is kept as `[[tray]]`
+  (like `[[widget]]` for dockapps) and the shell starts them when they are
+  not already up after sign-in (`paw-shell/src/companions.rs`). First run
+  pins the shipped `paw-theme` demo (light/dark appearance). Small tiles
+  are reordered by dragging (`menubar.tile_order`) and dropped on the strip
+  shown while dragging to go back to the menu bar. WinRT and COM
   reads run on threads of their own (MTA): GPUI's pool threads may be STA.
 - **UWP apps without Explorer**: CoreWindow (UWP) apps, Settings included,
   cannot be activated while Explorer is not the shell: ShellExecute fails

@@ -19,6 +19,10 @@ pub struct Config {
     /// run puts some there).
     #[serde(rename = "widget", skip_serializing_if = "Option::is_none")]
     pub widgets: Option<Vec<crate::widgets::Widget>>,
+    /// Tray apps kept in Control Center (see `tray`): none yet: never
+    /// any (the first run puts the theme demo there).
+    #[serde(rename = "tray", skip_serializing_if = "Option::is_none")]
+    pub trays: Option<Vec<crate::tray::TrayCompanion>>,
 }
 
 /// Windows-only settings.

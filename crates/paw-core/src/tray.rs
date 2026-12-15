@@ -1,0 +1,158 @@
+//! Tray icons kept in Control Center: how to start them again, as
+//! [`crate::widgets`] remembers dockapps. Dragging a status icon into
+//! Control Center records its command; the shell starts it when it is
+//! not already up after sign-in.
+
+use serde::{Deserialize, Serialize};
+
+/// A tray app whose icon lives in Control Center.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrayCompanion {
+    /// The status item's key in the menu bar / Control Center
+    /// (`tray:…`, see [`crate::TrayIcon::key`]).
+    pub key: String,
+    /// How to start it; empty: started by someone else (only remembered
+    /// for its place in Control Center).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// Name shown on the tile while the icon is not up yet.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    /// Started with the shell when its icon is kept in Control Center.
+    #[serde(default = "yes")]
+    pub autostart: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// The tray companions kept in `config.toml` as `[[tray]]`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TrayCompanionsFile {
+    #[serde(default, rename = "tray")]
+    pub trays: Vec<TrayCompanion>,
+}
+
+impl TrayCompanionsFile {
+    /// The companions kept, and whether none ever were (the first run: no
+    /// `tray` in `config.toml`).
+    pub fn load() -> (TrayCompanionsFile, bool) {
+        let config = crate::config::Config::load().unwrap_or_else(|err| {
+            log::error!("{err:#}; no tray companions");
+            crate::config::Config::default()
+        });
+        match config.trays {
+            Some(trays) => (TrayCompanionsFile { trays }, false),
+            None => (TrayCompanionsFile::default(), true),
+        }
+    }
+
+    /// Into `config.toml` as it is now (it may have been edited).
+    pub fn save(&self) -> anyhow::Result<()> {
+        let mut config = crate::config::Config::load()?;
+        config.trays = Some(self.trays.clone());
+        config.save()
+    }
+
+    pub fn get(&self, key: &str) -> Option<&TrayCompanion> {
+        self.trays.iter().find(|t| t.key == key)
+    }
+
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut TrayCompanion> {
+        self.trays.iter_mut().find(|t| t.key == key)
+    }
+
+    /// Remembers (or refreshes) a companion for a Control Center tray
+    /// icon. Returns whether the file changed.
+    pub fn remember(
+        &mut self,
+        key: &str,
+        command: Vec<String>,
+        title: impl Into<String>,
+    ) -> bool {
+        let title = title.into();
+        if let Some(existing) = self.get_mut(key) {
+            let mut changed = false;
+            if existing.command.is_empty() && !command.is_empty() {
+                existing.command = command;
+                changed = true;
+            }
+            if existing.title.is_empty() && !title.is_empty() {
+                existing.title = title;
+                changed = true;
+            }
+            if !existing.autostart {
+                existing.autostart = true;
+                changed = true;
+            }
+            return changed;
+        }
+        self.trays.push(TrayCompanion {
+            key: key.to_string(),
+            command,
+            title,
+            autostart: true,
+        });
+        true
+    }
+
+    /// Forgets a companion when its icon leaves Control Center.
+    pub fn forget(&mut self, key: &str) -> bool {
+        let before = self.trays.len();
+        self.trays.retain(|t| t.key != key);
+        self.trays.len() != before
+    }
+}
+
+/// Built-in demo: light/dark theme toggle, shipped next to the shell.
+pub const THEME_DEMO: BuiltInTray = BuiltInTray {
+    // Windows notification-area key (uid 1, no GUID).
+    #[cfg(windows)]
+    key: "tray:paw-theme.exe#1",
+    // StatusNotifierItem id + path.
+    #[cfg(not(windows))]
+    key: "tray:sni:paw-theme#/StatusNotifierItem",
+    title: "Appearance",
+    program: "paw-theme",
+};
+
+/// A tray companion that comes with PawShell.
+pub struct BuiltInTray {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub program: &'static str,
+}
+
+/// How the built-in theme demo is started (the program next to the shell).
+pub fn theme_demo_command() -> Option<Vec<String>> {
+    let name = format!("{}{}", THEME_DEMO.program, std::env::consts::EXE_SUFFIX);
+    let path = std::env::current_exe().ok()?.parent()?.join(name);
+    path.exists()
+        .then(|| vec![path.to_string_lossy().into_owned()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remember_and_forget() {
+        let mut file = TrayCompanionsFile::default();
+        assert!(file.remember(
+            "tray:demo.exe#1",
+            vec!["/bin/demo".into()],
+            "Demo",
+        ));
+        assert_eq!(file.trays.len(), 1);
+        assert!(!file.remember(
+            "tray:demo.exe#1",
+            vec!["/bin/other".into()],
+            "Other",
+        ));
+        assert_eq!(file.trays[0].command, vec!["/bin/demo".to_string()]);
+        assert_eq!(file.trays[0].title, "Demo");
+        assert!(file.forget("tray:demo.exe#1"));
+        assert!(file.trays.is_empty());
+    }
+}

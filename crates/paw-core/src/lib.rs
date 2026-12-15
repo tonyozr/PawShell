@@ -13,6 +13,7 @@ pub mod icon;
 pub mod launch;
 pub mod menu;
 pub mod model;
+pub mod tray;
 pub mod wallpaper;
 pub mod widgets;
 
@@ -21,4 +22,5 @@ pub use backend::{EventSender, WindowBackend};
 pub use icon::IconData;
 pub use menu::{AppInfo, MenuExtras, MenuIcon, MenuItem, MenuItemKind, MenuOpen, MenuSearchEntry};
 pub use model::*;
+pub use tray::{BuiltInTray, TrayCompanion, TrayCompanionsFile, THEME_DEMO};
 pub use wallpaper::{Wallpaper, WallpaperFit};

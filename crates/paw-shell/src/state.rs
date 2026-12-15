@@ -113,6 +113,8 @@ pub struct TrayItem {
     pub icon: Option<Arc<RenderImage>>,
     /// The icon toned down, shown until the pointer is over it.
     pub muted: Option<Arc<RenderImage>>,
+    /// How to start the app again, when the tray host knew it.
+    pub command: Option<Vec<String>>,
 }
 
 impl ShellState {
@@ -205,7 +207,13 @@ impl ShellState {
                         .map(crate::theme::mute_icon)
                         .and_then(paw_ui::render_image),
                     icon: icon.icon.and_then(paw_ui::render_image),
+                    command: icon.command,
                 };
+                // An icon already kept in Control Center: refresh how to
+                // start it if we learned a command.
+                if self.in_control_center(&item.key) {
+                    crate::companions::remember_live(cx, &item);
+                }
                 match self.tray.iter_mut().find(|t| t.id == item.id) {
                     Some(existing) => *existing = item,
                     None => self.tray.push(item),
@@ -411,11 +419,16 @@ impl ShellState {
     }
 
     /// Moves a status item into Control Center, or back to the menu bar.
-    pub fn set_in_control_center(&mut self, key: &str, inside: bool) {
+    pub fn set_in_control_center(&mut self, key: &str, inside: bool, cx: &mut gpui::App) {
         let list = &mut self.config.menubar.control_center;
         list.retain(|k| k != key);
         if inside {
             list.push(key.to_string());
+            if let Some(item) = self.tray.iter().find(|t| t.key.as_ref() == key).cloned() {
+                crate::companions::remember_live(cx, &item);
+            }
+        } else {
+            crate::companions::forget(cx, key);
         }
         let list = list.clone();
         let mut on_disk = Config::load_or_create();

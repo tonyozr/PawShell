@@ -139,20 +139,24 @@ enum TileKind {
         app: SharedString,
         tooltip: SharedString,
     },
+    /// A remembered Control Center tray app whose process is not up.
+    TrayPending {
+        title: SharedString,
+        detail: SharedString,
+    },
 }
 
 /// The small tiles, in the user's order.
 fn tiles(state: &Entity<ShellState>, cx: &App) -> Vec<(SharedString, TileKind)> {
-    let state = state.read(cx);
+    let read = state.read(cx);
     let mut tiles: Vec<(SharedString, TileKind)> = vec![
         (DND_KEY.into(), TileKind::DoNotDisturb),
         (KEYBOARD_KEY.into(), TileKind::Keyboard),
     ];
     tiles.extend(
-        state
-            .tray
+        read.tray
             .iter()
-            .filter(|item| state.in_control_center(&item.key))
+            .filter(|item| read.in_control_center(&item.key))
             .map(|item| {
                 (
                     item.key.clone(),
@@ -165,7 +169,23 @@ fn tiles(state: &Entity<ShellState>, cx: &App) -> Vec<(SharedString, TileKind)> 
                 )
             }),
     );
-    state.sort_tiles(&mut tiles, |(key, _)| key.as_ref());
+    for (key, title, status) in crate::companions::placeholders(cx) {
+        let detail = match status {
+            crate::companions::Status::Starting => "Starting…",
+            crate::companions::Status::Waiting => "Not running",
+            crate::companions::Status::Failed => "Failed to start",
+            crate::companions::Status::Off => "Off",
+            crate::companions::Status::Up => continue,
+        };
+        tiles.push((
+            key.into(),
+            TileKind::TrayPending {
+                title: title.into(),
+                detail: detail.into(),
+            },
+        ));
+    }
+    read.sort_tiles(&mut tiles, |(key, _)| key.as_ref());
     tiles
 }
 
@@ -513,6 +533,25 @@ impl ControlCenter {
                         DragPreview::Image(icon.clone()),
                     )
                 }
+                TileKind::TrayPending { title, detail } => (
+                    div()
+                        .size(px(28.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(p.off)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .path(paw_ui::status_icon("control-center"))
+                                .size(px(14.))
+                                .text_color(p.text.opacity(0.45)),
+                        ),
+                    title.clone(),
+                    detail.clone(),
+                    DragPreview::Svg(paw_ui::status_icon("control-center")),
+                ),
             };
         let dragged = DraggedStatus {
             key: key.clone(),
@@ -569,6 +608,8 @@ impl ControlCenter {
                     cx.stop_propagation();
                     platform::tray_click(id, TrayClick::Secondary, window);
                 }),
+            // Not running yet: still draggable out of Control Center.
+            TileKind::TrayPending { .. } => tile,
         };
         tile.into_any_element()
     }
@@ -918,7 +959,7 @@ impl Render for ControlCenter {
                         return;
                     };
                     view.state.update(cx, |state, cx| {
-                        state.set_in_control_center(&key, false);
+                        state.set_in_control_center(&key, false, cx);
                         cx.notify();
                     });
                     window.remove_window();
