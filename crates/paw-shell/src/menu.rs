@@ -5,6 +5,8 @@
 //! closed together: when an item is chosen, on Escape, or when focus leaves
 //! every level (a click elsewhere).
 
+mod aim;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -24,6 +26,7 @@ use crate::motion::{Feel, Springs};
 use crate::platform::{self, ShellRole};
 use crate::theme::ui_font;
 
+const HOVER_GRACE: Duration = Duration::from_millis(250);
 const ROW: f32 = 24.;
 const SEPARATOR: f32 = 11.;
 const PAD: f32 = 5.;
@@ -535,6 +538,8 @@ struct MenuView {
     selected: Option<usize>,
     /// Row whose submenu is open.
     child: Option<usize>,
+    aim: aim::Aim,
+    pending_hover: Option<Task<()>>,
     focus: FocusHandle,
     /// Alt is held: rows with an alternate show it.
     alt: bool,
@@ -606,6 +611,8 @@ impl MenuView {
             level,
             selected,
             child: None,
+            aim: aim::Aim::default(),
+            pending_hover: None,
             focus,
             alt,
             _activation: activation,
@@ -716,6 +723,50 @@ impl MenuView {
             });
         }
         y
+    }
+
+    fn pointer_move(
+        &mut self,
+        index: usize,
+        event: &gpui::MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Dropping the task cancels the previous row's timeout.
+        self.pending_hover = None;
+        let at = window.bounds().origin + event.position;
+        let position = (f32::from(at.x), f32::from(at.y));
+        if event.pressed_button.is_none()
+            && self.holding.is_none()
+            && self.child.is_some_and(|owner| owner != index)
+            && let Some(child) = self.session.level_window(self.level + 1)
+            && let Ok(bounds) = child.update(cx, |_, window, _| window.bounds())
+            && self.aim.approaches(
+                position,
+                (bounds.origin.x.into(), bounds.origin.y.into()),
+                (bounds.right().into(), bounds.bottom().into()),
+            )
+        {
+            // A stop means the user wants this sibling. The parent stops
+            // receiving moves when the pointer enters the child window.
+            let local = event.position;
+            self.pending_hover = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(HOVER_GRACE).await;
+                let _ = this.update_in(cx, |view, window, cx| {
+                    if window.is_window_hovered()
+                        && window.mouse_position() == local
+                        && view.session.is_open()
+                        && view.session.level_window(view.level + 1) == Some(child)
+                    {
+                        view.aim.start(position);
+                        view.hover(index, window, cx);
+                    }
+                });
+            }));
+            return;
+        }
+        self.aim.start(position);
+        self.hover(index, window, cx);
     }
 
     fn hover(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -883,6 +934,8 @@ impl MenuView {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_hover = None;
+        self.aim = aim::Aim::default();
         if self.search.is_some() {
             let keystroke = &event.keystroke;
             let modifiers = keystroke.modifiers;
@@ -1156,7 +1209,11 @@ impl Render for MenuView {
                 })
                 .on_mouse_down(
                     gpui::MouseButton::Left,
-                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        if this.pending_hover.take().is_some() {
+                            this.aim = aim::Aim::default();
+                            this.hover(i, window, cx);
+                        }
                         this.press = Some((i, event.position));
                         if this
                             .items
@@ -1187,7 +1244,7 @@ impl Render for MenuView {
                 )
                 .on_mouse_move(cx.listener(
                     move |this, event: &gpui::MouseMoveEvent, window, cx| {
-                        this.hover(i, window, cx);
+                        this.pointer_move(i, event, window, cx);
                         this.maybe_drag(event, cx);
                     },
                 ))
@@ -1205,6 +1262,12 @@ impl Render for MenuView {
         }
         let frame = div()
             .track_focus(&self.focus)
+            // The triangle is one-way. Returning from a child should
+            // immediately select whichever parent row the pointer enters.
+            .on_mouse_exit(cx.listener(|view, _: &gpui::MouseExitEvent, _, _| {
+                view.pending_hover = None;
+                view.aim = aim::Aim::default();
+            }))
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(|view, event: &KeyUpEvent, _, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
