@@ -227,8 +227,9 @@ fn main() {
         }
     }
     platform::watch_appearance(events_tx.clone());
-    notify::sync_from_system();
-    platform::watch_do_not_disturb(events_tx.clone());
+    // Do Not Disturb: only after GPUI has taken the UI thread's OLE
+    // apartment. An earlier Quiet Hours COM call (even on a worker) still
+    // raced with startup when the process was the session shell.
     // Without the platform's shell nobody shows its notifications: we do.
     // PAWSHELL_DEMO_TOASTS shows them next to Explorer too (development).
     if config.menubar.notifications
@@ -236,13 +237,16 @@ fn main() {
     {
         platform::watch_system_notifications(events_tx.clone());
     }
-    drop(events_tx);
 
     gpui_platform::application()
         .with_assets(paw_ui::Assets)
         // Menus come and go; the shell stays until asked to quit.
         .with_quit_mode(gpui::QuitMode::Explicit)
         .run(move |cx: &mut App| {
+            // First Quiet Hours read + follow changes once OLE is up.
+            notify::sync_from_system();
+            platform::watch_do_not_disturb(events_tx.clone());
+            drop(events_tx);
             cx.set_global(notify::MenuBarHeight(config.menubar.height));
             let state = cx.new(|cx| ShellState::new(config, backends, cx));
             // Dockapps are our widgets; our server's other X clients'
