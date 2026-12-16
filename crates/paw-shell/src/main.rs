@@ -227,6 +227,8 @@ fn main() {
         }
     }
     platform::watch_appearance(events_tx.clone());
+    notify::sync_from_system();
+    platform::watch_do_not_disturb(events_tx.clone());
     // Without the platform's shell nobody shows its notifications: we do.
     // PAWSHELL_DEMO_TOASTS shows them next to Explorer too (development).
     if config.menubar.notifications

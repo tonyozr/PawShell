@@ -37,13 +37,39 @@ thread_local! {
     static DO_NOT_DISTURB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// "Do Not Disturb" (Control Center): no banners while on.
+/// "Do Not Disturb" (Control Center): no banners while on. Kept in step
+/// with the platform's own switch (Focus Assist, GNOME, Plasma, …).
 pub fn do_not_disturb() -> bool {
-    DO_NOT_DISTURB.with(|d| d.get())
+    if DO_NOT_DISTURB.with(|d| d.get()) {
+        return true;
+    }
+    // Apps can Inhibit our notification service without flipping the tile.
+    #[cfg(not(windows))]
+    {
+        return paw_freedesktop::dnd::app_inhibited();
+    }
+    #[cfg(windows)]
+    {
+        false
+    }
 }
 
+/// Applies a change that came from the system (or from our first read).
+pub fn apply_system(on: bool) {
+    DO_NOT_DISTURB.with(|d| d.set(on));
+}
+
+/// Control Center toggle: our banners and the system switch together.
 pub fn set_do_not_disturb(on: bool) {
     DO_NOT_DISTURB.with(|d| d.set(on));
+    platform::set_do_not_disturb(on);
+}
+
+/// Reads the platform once at start, before any banners arrive.
+pub fn sync_from_system() {
+    if let Some(on) = platform::do_not_disturb() {
+        apply_system(on);
+    }
 }
 
 /// Most notifications kept for Notification Center.
