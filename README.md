@@ -32,8 +32,9 @@ cargo xtask install      # release build, installed and set up as a session
 cargo xtask uninstall    # back to the system's own shell
 ```
 
-With make, the same as shortcuts: `make` / `make run` (debug), `make release`,
-`make install`, `make uninstall`, `make check` (format, clippy, tests).
+With make, the same as shortcuts: `make` / `make build` (debug, no run),
+`make release` (release build, no run), `make run`, `make install`,
+`make uninstall`, `make check` (format, clippy, tests).
 
 - **Windows**: into `%LOCALAPPDATA%\Programs\PawShell` (no admin needed),
   then the session chooser becomes this user's shell from the next sign-in
