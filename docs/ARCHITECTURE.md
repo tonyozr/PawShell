@@ -150,8 +150,8 @@ dragged out of the panel.
   Bluetooth) through `Windows.Devices.Radios`, the network in use through
   `NetworkInformation`, now playing through the system media transport
   controls (`paw-win32/src/controls.rs`); Do Not Disturb holds back banners
-  and stays in step with Windows Focus Assist / Quiet Hours
-  (`paw-win32/src/dnd.rs`).
+  and stays in step with Windows Focus Assist / Do Not Disturb through
+  Quiet Hours Settings (`IQuietHoursSettings`, `paw-win32/src/dnd.rs`).
   App icons dragged onto its menu bar icon become tiles of their own (round
   icon, app name, tooltip; a click is the icon's click), listed in
   `menubar.control_center`; how to start each again is kept as `[[tray]]`
