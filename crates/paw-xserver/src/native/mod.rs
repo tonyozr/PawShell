@@ -76,6 +76,8 @@ pub trait Native: Send + Sync {
     fn focused(&self) -> Option<u64>;
     /// The pointer, in screen coordinates.
     fn pointer(&self) -> (i32, i32);
+    /// Moves the pointer (WarpPointer), in screen coordinates.
+    fn warp_pointer(&self, _x: i32, _y: i32) {}
     /// Pixels as BGRX rows (4 bytes a pixel, top to bottom), `rect` of the
     /// screen (`window` None, screen coordinates) or of a window's visible
     /// frame (relative to it). Areas outside come back black.
@@ -95,6 +97,14 @@ pub trait Native: Send + Sync {
     /// Makes one of our windows frameless at exactly this place and size
     /// (thin ones too: menus' edges, highlight frames).
     fn own_popup(&self, _handle: u64, _rect: Rect) {}
+
+    /// Where one of our windows takes the pointer, from the X client's
+    /// SHAPE regions: rectangles of its client area, in X (logical)
+    /// pixels; None for all of it. GPUI draws the shape itself; this is
+    /// for the clicks outside it, which go to what lies under. `input` is
+    /// exact (input within bounding); a platform with no input-only shape
+    /// uses `bounding`.
+    fn shape_own(&self, _handle: u64, _bounding: Option<&[Rect]>, _input: Option<&[Rect]>) {}
 
     /// The icon of one of our windows: (width, height, ARGB pixels), in
     /// as many sizes as there are.

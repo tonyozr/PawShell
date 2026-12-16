@@ -7,16 +7,20 @@
 //! know are ignored (or answered with BadImplementation when the client
 //! waits for a reply), so clients carry on instead of hanging.
 
+mod desktop;
 mod dockapp;
 mod glx;
+mod grabs;
 mod present;
 mod randr;
+mod shape;
 mod sync;
 mod tray;
 mod xinput;
 mod xkb;
 
 pub use dockapp::{DockApp, WidgetHints};
+pub use shape::Rect as ShapeRect;
 pub use tray::TrayApp;
 
 use std::collections::{HashMap, HashSet};
@@ -50,6 +54,7 @@ const PRESENT: u8 = 132;
 const XGE: u8 = 133;
 const RANDR: u8 = 134;
 const GLX: u8 = 135;
+const SHAPE: u8 = 136;
 /// Their first event codes (XInput 1 has 17 events, SYNC 2, XKB 1,
 /// RandR 2)...
 const XINPUT_EVENT: u8 = 66;
@@ -58,6 +63,8 @@ const XKB_EVENT: u8 = 85;
 const RANDR_EVENT: u8 = 86;
 /// GLX has 2.
 const GLX_EVENT: u8 = 88;
+/// SHAPE has 1 (ShapeNotify, never sent).
+const SHAPE_EVENT: u8 = 90;
 /// ...and first error codes (XInput 5, SYNC 3, XKB 1, RandR 4).
 const XINPUT_ERROR: u8 = 129;
 const SYNC_ERROR: u8 = 134;
@@ -75,6 +82,7 @@ const EXTENSIONS: &[(&[u8], u8, u8, u8)] = &[
     (b"Generic Event Extension", XGE, 0, 0),
     (b"RANDR", RANDR, RANDR_EVENT, RANDR_ERROR),
     (b"GLX", GLX, GLX_EVENT, GLX_ERROR),
+    (b"SHAPE", SHAPE, SHAPE_EVENT, 0),
 ];
 /// Requests up to 16 MiB with BIG-REQUESTS.
 const BIG_REQUEST_UNITS: u32 = 4 << 20;
@@ -93,6 +101,7 @@ const BAD_DRAWABLE: u8 = 9;
 const BAD_GC: u8 = 13;
 const BAD_LENGTH: u8 = 16;
 const BAD_IMPLEMENTATION: u8 = 17;
+const BAD_ACCESS: u8 = 10;
 
 // Predefined atoms used here.
 const ATOM_ATOM: u32 = 4;
@@ -172,9 +181,11 @@ pub enum HostEvent {
     Focus(u32),
     /// An XEmbed tray icon to show (or redraw). Not a window of its own.
     Tray(u32),
-    /// A window kept under every other one, over the desktop picture
-    /// (`_NET_WM_STATE_BELOW`). Not a window of its own.
-    Shade(u32),
+    /// A top-level of the desktop (`_NET_WM_WINDOW_TYPE_DESKTOP`) came up:
+    /// the host lays it into its desktop, over the picture and under the
+    /// menu bar (`Server::desktop_windows`), not as a window of its own.
+    /// It goes with `Unmapped` or `Destroyed`.
+    Desktop(u32),
 }
 
 /// Pointer shapes: what X cursors (cursor-font glyphs) become.
@@ -236,6 +247,9 @@ pub struct Layer {
     pub height: u32,
     pub background: Option<Pixel>,
     pub ops: Vec<Op>,
+    /// Its shape (SHAPE's bounding region, within its parents'), in
+    /// top-level coordinates: drawn only there. None: all of it.
+    pub shape: Option<Vec<(i32, i32, u32, u32)>>,
 }
 
 /// Pointer input from the host, in top-level coordinates.
@@ -444,6 +458,12 @@ struct State {
     pointer_grab: Option<(u32, u32, u32, Option<CursorShape>)>,
     /// GrabKeyboard: window, client.
     keyboard_grab: Option<(u32, u32)>,
+    /// Passive grabs (GrabKey, GrabButton), and the key or buttons whose
+    /// press made one active: the grab ends when they are let go.
+    key_grabs: Vec<grabs::KeyGrab>,
+    button_grabs: Vec<grabs::ButtonGrab>,
+    passive_key: Option<(u8, u32, u32)>,
+    passive_pointer: Option<(u32, u32)>,
     /// The client window with the input focus, and the top-level the host
     /// has active.
     focus: Option<u32>,
@@ -483,6 +503,9 @@ struct State {
     /// XEmbed tray icons: the window, and whether it is shown
     /// (XEMBED_MAPPED). Embedded into the tray, not a top-level.
     tray: HashMap<u32, bool>,
+    /// SHAPE regions set by clients: by window and kind (bounding, clip,
+    /// input). A window without one has the whole of itself.
+    regions: HashMap<(u32, u8), Vec<ShapeRect>>,
 }
 
 impl State {
@@ -887,8 +910,8 @@ impl Shared {
                 .map(|id| {
                     if state.dockapps.contains_key(&id) {
                         HostEvent::DockApp(id)
-                    } else if tray::is_shade(&state, id) {
-                        HostEvent::Shade(id)
+                    } else if desktop::is_desktop(&state, id) {
+                        HostEvent::Desktop(id)
                     } else {
                         HostEvent::Mapped(id)
                     }
@@ -922,9 +945,39 @@ impl Shared {
         Some((layer.width, layer.height, bgra))
     }
 
-    /// `0xAARRGGBB` of a shade window, when it covers itself with a colour.
-    pub(crate) fn shade_color(&self, id: u32) -> Option<u32> {
-        tray::tint(&self.scene(id))
+    /// What a top-level shows in the rectangle `area` (x, y, width,
+    /// height in its own coordinates), as straight BGRA, see-through where
+    /// nothing is drawn. Fills, polygons and images (`draw::raster`).
+    pub(crate) fn picture(&self, id: u32, area: (i32, i32, u32, u32)) -> Option<Vec<u8>> {
+        let layers = self.scene(id);
+        if layers.is_empty() {
+            return None;
+        }
+        let (x, y, w, h) = area;
+        let mut buf = vec![0u8; w as usize * h as usize * 4];
+        for l in &layers {
+            draw::raster_into(
+                &mut buf,
+                w,
+                h,
+                (l.x - x, l.y - y),
+                (l.width, l.height),
+                l.background,
+                &l.ops,
+            );
+        }
+        Some(buf)
+    }
+
+    /// The mapped desktop windows (`HostEvent::Desktop`), bottom to top.
+    pub(crate) fn desktop_windows(&self) -> Vec<u32> {
+        desktop::stacked(&self.state())
+    }
+
+    /// Where a window takes the pointer (its SHAPE input region), relative
+    /// to the window. None when there is no such window.
+    pub(crate) fn input_region(&self, id: u32) -> Option<Vec<ShapeRect>> {
+        shape::input(&self.state(), id)
     }
 
     pub(crate) fn toplevel(&self, id: u32) -> Option<TopLevel> {
@@ -996,6 +1049,37 @@ impl Shared {
         self.state().shapes.get(&top).copied().unwrap_or_default()
     }
 
+    /// Where the host window showing a top-level takes the pointer: its
+    /// SHAPE regions, told to the platform (the drawing is GPUI's, clipped
+    /// in `ui::paint`). Called when they change and when the window opens.
+    pub(crate) fn apply_shape(&self, top: u32) {
+        let (handle, bounding, input) = {
+            let state = self.state();
+            let Some(&handle) = state.handles.get(&top) else {
+                return;
+            };
+            let rects = |rects: &[ShapeRect]| -> Vec<Rect> {
+                rects
+                    .iter()
+                    .map(|&(x, y, w, h)| Rect {
+                        x: x as i32,
+                        y: y as i32,
+                        w: w as u32,
+                        h: h as u32,
+                    })
+                    .collect()
+            };
+            let set = |kind| state.regions.contains_key(&(top, kind));
+            let bounding = state.regions.get(&(top, shape::BOUNDING)).map(|r| rects(r));
+            let input = (set(shape::BOUNDING) || set(shape::INPUT))
+                .then(|| shape::input(&state, top).map(|r| rects(&r)))
+                .flatten();
+            (handle, bounding, input)
+        };
+        self.native
+            .shape_own(handle, bounding.as_deref(), input.as_deref());
+    }
+
     /// The host's handle of the window showing a top-level.
     pub(crate) fn set_handle(&self, top: u32, handle: u64) {
         let popup = {
@@ -1009,6 +1093,7 @@ impl Shared {
         };
         self.apply_icon(top);
         self.apply_class(top);
+        self.apply_shape(top);
         if let Some((x, y, w, h)) = popup {
             let screen = self.native.screen();
             self.native.own_popup(
@@ -1116,8 +1201,9 @@ impl Shared {
         lock(&self.damaged).remove(&top);
         let state = self.state();
         let mut layers = Vec::new();
-        let mut stack = vec![top];
-        while let Some(id) = stack.pop() {
+        // Each window with the shape its parents leave it.
+        let mut stack = vec![(top, None)];
+        while let Some((id, inherited)) = stack.pop() {
             let Some(w) = state.windows.get(&id) else {
                 continue;
             };
@@ -1125,6 +1211,7 @@ impl Shared {
                 continue;
             }
             let (x, y) = state.offset(id);
+            let shape = shape::within(&state, id, (x, y), inherited);
             layers.push(Layer {
                 x,
                 y,
@@ -1132,9 +1219,16 @@ impl Shared {
                 height: w.h as u32,
                 background: w.background,
                 ops: w.ops.clone(),
+                shape: shape.as_ref().map(|rects| shape::areas(rects)),
             });
             // Popped last-in first: the bottom child is painted first.
-            stack.extend(state.children(id).into_iter().rev());
+            stack.extend(
+                state
+                    .children(id)
+                    .into_iter()
+                    .rev()
+                    .map(|child| (child, shape.clone())),
+            );
         }
         layers
     }
@@ -1300,6 +1394,15 @@ impl Shared {
             match input {
                 Pointer::Leave => {}
                 Pointer::Press(button) => {
+                    // A passive grab (GrabButton) the press makes active.
+                    if state.pointer_grab.is_none()
+                        && state.grab.is_none()
+                        && let Some(g) = grabs::button_grab_for(&state, &path, button, mods)
+                    {
+                        state.pointer_grab =
+                            Some((g.window, g.client, g.mask | BUTTON_PRESS_MASK, g.cursor));
+                        state.passive_pointer = Some((g.window, g.client));
+                    }
                     let target = grabbed(&state, BUTTON_PRESS_MASK)
                         .unwrap_or_else(|| propagate(&state, &path, BUTTON_PRESS_MASK));
                     if let Some((window, client)) = target {
@@ -1350,6 +1453,14 @@ impl Shared {
                     }
                     if state.buttons == 0 {
                         state.grab = None;
+                        // The grab the press made ends with the buttons up.
+                        if let Some(passive) = state.passive_pointer.take()
+                            && state
+                                .pointer_grab
+                                .is_some_and(|(w, c, ..)| (w, c) == passive)
+                        {
+                            state.pointer_grab = None;
+                        }
                     }
                 }
                 Pointer::Move => {
@@ -1472,6 +1583,21 @@ impl Shared {
                 };
                 mods | state.buttons | group
             };
+            let hovered = state.hovered.filter(|h| state.toplevel(*h) == Some(top));
+            // The focus window (or the window under the pointer, when it is
+            // inside it), as X does; else the pointer's window.
+            let start = match state.focus.filter(|f| state.toplevel(*f) == Some(top)) {
+                Some(focus) => hovered.filter(|h| state.inside(*h, focus)).unwrap_or(focus),
+                None => hovered.unwrap_or(top),
+            };
+            // A passive grab (GrabKey) the press makes active.
+            if press
+                && state.keyboard_grab.is_none()
+                && let Some((window, client)) = grabs::key_grab_for(&state, start, keycode, mods)
+            {
+                state.keyboard_grab = Some((window, client));
+                state.passive_key = Some((keycode, window, client));
+            }
             if let Some((window, client)) = state.keyboard_grab {
                 let root = state.root_origin(top).unwrap_or((0, 0));
                 let e = event_bytes(
@@ -1485,17 +1611,15 @@ impl Shared {
                     state_for(&state, client),
                 );
                 out.push((client, e.into()));
+                // The grab the press made ends with its release.
+                if !press && state.passive_key == Some((keycode, window, client)) {
+                    state.keyboard_grab = None;
+                    state.passive_key = None;
+                }
                 drop(state);
                 self.send(out);
                 return;
             }
-            let hovered = state.hovered.filter(|h| state.toplevel(*h) == Some(top));
-            // The focus window (or the window under the pointer, when it is
-            // inside it), as X does; else the pointer's window.
-            let start = match state.focus.filter(|f| state.toplevel(*f) == Some(top)) {
-                Some(focus) => hovered.filter(|h| state.inside(*h, focus)).unwrap_or(focus),
-                None => hovered.unwrap_or(top),
-            };
             let mut path = Vec::new();
             let mut id = start;
             for _ in 0..64 {
@@ -2078,6 +2202,8 @@ fn disconnect(shared: &Shared, client: u32) {
             .dockapps
             .retain(|icon, leader| tops.contains(icon) && tops.contains(leader));
         gone.extend(tray::take_dead(&mut state));
+        shape::forget_dead(&mut state);
+        grabs::forget(&mut state, Some(client));
         state.shapes.retain(|top, _| tops.contains(top));
         state.handles.retain(|top, _| tops.contains(top));
         if state
@@ -2215,7 +2341,7 @@ struct Ctx<'a> {
     out: Outbox,
     /// A top-level drawn into: repainted after the request.
     damaged: Option<u32>,
-    /// A tray icon or a shade window, told to the host after the request.
+    /// A tray icon or a desktop window, told to the host after the request.
     extra: Option<HostEvent>,
     /// BigReqEnable: long requests from the next one on.
     big_requests: bool,
@@ -2687,6 +2813,8 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                     });
                 }
                 hosts.extend(tray::take_dead(&mut state));
+                shape::forget_dead(&mut state);
+                grabs::forget(&mut state, None);
             }
             for id in hosts {
                 shared.host(HostEvent::Destroyed(id));
@@ -2762,9 +2890,9 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                             return None;
                         }
                     }
-                    if top_level && map && tray::is_shade(&state, id) {
+                    if top_level && map && desktop::is_desktop(&state, id) {
                         drop(state);
-                        ctx.extra = Some(HostEvent::Shade(id));
+                        ctx.extra = Some(HostEvent::Desktop(id));
                         return None;
                     }
                     if top_level {
@@ -2831,6 +2959,18 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                     let mut state = shared.state();
                     state.next_order += 1;
                     let order = state.next_order;
+                    // Below: under every sibling.
+                    let bottom = (stack == Some(1)).then(|| {
+                        let parent = state.windows[&id].parent;
+                        state
+                            .windows
+                            .values()
+                            .filter(|w| w.parent == parent)
+                            .map(|w| w.order)
+                            .min()
+                            .unwrap_or(0)
+                            .saturating_sub(1)
+                    });
                     let window = state.windows.get_mut(&id).expect("checked");
                     let (old_w, old_h) = (window.w, window.h);
                     if let Some(v) = x {
@@ -2850,6 +2990,9 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                     }
                     if stack == Some(0) {
                         window.order = order;
+                    }
+                    if let Some(bottom) = bottom {
+                        window.order = bottom;
                     }
                     let (top_level, mapped) = (window.parent == ROOT, window.mapped);
                     let resized = (window.w, window.h) != (old_w, old_h);
@@ -2981,9 +3124,9 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             r.skip(3);
             let count = r.u32() as usize;
             let data = r.bytes(count * (format as usize / 8)).to_vec();
-            let (title, shade) = {
+            let (title, retyped) = {
                 let mut state = shared.state();
-                let was_shade = tray::is_shade(&state, window);
+                let was_desktop = desktop::is_desktop(&state, window);
                 let entry = state.properties.entry((window, property)).or_insert((
                     kind,
                     format,
@@ -3001,24 +3144,24 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                         .windows
                         .get(&window)
                         .is_some_and(|w| w.parent == ROOT && w.mapped);
-                let now_shade = tray::is_shade(&state, window);
-                let shade = (was_shade != now_shade
+                let now_desktop = desktop::is_desktop(&state, window);
+                let retyped = (was_desktop != now_desktop
                     && state
                         .windows
                         .get(&window)
                         .is_some_and(|w| w.parent == ROOT && w.mapped))
-                .then_some(now_shade);
-                (title, shade)
+                .then_some(now_desktop);
+                (title, retyped)
             };
             if title {
                 shared.host(HostEvent::Title(window));
             }
-            if let Some(now) = shade {
-                // It was a window, or it is one now: close whichever, then
-                // show the other.
+            if let Some(now) = retyped {
+                // Of the desktop now, or no longer: taken from where it
+                // was shown, then shown as what it is.
                 shared.host(HostEvent::Unmapped(window));
                 shared.host(if now {
-                    HostEvent::Shade(window)
+                    HostEvent::Desktop(window)
                 } else {
                     HostEvent::Mapped(window)
                 });
@@ -3328,6 +3471,102 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             let mut state = shared.state();
             if state.keyboard_grab.is_some_and(|(_, c)| c == ctx.client) {
                 state.keyboard_grab = None;
+            }
+            None
+        }
+        // GrabButton: a press of the button with the modifiers inside the
+        // window grabs the pointer for it, until the buttons are up.
+        28 => {
+            let owner_events = minor != 0;
+            let window = r.u32();
+            let mask = r.u16() as u32;
+            let (_pointer_mode, _keyboard_mode) = (r.u8(), r.u8());
+            let _confine = r.u32();
+            let cursor = r.u32();
+            let button = r.u8();
+            r.skip(1);
+            let modifiers = r.u16();
+            let mut state = shared.state();
+            if !state.windows.contains_key(&window) {
+                drop(state);
+                return ctx.error(BAD_WINDOW, window, major, minor);
+            }
+            let shape = state.cursors.get(&cursor).copied();
+            let taken = grabs::grab_button(
+                &mut state,
+                grabs::ButtonGrab {
+                    window,
+                    client: ctx.client,
+                    button,
+                    modifiers,
+                    mask,
+                    owner_events,
+                    cursor: shape,
+                },
+            );
+            drop(state);
+            if !taken {
+                return ctx.error(BAD_ACCESS, window, major, minor);
+            }
+            None
+        }
+        // UngrabButton
+        29 => {
+            let window = r.u32();
+            let modifiers = r.u16();
+            grabs::ungrab_button(&mut shared.state(), ctx.client, window, minor, modifiers);
+            None
+        }
+        // GrabKey: a press of the key with the modifiers while the focus is
+        // in the window (the root: any of ours) grabs the keyboard for it,
+        // until the key is up.
+        33 => {
+            let owner_events = minor != 0;
+            let window = r.u32();
+            let modifiers = r.u16();
+            let key = r.u8();
+            let mut state = shared.state();
+            if window != ROOT && !state.windows.contains_key(&window) {
+                drop(state);
+                return ctx.error(BAD_WINDOW, window, major, minor);
+            }
+            let taken = grabs::grab_key(
+                &mut state,
+                grabs::KeyGrab {
+                    window,
+                    client: ctx.client,
+                    key,
+                    modifiers,
+                    owner_events,
+                },
+            );
+            drop(state);
+            if !taken {
+                return ctx.error(BAD_ACCESS, window, major, minor);
+            }
+            None
+        }
+        // UngrabKey
+        34 => {
+            let window = r.u32();
+            let modifiers = r.u16();
+            grabs::ungrab_key(&mut shared.state(), ctx.client, window, minor, modifiers);
+            None
+        }
+        // WarpPointer: to a point of the destination window, or by an
+        // offset with none. The host's pointer moves; its motion follows.
+        41 => {
+            let (_src, dst) = (r.u32(), r.u32());
+            r.skip(8);
+            let (dx, dy) = (r.i16() as i32, r.i16() as i32);
+            let at = if dst == 0 {
+                let (px, py) = native.pointer();
+                Some((px + dx, py + dy))
+            } else {
+                origin(shared, dst).map(|(ox, oy)| (ox + dx + screen.x, oy + dy + screen.y))
+            };
+            if let Some((x, y)) = at {
+                native.warp_pointer(x, y);
             }
             None
         }
@@ -4169,6 +4408,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
         SYNC => sync::request(ctx, minor, body),
         PRESENT => present::request(ctx, minor, body),
         RANDR => randr::request(ctx, minor, body),
+        SHAPE => shape::request(ctx, minor, body),
         GLX => glx::request(ctx, minor, body),
         // XGE QueryVersion: 1.0.
         XGE => {

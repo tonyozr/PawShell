@@ -14,7 +14,9 @@ use windows::Win32::Graphics::Gdi::{
     CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HDC, HGDIOBJ,
     ReleaseDC, SRCCOPY, SelectObject,
 };
-use windows::Win32::Graphics::Gdi::{CreateBitmap, HBITMAP};
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateBitmap, CreateRectRgn, HBITMAP, HRGN, RGN_OR, SetWindowRgn,
+};
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
@@ -25,6 +27,7 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyIcon, HICON, ICON_BIG, ICON_SMALL, ICONINFO, SM_CXICON, SM_CXSMICON,
     SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETICON,
@@ -35,9 +38,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP,
     IsIconic, IsWindow, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOWPLACEMENT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOWPLACEMENT, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -355,6 +358,10 @@ impl Native for Win32Windows {
         (p.x, p.y)
     }
 
+    fn warp_pointer(&self, x: i32, y: i32) {
+        let _ = unsafe { SetCursorPos(x, y) };
+    }
+
     fn capture(&self, window: Option<u64>, rect: Rect) -> Option<Vec<u8>> {
         match window {
             None => {
@@ -457,6 +464,39 @@ impl Native for Win32Windows {
                 rect.h as i32,
                 SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
             );
+        }
+    }
+
+    fn shape_own(&self, handle: u64, bounding: Option<&[Rect]>, _input: Option<&[Rect]>) {
+        // Windows has no input-only shape: a window region clips clicks
+        // and the picture both. It is the bounding region, inside which
+        // GPUI draws the same, so the picture is not changed by it; an
+        // input region alone (an empty one, clicks through) is not told.
+        let window = hwnd(handle);
+        unsafe {
+            let Some(rects) = bounding else {
+                let _ = SetWindowRgn(window, None, true);
+                return;
+            };
+            // The region is in the window's own pixels, frame included:
+            // what is above the client area (the title bar) is kept, the
+            // client area takes the shape.
+            let mut frame = RECT::default();
+            let _ = GetWindowRect(window, &mut frame);
+            let mut client = POINT::default();
+            let _ = ClientToScreen(window, &mut client);
+            let (cx, cy) = (client.x - frame.left, client.y - frame.top);
+            let scale = GetDpiForWindow(window).max(96) as f32 / 96.;
+            let px = |v: i32| (v as f32 * scale).round() as i32;
+            let region: HRGN = CreateRectRgn(0, 0, frame.right - frame.left, cy);
+            for r in rects {
+                let (x, y) = (cx + px(r.x), cy + px(r.y));
+                let part = CreateRectRgn(x, y, x + px(r.w as i32), y + px(r.h as i32));
+                let _ = CombineRgn(Some(region), Some(region), Some(part), RGN_OR);
+                let _ = DeleteObject(part.into());
+            }
+            // The system owns the region from here on.
+            let _ = SetWindowRgn(window, Some(region), true);
         }
     }
 

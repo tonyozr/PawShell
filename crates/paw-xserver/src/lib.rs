@@ -23,7 +23,8 @@ pub mod ui;
 pub use paw_x11::xsettings;
 
 pub use server::{
-    CursorShape, DockApp, HostEvent, Layer, ModState, Pointer, TopLevel, TrayApp, WidgetHints,
+    CursorShape, DockApp, HostEvent, Layer, ModState, Pointer, ShapeRect, TopLevel, TrayApp,
+    WidgetHints,
 };
 
 use std::io;
@@ -108,9 +109,24 @@ impl Server {
         self.shared.tray_image(id)
     }
 
-    /// The colour of a shade window (`HostEvent::Shade`), `0xAARRGGBB`.
-    pub fn shade_color(&self, id: u32) -> Option<u32> {
-        self.shared.shade_color(id)
+    /// What a top-level shows in `area` (x, y, width, height, in its own
+    /// coordinates), as straight BGRA: what a host compositing it lays
+    /// over what is under it. Fills, polygons and images; text and lines
+    /// are left out.
+    pub fn picture(&self, id: u32, area: (i32, i32, u32, u32)) -> Option<Vec<u8>> {
+        self.shared.picture(id, area)
+    }
+
+    /// The mapped desktop windows (`HostEvent::Desktop`), bottom to top.
+    pub fn desktop_windows(&self) -> Vec<u32> {
+        self.shared.desktop_windows()
+    }
+
+    /// Where a window takes the pointer: its SHAPE input region, relative
+    /// to the window (empty: it takes no clicks). None when there is no
+    /// such window.
+    pub fn input_region(&self, id: u32) -> Option<Vec<ShapeRect>> {
+        self.shared.input_region(id)
     }
 
     /// Cuts off the client owning a window, as `xkill` does: Xlib clients

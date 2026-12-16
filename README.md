@@ -244,8 +244,9 @@ command = "wt.exe"
 # PawShell's own X server (proof of concept): its windows are the
 # platform's, so X clients see, capture and move native windows. "auto"
 # starts it when there is no X display; apps started from PawShell get its
-# DISPLAY.
-server = "off"
+# DISPLAY (the default on Windows). "widgets" (the default on Linux and
+# BSD) runs it for widgets and Control Center's tray apps only.
+server = "auto"
 # On Linux and BSD, PawShell's session tells X apps (GTK) the look it
 # follows through XSETTINGS: "auto" unless a desktop's own daemon does.
 xsettings = "auto"

@@ -7,7 +7,7 @@
 
 use paw_x11::dockapp::{strings, words};
 
-use super::{HostEvent, Layer, Outbox, SERVER_WINDOW, State};
+use super::{HostEvent, Outbox, SERVER_WINDOW, State};
 
 /// An embedded tray icon.
 #[derive(Clone, Debug)]
@@ -49,24 +49,6 @@ pub(super) fn wants_mapped(state: &State, icon: u32) -> bool {
         .is_none_or(|flags| flags & 1 != 0)
 }
 
-/// A top-level the client asked to keep under every window, over the
-/// desktop picture (`_NET_WM_STATE_BELOW`).
-pub(super) fn is_shade(state: &State, id: u32) -> bool {
-    let Some(w) = state.windows.get(&id) else {
-        return false;
-    };
-    if w.parent != super::ROOT || state.tray.contains_key(&id) || state.dockapps.contains_key(&id) {
-        return false;
-    }
-    let Some(below) = state.atoms.find("_NET_WM_STATE_BELOW") else {
-        return false;
-    };
-    prop(state, id, "_NET_WM_STATE")
-        .into_iter()
-        .flat_map(words)
-        .any(|atom| atom == below)
-}
-
 /// The tray icon `id` is, walking up from a window drawn into.
 pub(super) fn icon_of(state: &State, mut id: u32) -> Option<u32> {
     for _ in 0..64 {
@@ -104,31 +86,6 @@ pub(super) fn describe(state: &State, icon: u32) -> Option<TrayApp> {
         width: w.w as u32,
         height: w.h as u32,
     })
-}
-
-/// The colour of a shade window: the fill that covers it, else its
-/// background. `0xAARRGGBB`.
-pub(crate) fn tint(layers: &[Layer]) -> Option<u32> {
-    let layer = layers.last()?;
-    let mut color = layer.background.filter(|c| c >> 24 != 0);
-    for op in &layer.ops {
-        if let crate::draw::Op::Fill {
-            x,
-            y,
-            w,
-            h,
-            color: c,
-        } = op
-            && *x <= 0
-            && *y <= 0
-            && *x + *w as i32 >= layer.width as i32
-            && *y + *h as i32 >= layer.height as i32
-            && c >> 24 != 0
-        {
-            color = Some(*c);
-        }
-    }
-    color
 }
 
 /// Icons whose windows are gone.
@@ -256,7 +213,7 @@ pub(super) fn claim(state: &mut State) {
     log::info!("XEmbed system tray ready");
 }
 
-/// So a redraw of an icon can be told apart from a shade's.
+/// So a redraw of an icon can be told apart from a window's.
 pub(super) fn note(icon: u32, shown: bool) -> HostEvent {
     if shown {
         HostEvent::Tray(icon)

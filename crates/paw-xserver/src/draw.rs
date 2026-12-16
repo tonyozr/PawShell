@@ -647,20 +647,58 @@ pub(crate) fn arc_points(
 /// and strokes are left out (a tray icon is shapes).
 pub fn raster(width: u32, height: u32, background: Option<Pixel>, ops: &[Op]) -> Vec<u8> {
     let mut buf = vec![0u8; width as usize * height as usize * 4];
+    raster_into(
+        &mut buf,
+        width,
+        height,
+        (0, 0),
+        (width, height),
+        background,
+        ops,
+    );
+    buf
+}
+
+/// Lays a window's drawing over `buf` (`width` x `height`, straight
+/// BGRA): the window `size` big, its corner at `offset` in the buffer, and
+/// only what falls inside the buffer. Fills, polygons and images, as
+/// [`raster`].
+pub fn raster_into(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    offset: (i32, i32),
+    size: (u32, u32),
+    background: Option<Pixel>,
+    ops: &[Op],
+) {
+    let Some(area) = intersect((0, 0, width, height), (offset.0, offset.1, size.0, size.1)) else {
+        return;
+    };
     if let Some(color) = background {
-        fill_rect(&mut buf, width, height, 0, 0, width, height, color);
+        fill_rect(buf, width, area, area.0, area.1, area.2, area.3, color);
     }
-    for op in flatten(ops, (0, 0, width, height)) {
+    let mut flat = Vec::new();
+    for op in ops {
+        op.flatten_into(offset, area, &mut flat);
+    }
+    paint_flat(buf, width, area, &flat);
+}
+
+fn paint_flat(buf: &mut [u8], width: u32, clip: Area, ops: &[Op]) {
+    for op in ops {
         match op {
-            Op::Fill { x, y, w, h, color } => {
-                fill_rect(&mut buf, width, height, x, y, w, h, color);
+            Op::Fill { x, y, w, h, color } => fill_rect(buf, width, clip, *x, *y, *w, *h, *color),
+            Op::Polygon { points, color } => fill_polygon(buf, width, clip, points, *color),
+            Op::Image { x, y, bitmap } => blit(buf, width, clip, *x, *y, bitmap),
+            Op::Clipped { clip: own, ops } => {
+                if let Some(inner) = intersect(clip, *own) {
+                    paint_flat(buf, width, inner, ops);
+                }
             }
-            Op::Polygon { points, color } => fill_polygon(&mut buf, width, height, &points, color),
-            Op::Image { x, y, bitmap } => blit(&mut buf, width, height, x, y, &bitmap),
             _ => {}
         }
     }
-    buf
 }
 
 fn blend(px: &mut [u8], color: Pixel) {
@@ -674,28 +712,29 @@ fn blend(px: &mut [u8], color: Pixel) {
         px[3] = 255;
         return;
     }
+    // Straight alpha, `src` over what is there: what shows of the pixel
+    // below is its alpha times what the source leaves of it.
     let inv = 255 - a;
-    let da = px[3] as u32;
+    let below = px[3] as u32 * inv / 255;
+    let out = a + below;
     for i in 0..3 {
-        px[i] = ((src[i] * a + px[i] as u32 * inv) / 255) as u8;
+        px[i] = ((src[i] * a + px[i] as u32 * below) / out) as u8;
     }
-    px[3] = (a + da * inv / 255) as u8;
+    px[3] = out as u8;
 }
 
-fn fill_rect(
-    buf: &mut [u8],
-    width: u32,
-    height: u32,
-    x: i32,
-    y: i32,
-    w: u32,
-    h: u32,
-    color: Pixel,
-) {
-    let x0 = x.max(0);
-    let y0 = y.max(0);
-    let x1 = (x + w as i32).min(width as i32);
-    let y1 = (y + h as i32).min(height as i32);
+/// Clip's right and bottom edges.
+fn ends(clip: Area) -> (i32, i32) {
+    (clip.0 + clip.2 as i32, clip.1 + clip.3 as i32)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_rect(buf: &mut [u8], width: u32, clip: Area, x: i32, y: i32, w: u32, h: u32, color: Pixel) {
+    let (cx1, cy1) = ends(clip);
+    let x0 = x.max(clip.0);
+    let y0 = y.max(clip.1);
+    let x1 = (x + w as i32).min(cx1);
+    let y1 = (y + h as i32).min(cy1);
     for row in y0..y1 {
         for col in x0..x1 {
             let at = (row as usize * width as usize + col as usize) * 4;
@@ -704,7 +743,7 @@ fn fill_rect(
     }
 }
 
-fn fill_polygon(buf: &mut [u8], width: u32, height: u32, points: &[(f32, f32)], color: Pixel) {
+fn fill_polygon(buf: &mut [u8], width: u32, clip: Area, points: &[(f32, f32)], color: Pixel) {
     if points.len() < 3 || color >> 24 == 0 {
         return;
     }
@@ -715,8 +754,9 @@ fn fill_polygon(buf: &mut [u8], width: u32, height: u32, points: &[(f32, f32)], 
         min_y = min_y.min(y);
         max_y = max_y.max(y);
     }
-    min_y = min_y.max(0);
-    max_y = max_y.min(height as i32 - 1);
+    let (_, cy1) = ends(clip);
+    min_y = min_y.max(clip.1);
+    max_y = max_y.min(cy1 - 1);
     let n = points.len();
     for y in min_y..=max_y {
         let yf = y as f32 + 0.5;
@@ -737,20 +777,21 @@ fn fill_polygon(buf: &mut [u8], width: u32, height: u32, points: &[(f32, f32)], 
             if x1 < x0 {
                 continue;
             }
-            fill_rect(buf, width, height, x0, y, (x1 - x0 + 1) as u32, 1, color);
+            fill_rect(buf, width, clip, x0, y, (x1 - x0 + 1) as u32, 1, color);
         }
     }
 }
 
-fn blit(buf: &mut [u8], width: u32, height: u32, x: i32, y: i32, bitmap: &Bitmap) {
+fn blit(buf: &mut [u8], width: u32, clip: Area, x: i32, y: i32, bitmap: &Bitmap) {
+    let (cx1, cy1) = ends(clip);
     for row in 0..bitmap.height {
         let dy = y + row as i32;
-        if dy < 0 || dy >= height as i32 {
+        if dy < clip.1 || dy >= cy1 {
             continue;
         }
         for col in 0..bitmap.width {
             let dx = x + col as i32;
-            if dx < 0 || dx >= width as i32 {
+            if dx < clip.0 || dx >= cx1 {
                 continue;
             }
             let s = (row as usize * bitmap.width as usize + col as usize) * 4;
@@ -795,6 +836,22 @@ mod tests {
         assert_eq!(parse_color("rgb:ff/80/0"), Some(0xff8000));
         assert_eq!(parse_color("gray50"), Some(0x7f7f7f));
         assert_eq!(parse_color("no such colour"), None);
+    }
+
+    #[test]
+    fn raster_into_takes_only_its_part() {
+        // A 10x10 window filled half see-through, its corner at (-2, -3)
+        // of a 4x2 buffer: all of the buffer is covered.
+        let mut buf = vec![0u8; 4 * 2 * 4];
+        let fill = Op::Fill {
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 10,
+            color: 0x8000_00ff,
+        };
+        raster_into(&mut buf, 4, 2, (-2, -3), (10, 10), None, &[fill]);
+        assert!(buf.chunks(4).all(|px| px == [255, 0, 0, 128]));
     }
 
     #[test]

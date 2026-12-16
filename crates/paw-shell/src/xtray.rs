@@ -1,10 +1,9 @@
-//! Tray icons and wallpaper tints from X clients of our own X server.
+//! Tray icons and desktop windows from X clients of our own X server.
 //!
-//! The icon is the XEmbed one (the older, pure X11 tray). A window with
-//! `_NET_WM_STATE_BELOW` is not opened: its colour is laid over the
-//! wallpaper, under the menu bar.
+//! The icon is the XEmbed one (the older, pure X11 tray). Desktop windows
+//! are laid into the desktop by `xdesktop`.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use gpui::{App, Entity};
 use paw_core::{IconData, ShellEvent, TrayClick, TrayIcon};
@@ -17,6 +16,11 @@ static SERVER: OnceLock<Server> = OnceLock::new();
 
 pub fn set_server(server: Server) {
     let _ = SERVER.set(server);
+}
+
+/// Our own X server, when the shell runs one.
+pub fn server() -> Option<&'static Server> {
+    SERVER.get()
 }
 
 /// A click on an XEmbed icon of our server. False when `id` is not one.
@@ -46,12 +50,7 @@ pub fn click(id: u64, kind: TrayClick) -> bool {
     true
 }
 
-pub fn apply(
-    state: &Entity<ShellState>,
-    shades: &Mutex<Vec<u32>>,
-    event: XHostEvent,
-    cx: &mut App,
-) {
+pub fn apply(state: &Entity<ShellState>, event: XHostEvent, cx: &mut App) {
     match event {
         XHostEvent::Tray(id) => {
             let Some(server) = SERVER.get() else {
@@ -94,32 +93,12 @@ pub fn apply(
                 state.apply(ShellEvent::TrayRemoved(u64::from(id)), cx);
             });
         }
-        XHostEvent::Shade(id) => {
-            let mut list = shades.lock().unwrap_or_else(|e| e.into_inner());
-            // Shown first, or drawn again: it keeps its place.
-            if !list.contains(&id) {
-                list.push(id);
-            }
-            let colors = tints(&list);
-            drop(list);
-            state.update(cx, |state, cx| state.set_shades(colors, cx));
-        }
-        XHostEvent::ShadeGone(id) => {
-            let mut list = shades.lock().unwrap_or_else(|e| e.into_inner());
-            list.retain(|s| *s != id);
-            let colors = tints(&list);
-            drop(list);
-            state.update(cx, |state, cx| state.set_shades(colors, cx));
+        XHostEvent::Desktop(_) | XHostEvent::DesktopGone(_) => {
+            let ids = SERVER
+                .get()
+                .map(|server| server.desktop_windows())
+                .unwrap_or_default();
+            state.update(cx, |state, cx| state.set_x_desktop(ids, cx));
         }
     }
-}
-
-/// The colours of the shade windows, bottom to top.
-fn tints(ids: &[u32]) -> Vec<u32> {
-    let Some(server) = SERVER.get() else {
-        return Vec::new();
-    };
-    ids.iter()
-        .filter_map(|id| server.shade_color(*id))
-        .collect()
 }

@@ -36,17 +36,20 @@ pub enum DockAppEvent {
     Gone(u32),
 }
 
-/// A tray icon or a wallpaper tint from an X client of our server.
+/// A tray icon or a desktop window from an X client of our server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum XHostEvent {
     Tray(u32),
     TrayGone(u32),
-    Shade(u32),
-    ShadeGone(u32),
+    /// A desktop window (`HostEvent::Desktop`) came up, was drawn into,
+    /// moved or restacked: lay the desktop windows out again
+    /// (`Server::desktop_windows`).
+    Desktop(u32),
+    DesktopGone(u32),
 }
 
 /// Shows the server's X client windows from now on; dockapps go to
-/// `dockapps`, tray icons and wallpaper tints to `host`.
+/// `dockapps`, tray icons and desktop windows to `host`.
 pub fn attach(
     server: Server,
     cx: &mut App,
@@ -61,7 +64,7 @@ pub fn attach(
     // Dockapps shown: the window shown -> its leader.
     let mut docked: HashMap<u32, u32> = HashMap::new();
     let mut trays = HashSet::new();
-    let mut shades = HashSet::new();
+    let mut desktop = HashSet::new();
     cx.spawn(async move |cx| {
         while let Ok(event) = events.recv().await {
             match event {
@@ -70,25 +73,25 @@ pub fn attach(
                     cx.update(|cx| host(XHostEvent::Tray(id), cx));
                     continue;
                 }
-                HostEvent::Shade(id) => {
-                    shades.insert(id);
-                    cx.update(|cx| host(XHostEvent::Shade(id), cx));
+                HostEvent::Desktop(id) => {
+                    desktop.insert(id);
+                    cx.update(|cx| host(XHostEvent::Desktop(id), cx));
                     continue;
                 }
                 HostEvent::Damaged(id) if trays.contains(&id) => {
                     cx.update(|cx| host(XHostEvent::Tray(id), cx));
                     continue;
                 }
-                HostEvent::Damaged(id) if shades.contains(&id) => {
-                    cx.update(|cx| host(XHostEvent::Shade(id), cx));
+                HostEvent::Damaged(id) | HostEvent::Configured(id) if desktop.contains(&id) => {
+                    cx.update(|cx| host(XHostEvent::Desktop(id), cx));
                     continue;
                 }
                 HostEvent::Unmapped(id) | HostEvent::Destroyed(id) => {
                     if trays.remove(&id) {
                         cx.update(|cx| host(XHostEvent::TrayGone(id), cx));
                     }
-                    if shades.remove(&id) {
-                        cx.update(|cx| host(XHostEvent::ShadeGone(id), cx));
+                    if desktop.remove(&id) {
+                        cx.update(|cx| host(XHostEvent::DesktopGone(id), cx));
                     }
                 }
                 _ => {}
@@ -146,7 +149,7 @@ fn dockapp_event(
             Some(DockAppEvent::Gone(icon))
         }
         HostEvent::Mapped(_) | HostEvent::Title(_) | HostEvent::Focus(_) => None,
-        HostEvent::Tray(_) | HostEvent::Shade(_) => None,
+        HostEvent::Tray(_) | HostEvent::Desktop(_) => None,
     }
 }
 
@@ -158,7 +161,7 @@ fn handle(
 ) {
     match event {
         HostEvent::Mapped(_) | HostEvent::DockApp(_) => {}
-        HostEvent::Tray(_) | HostEvent::Shade(_) => {}
+        HostEvent::Tray(_) | HostEvent::Desktop(_) => {}
         HostEvent::Unmapped(id) | HostEvent::Destroyed(id) => {
             if let Some(handle) = windows.borrow_mut().remove(&id) {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -258,6 +261,7 @@ fn open(
                 server,
                 id,
                 argb: top.argb,
+                see_through: top.argb,
                 override_redirect: top.override_redirect,
                 focus,
                 painter: Painter::default(),
@@ -286,6 +290,9 @@ struct XWindow {
     id: u32,
     /// See-through (a 32-bit window).
     argb: bool,
+    /// The host window is see-through now: the window is 32-bit, or it
+    /// has a shape (outside which nothing is drawn).
+    see_through: bool,
     /// Frameless: sized by the client alone, as in X.
     override_redirect: bool,
     focus: FocusHandle,
@@ -500,6 +507,15 @@ impl Render for XWindow {
         let layers = self.server.scene(self.id);
         let cursor = cursor_style(self.server.cursor(self.id));
         let argb = self.argb;
+        let shaped = layers.first().is_some_and(|l| l.shape.is_some());
+        if (argb || shaped) != self.see_through {
+            self.see_through = argb || shaped;
+            window.set_background_appearance(if self.see_through {
+                WindowBackgroundAppearance::Transparent
+            } else {
+                WindowBackgroundAppearance::Opaque
+            });
+        }
 
         let images = self.painter.prepare(&layers, 1, window);
 
@@ -654,36 +670,67 @@ pub fn paint(
     cx: &mut App,
 ) {
     // Under everything: white, where a window has no background (unless
-    // it is see-through).
-    if !argb {
-        let all = layers.first().map_or(bounds, |l| {
-            Bounds::new(
-                bounds.origin,
-                size(px(l.width as f32 * scale), px(l.height as f32 * scale)),
-            )
-        });
-        window.paint_quad(gpui::fill(all, color(0xffff_ffff)));
+    // it is see-through), within its shape.
+    if !argb && let Some(first) = layers.first() {
+        let all = Bounds::new(
+            bounds.origin,
+            size(
+                px(first.width as f32 * scale),
+                px(first.height as f32 * scale),
+            ),
+        );
+        for clip in clips(first, all, bounds.origin, scale) {
+            window.paint_quad(gpui::fill(clip, color(0xffff_ffff)));
+        }
     }
     for layer in layers {
         let origin = bounds.origin + point(px(layer.x as f32 * scale), px(layer.y as f32 * scale));
-        let clip = Bounds::new(
+        let whole = Bounds::new(
             origin,
             size(
                 px(layer.width as f32 * scale),
                 px(layer.height as f32 * scale),
             ),
         );
-        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-            if let Some(background) = layer.background
-                && background >> 24 != 0
-            {
-                window.paint_quad(gpui::fill(clip, color(background)));
-            }
-            for op in &layer.ops {
-                paint_op(op, origin, scale, images, window, cx);
-            }
-        });
+        // A shaped window is painted once inside each rectangle of its
+        // shape: GPUI's clip is a rectangle.
+        for clip in clips(layer, whole, bounds.origin, scale) {
+            window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                if let Some(background) = layer.background
+                    && background >> 24 != 0
+                {
+                    window.paint_quad(gpui::fill(clip, color(background)));
+                }
+                for op in &layer.ops {
+                    paint_op(op, origin, scale, images, window, cx);
+                }
+            });
+        }
     }
+}
+
+/// Where a layer is painted: all of it (`whole`), or the rectangles of its
+/// shape within that (top-level coordinates, the top-level at `top`).
+fn clips(
+    layer: &Layer,
+    whole: Bounds<Pixels>,
+    top: Point<Pixels>,
+    scale: f32,
+) -> Vec<Bounds<Pixels>> {
+    let Some(shape) = &layer.shape else {
+        return vec![whole];
+    };
+    shape
+        .iter()
+        .map(|&(x, y, w, h)| {
+            Bounds::new(
+                top + point(px(x as f32 * scale), px(y as f32 * scale)),
+                size(px(w as f32 * scale), px(h as f32 * scale)),
+            )
+        })
+        .map(|r| r.intersect(&whole))
+        .filter(|r| r.size.width > px(0.) && r.size.height > px(0.))
+        .collect()
 }
 
 fn paint_op(

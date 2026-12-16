@@ -1,6 +1,5 @@
-//! The XEmbed tray (the older, pure X11 one) and a window kept below
-//! every other (`_NET_WM_STATE_BELOW`): the host hears of both, and
-//! neither is opened as a window.
+//! The XEmbed tray (the older, pure X11 one): the host hears of its
+//! icons, which are not opened as windows.
 
 use std::time::Duration;
 
@@ -36,7 +35,7 @@ fn next(events: &async_channel::Receiver<HostEvent>) -> HostEvent {
 }
 
 #[test]
-fn xembed_icon_and_shade() {
+fn xembed_icon() {
     let server = paw_xserver::start(paw_xserver::native::none()).expect("server");
     let events = server.host_events();
     let (conn, screen) = RustConnection::connect(Some(&server.env)).expect("connect");
@@ -149,34 +148,6 @@ fn xembed_icon_and_shade() {
         }
     }
     assert!(clicked, "a tray click reaches the icon");
-
-    let shade = conn.generate_id().unwrap();
-    conn.create_window(
-        x11rb::COPY_DEPTH_FROM_PARENT,
-        shade,
-        root,
-        0,
-        0,
-        40,
-        30,
-        0,
-        WindowClass::INPUT_OUTPUT,
-        x11rb::COPY_FROM_PARENT,
-        &CreateWindowAux::new().background_pixel(0x112233),
-    )
-    .unwrap();
-    let below = atom(&conn, "_NET_WM_STATE_BELOW");
-    let wm_state = atom(&conn, "_NET_WM_STATE");
-    conn.change_property32(PropMode::REPLACE, shade, wm_state, AtomEnum::ATOM, &[below])
-        .unwrap();
-    conn.map_window(shade).unwrap();
-    conn.flush().unwrap();
-    assert!(
-        matches!(next(&events), HostEvent::Shade(id) if id == shade),
-        "a BELOW window is a shade, not a window"
-    );
-    let color = server.shade_color(shade).expect("tint");
-    assert_eq!(color, 0xff11_2233);
 
     conn.destroy_window(icon).unwrap();
     conn.flush().unwrap();

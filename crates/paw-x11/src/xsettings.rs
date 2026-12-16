@@ -178,6 +178,116 @@ pub fn encode(look: &Look, serial: u32) -> Vec<u8> {
     out
 }
 
+/// The look an `_XSETTINGS_SETTINGS` value tells (either byte order):
+/// what [`encode`] writes, read back, and the standard keys another
+/// manager writes. Keys it lacks stay unknown.
+pub fn decode(blob: &[u8]) -> Look {
+    let mut look = Look::default();
+    let Some(&order) = blob.first() else {
+        return look;
+    };
+    let big = order != 0;
+    let u16_at = |p: usize| -> Option<u16> {
+        let b: [u8; 2] = blob.get(p..p + 2)?.try_into().ok()?;
+        Some(if big {
+            u16::from_be_bytes(b)
+        } else {
+            u16::from_le_bytes(b)
+        })
+    };
+    let u32_at = |p: usize| -> Option<u32> {
+        let b: [u8; 4] = blob.get(p..p + 4)?.try_into().ok()?;
+        Some(if big {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        })
+    };
+    let Some(count) = u32_at(8) else {
+        return look;
+    };
+    let mut ints = std::collections::HashMap::new();
+    let mut strs = std::collections::HashMap::new();
+    let mut colors = std::collections::HashMap::new();
+    let mut p = 12;
+    for _ in 0..count {
+        let (Some(&kind), Some(len)) = (blob.get(p), u16_at(p + 2)) else {
+            break;
+        };
+        let Some(name) = blob.get(p + 4..p + 4 + len as usize) else {
+            break;
+        };
+        let name = String::from_utf8_lossy(name).into_owned();
+        p += 4 + (len as usize).next_multiple_of(4) + 4; // and the serial
+        match kind {
+            0 => {
+                let Some(v) = u32_at(p) else { break };
+                ints.insert(name, v as i32);
+                p += 4;
+            }
+            1 => {
+                let Some(n) = u32_at(p) else { break };
+                let Some(v) = blob.get(p + 4..p + 4 + n as usize) else {
+                    break;
+                };
+                strs.insert(name, String::from_utf8_lossy(v).into_owned());
+                p += 4 + (n as usize).next_multiple_of(4);
+            }
+            2 => {
+                let (Some(r), Some(g), Some(b)) = (u16_at(p), u16_at(p + 2), u16_at(p + 4)) else {
+                    break;
+                };
+                let c = |v: u16| (v >> 8) as u32;
+                colors.insert(name, c(r) << 16 | c(g) << 8 | c(b));
+                p += 8;
+            }
+            _ => break,
+        }
+    }
+    let theme = strs.get("Net/ThemeName").cloned();
+    look.appearance.dark = match ints.get("Paw/ColorScheme") {
+        Some(1) => Some(true),
+        Some(2) => Some(false),
+        _ => ints
+            .get("Gtk/ApplicationPreferDarkTheme")
+            .map(|&v| v == 1)
+            .or_else(|| {
+                theme
+                    .as_ref()
+                    .map(|t| t.to_ascii_lowercase().ends_with("-dark"))
+            }),
+    };
+    if let Some(&accent) = colors.get("Paw/AccentColor") {
+        look.appearance.accent = accent;
+    }
+    if let Some(&contrast) = ints.get("Paw/Contrast") {
+        look.appearance.high_contrast = contrast != 0;
+    }
+    look.dpi = ints
+        .get("Xft/DPI")
+        .filter(|&&v| v > 0)
+        .map(|&v| (v / 1024) as u32);
+    look.smoothing = ints.get("Xft/Antialias").map(|&aa| {
+        if aa == 0 {
+            return Smoothing::None;
+        }
+        match strs.get("Xft/RGBA").map(String::as_str) {
+            Some("rgb") => Smoothing::Rgb,
+            Some("bgr") => Smoothing::Bgr,
+            _ => Smoothing::Grayscale,
+        }
+    });
+    look.theme = theme;
+    look.icon_theme = strs.get("Net/IconThemeName").cloned();
+    look.cursor_theme = strs.get("Gtk/CursorThemeName").cloned();
+    look.cursor_size = ints
+        .get("Gtk/CursorThemeSize")
+        .filter(|&&v| v > 0)
+        .map(|&v| v as u32);
+    look.font = strs.get("Gtk/FontName").cloned();
+    look
+}
+
 /// `RESOURCE_MANAGER` lines for what has a value (`Xft.*`, `Xcursor.*`).
 pub fn resources(look: &Look) -> Vec<u8> {
     let mut text = String::new();
@@ -386,6 +496,27 @@ mod tests {
         }
         assert_eq!(p, b.len());
         (serial, out)
+    }
+
+    #[test]
+    fn decode_reads_back_what_encode_wrote() {
+        let look = Look {
+            appearance: Appearance {
+                dark: Some(true),
+                accent: 0x2f7bf5,
+                high_contrast: false,
+                ..Appearance::default()
+            },
+            dpi: Some(144),
+            smoothing: Some(Smoothing::Rgb),
+            theme: Some("Adwaita-dark".into()),
+            icon_theme: Some("Adwaita".into()),
+            cursor_theme: Some("Adwaita".into()),
+            cursor_size: Some(36),
+            font: Some("Sans 10".into()),
+        };
+        assert_eq!(decode(&encode(&look, 3)), look);
+        assert_eq!(decode(&encode(&Look::default(), 1)).appearance.dark, None);
     }
 
     #[test]

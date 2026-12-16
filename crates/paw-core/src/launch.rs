@@ -2,7 +2,8 @@
 //! differs from the shell's own: with PawShell's X server in front of a
 //! display that was there already, the shell stays on that display and
 //! what it starts gets the server's `DISPLAY` and `XAUTHORITY`: apps and
-//! widgets (`x11.server = "on"`), or widgets only (`"widgets"`).
+//! widgets (`x11.server = "on"`), or widgets only (`"widgets"`). Widgets
+//! here include the tray apps Control Center keeps running.
 
 use std::ffi::OsString;
 use std::process::Command;

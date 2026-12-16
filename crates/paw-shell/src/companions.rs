@@ -365,11 +365,14 @@ fn seed_first_run(
     });
 }
 
+/// Starts a companion. It goes where widgets go (our X server, with
+/// `x11.server` `widgets`): what Control Center keeps running is the
+/// shell's own, as widgets are, whatever its tray protocol.
 fn spawn(command: &[String]) -> std::io::Result<Child> {
     let (program, args) = command
         .split_first()
         .ok_or_else(|| std::io::Error::other("no command"))?;
     let mut cmd = std::process::Command::new(program);
-    paw_core::launch::app_env(cmd.args(args));
+    paw_core::launch::widget_env(cmd.args(args));
     crate::platform::start_kept(&mut cmd)
 }

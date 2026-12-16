@@ -20,6 +20,7 @@ mod sound;
 mod state;
 mod theme;
 mod widgets;
+mod xdesktop;
 mod xtray;
 
 use std::sync::Arc;

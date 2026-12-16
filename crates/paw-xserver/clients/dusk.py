@@ -10,21 +10,35 @@ itself in the tray; pin that icon if you want it again after a restart.
 It uses the older tray, the pure X11 one (XEmbed, `_NET_SYSTEM_TRAY_Sn`),
 not StatusNotifierItem. A click on the icon cycles the tint: Evening,
 Late evening, Night, and Off. While a tint is selected and the theme is
-dark, it maps a window under every other one and fills it with that
-colour, so a single wallpaper reads as evening or night. The dark theme
-is read from XSETTINGS (`Paw/ColorScheme`, else
+dark, it maps a see-through window over the whole screen, filled with
+that colour, so a single wallpaper reads as evening or night. The dark
+theme is read from XSETTINGS (`Paw/ColorScheme`, else
 `Gtk/ApplicationPreferDarkTheme`). In a light theme the shade stays off.
 
-The window does not take clicks (an empty input shape, where the server
-has SHAPE). On PawShell's own X server the tint is drawn over the
-wallpaper, under the menu bar, and clicks pass through anyway.
+Only standard X11 and EWMH, nothing of PawShell's own:
+
+- The window says it is part of the desktop: `_NET_WM_WINDOW_TYPE_DESKTOP`,
+  as animated wallpapers and desktop monitors do. Window managers keep
+  such windows under all others, without a frame, on every desktop, and
+  never give them the focus.
+- It is a 32-bit (ARGB) window, which is see-through only where a
+  compositor runs (`_NET_WM_CM_Sn` has an owner). Without one it would
+  hide the wallpaper, so the tint stays off.
+- It takes no clicks: an empty input region (SHAPE). The desktop under it
+  still gets them.
+
+Where it lands is up to the window manager and compositor. On a usual
+desktop it lies over the desktop window, menu bar and all if the menu bar
+is part of it. PawShell's own X server is the compositor itself: it lays
+desktop windows into the desktop, over the wallpaper and under the menu
+bar.
 """
 
 import os
 import select
 import sys
 
-from Xlib import X, Xatom, display
+from Xlib import X, Xatom, Xutil, display
 from Xlib.ext import shape
 from Xlib.protocol import event
 
@@ -169,7 +183,7 @@ class Dusk:
         return nxt if nxt < len(MODES) else None
 
     def apply(self):
-        want = self.mode is not None and self.dark
+        want = self.mode is not None and self.dark and self.shade is not None
         if want and not self.mapped:
             self.shade.map()
             self.mapped = True
@@ -180,7 +194,7 @@ class Dusk:
         self.d.flush()
 
     def paint(self):
-        if self.mapped:
+        if self.mapped and self.shade is not None:
             self.paint_shade()
         self.paint_icon()
 
@@ -278,34 +292,33 @@ class Dusk:
         return w
 
     def _shade(self):
+        """The tint's window, or None where it cannot be see-through."""
         w, h = self.screen.width_in_pixels, self.screen.height_in_pixels
         vis = visual(self.screen, 32)
         composited = self.d.get_selection_owner(
             self.atom("_NET_WM_CM_S%d" % self.d.get_default_screen())) != X.NONE
-        if vis is not None and composited:
-            cmap = self.root.create_colormap(vis.visual_id, X.AllocNone)
-            window = self.root.create_window(
-                0, 0, w, h, 0, 32, X.InputOutput, vis.visual_id,
-                background_pixel=self._tint_pixel(), border_pixel=0, colormap=cmap,
-                event_mask=X.ExposureMask,
-            )
-        else:
-            window = self.root.create_window(
-                0, 0, w, h, 0, self.screen.root_depth, X.InputOutput, X.CopyFromParent,
-                background_pixel=pixel_of(self._root_visual(), 0x142A52),
-                event_mask=X.ExposureMask,
-            )
+        if vis is None or not composited:
+            print("dusk: no compositor, so no tint", file=sys.stderr)
+            return None
+        cmap = self.root.create_colormap(vis.visual_id, X.AllocNone)
+        window = self.root.create_window(
+            0, 0, w, h, 0, 32, X.InputOutput, vis.visual_id,
+            background_pixel=self._tint_pixel(), border_pixel=0, colormap=cmap,
+            event_mask=X.ExposureMask,
+        )
+        window.change_property(
+            self.atom("_NET_WM_WINDOW_TYPE"), Xatom.ATOM, 32,
+            [self.atom("_NET_WM_WINDOW_TYPE_DESKTOP")],
+        )
         window.change_property(
             self.atom("_NET_WM_STATE"), Xatom.ATOM, 32,
-            [
-                self.atom("_NET_WM_STATE_BELOW"),
-                self.atom("_NET_WM_STATE_STICKY"),
-                self.atom("_NET_WM_STATE_SKIP_TASKBAR"),
-                self.atom("_NET_WM_STATE_SKIP_PAGER"),
-            ],
+            [self.atom("_NET_WM_STATE_SKIP_TASKBAR"), self.atom("_NET_WM_STATE_SKIP_PAGER")],
         )
+        # On every desktop.
+        window.change_property(self.atom("_NET_WM_DESKTOP"), Xatom.CARDINAL, 32, [0xFFFFFFFF])
         window.set_wm_name("Dusk")
         window.set_wm_class("dusk", "Dusk")
+        window.set_wm_hints(flags=Xutil.InputHint, input=0)
         self._click_through(window)
         return window
 

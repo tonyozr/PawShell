@@ -13,7 +13,7 @@ use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Entity, FontWeight,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement, Pixels,
     Point, Render, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage,
-    Task, Window, canvas, div, img, point, prelude::FluentBuilder, px, rgb, rgba, svg,
+    Task, Window, canvas, div, img, point, prelude::FluentBuilder, px, rgb, svg,
 };
 
 use paw_core::{AudioState, MenuItem, MenuOpen, TrayClick, WindowId};
@@ -57,6 +57,8 @@ pub struct DesktopView {
     frame: Option<(i32, i32, i32, i32)>,
     /// This display's widgets, under the menu bar.
     widgets: Option<Entity<crate::widgets::WidgetsView>>,
+    /// Our X server's desktop windows, over the wallpaper.
+    x_desktop: crate::xdesktop::XDesktop,
 }
 
 /// Exit code asking the session supervisor (pawsession) to start PawShell
@@ -164,6 +166,7 @@ impl DesktopView {
             monitor: None,
             frame: None,
             widgets: None,
+            x_desktop: Default::default(),
         };
         view.frame = view.display_frame(window, cx);
         // Every frame resampled before the first knead: none is drawn late.
@@ -1126,6 +1129,11 @@ impl DesktopView {
 impl Render for DesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.fit_display(window, cx);
+        let x_desktop = {
+            let ids = self.state.read(cx).x_desktop.clone();
+            let origin = window.bounds().origin;
+            self.x_desktop.layer(&ids, origin, window, cx)
+        };
         let unseen = crate::notify::history(cx).read(cx).unseen > 0;
         let state = self.state.read(cx);
         let bar_colors = MenuBarColors::over(state.bright_menubar);
@@ -1557,16 +1565,9 @@ impl Render for DesktopView {
                 wallpaper_layer(state, self.monitor.as_deref(), window, cx),
                 |d, layer| d.child(layer),
             )
-            // X clients' tints, over the picture and under the menu bar
-            // (whose text colour counts them in: `ShellState::set_shades`).
-            .children(state.shades.iter().map(|pixel| {
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .bg(rgba(pixel.rotate_left(8)))
-            }))
+            // X clients' desktop windows, over the picture and under the
+            // menu bar (`xdesktop`).
+            .when_some(x_desktop, |d, layer| d.child(layer))
             .when_some(self.widgets.clone(), |d, widgets| d.child(widgets))
             .child(bar)
     }

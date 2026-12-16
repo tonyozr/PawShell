@@ -383,6 +383,41 @@ through `DISPLAY`. What sets it apart: its windows are the platform's own.
   alpha (we report a compositor: `_NET_WM_CM_S0` has an owner). In them
   what is drawn blends over what was drawn before, where X would replace
   pixels; a fill over the whole window still clears it.
+- **Desktop windows, laid into the desktop**: a top-level whose
+  `_NET_WM_WINDOW_TYPE` is `_NET_WM_WINDOW_TYPE_DESKTOP` is not opened as
+  a window. The server is the compositor here, so it gives such windows
+  to the shell (`HostEvent::Desktop`), which paints them whole into its
+  desktop, over the wallpaper and under the menu bar, in their stacking
+  order (`Server::desktop_windows`; ConfigureWindow raises and lowers
+  them). That is the one rule: it goes by the type the client declares,
+  never by what it draws. On another X server the same client is a
+  desktop window the window manager stacks over the shell's own.
+- **SHAPE 1.1**: bounding, clip and input regions as rectangle lists
+  (Rectangles, Combine, Offset, Mask from a bitmap's set bits,
+  QueryExtents, GetRectangles; no ShapeNotify). The bounding region is
+  drawn by GPUI: each layer is painted only inside its shape (within its
+  parents'), and a shaped window's host window is see-through
+  (`Layer::shape`; xeyes comes out as two eyes). A window takes the
+  pointer where its input region and its bounding region meet; for the
+  clicks outside to reach what lies under, the platform is told
+  (`Native::shape_own`): the input region on an X display in front of
+  which we run (SHAPE's input kind, the picture untouched), the bounding
+  region on Windows (`SetWindowRgn` below the title bar: Windows has no
+  input-only shape, so an empty input region alone does not let clicks
+  through there). Desktop windows and widgets, laid into the shell's
+  surface, take clicks by it too.
+- **Passive grabs**: GrabKey and GrabButton (AnyKey, AnyButton,
+  AnyModifier; BadAccess when another client holds the same). A matching
+  press activates the grab, outermost window first, until that key or
+  every button is up. Keys reach the server only while one of its windows
+  has the keyboard: a key grabbed on the root comes from any X client's
+  window, not from the platform's other windows (no global hotkeys yet).
+  Events always go to the grab window (owner_events is kept, not used).
+- **WarpPointer**: moves the platform's pointer (`SetCursorPos`; the X
+  display's own WarpPointer in front of one), to a point of a window or by
+  an offset.
+- **The XEmbed tray**: the server owns `_NET_SYSTEM_TRAY_S0`; docked
+  icons are shown in the shell's menu bar, not as windows.
 - **Pixmaps and CopyArea**: a pixmap is a draw list too (shared with the
   copies taken of it); CopyArea copies the source's list, moved and
   clipped, keeping only what can show (scrolling a window into itself
@@ -446,6 +481,13 @@ through `DISPLAY`. What sets it apart: its windows are the platform's own.
   primitives, a 32-bit see-through overlay where there is a compositor
   (ours, or a compositing desktop), else a frozen dimmed picture of the
   screen. Runs on any X server as well as on ours.
+- **Another**: `crates/paw-xserver/clients/dusk.py`, an evening tint over
+  the wallpaper in a dark theme, from an XEmbed tray icon. Standard X11
+  and EWMH only: a see-through desktop window
+  (`_NET_WM_WINDOW_TYPE_DESKTOP`, 32-bit visual, off without a
+  compositor) with an empty input region. On our server it lies between
+  the wallpaper and the menu bar; elsewhere the window manager puts it
+  over the desktop window.
 
 ## Platform support
 
@@ -568,9 +610,14 @@ Own X server (started: proof of concept in `paw-xserver`)
       smoothed, wherever GPUI runs. Not shown to the clients: the display's
       own windows; not shared: its clipboard. Programs the shell runs for
       itself (screen lock, on-screen keyboard, restart) stay on the display.
-      `x11.server = "widgets"`: the server runs (also with a display
-      there, on Windows too) for the widgets the shell starts only; apps
-      stay on the display there is.
+      `x11.server = "widgets"` (the default on Unix): the server runs
+      (also with a display there, on Windows too) for the widgets the
+      shell starts and the tray apps Control Center keeps running
+      (XEmbed or StatusNotifierItem alike); apps stay on the display there
+      is. On Windows the default is `auto`: there is usually no X display,
+      so ours runs for every app. In front of a
+      display, our server tells its clients that display's look: what its
+      XSETTINGS manager publishes, followed as it changes.
 - [x] Windows X clients create, shown as GPUI windows: core drawing
       primitives and core fonts painted by GPUI, pointer and keys as X
       events, Expose/ConfigureNotify/Map/Unmap/Destroy, WM_DELETE_WINDOW.

@@ -223,7 +223,15 @@ impl Default for X11Config {
             enabled: Toggle::Auto,
             display: None,
             server_processes: vec!["vcxsrv.exe".into(), "xwin.exe".into(), "xming.exe".into()],
-            server: XServer::Off,
+            // On Unix widgets and Control Center's tray apps get our
+            // server, drawn by GPUI, whatever display there is; apps stay
+            // where they are. Elsewhere there is usually no X display: ours
+            // runs for everything.
+            server: if cfg!(unix) {
+                XServer::Widgets
+            } else {
+                XServer::Auto
+            },
             xsettings: Toggle::Auto,
         }
     }
@@ -235,14 +243,16 @@ impl Default for X11Config {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum XServer {
-    /// When there is no X display; then for every app started here.
+    /// When there is no X display; then for every app started here. The
+    /// default on Windows.
     Auto,
     /// Always, for every app started from PawShell.
     On,
-    /// Always, for the widgets PawShell starts only (smoothed, drawn by
-    /// GPUI); apps stay on the display there is.
+    /// Always, for the widgets PawShell starts and the tray apps Control
+    /// Center keeps running only (smoothed, drawn by GPUI); apps stay on
+    /// the display there is. The default on Unix.
     Widgets,
-    /// Never (the default).
+    /// Never.
     Off,
 }
 
@@ -375,7 +385,12 @@ mod dock_tests {
         let parse = |text: &str| toml::from_str::<X11Config>(text).unwrap().server;
         assert_eq!(parse("server = \"on\""), XServer::On);
         assert_eq!(parse("server = \"widgets\""), XServer::Widgets);
-        assert_eq!(parse(""), XServer::Off);
+        let default = if cfg!(unix) {
+            XServer::Widgets
+        } else {
+            XServer::Auto
+        };
+        assert_eq!(parse(""), default);
     }
 
     #[test]

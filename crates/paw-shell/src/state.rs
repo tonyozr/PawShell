@@ -94,19 +94,20 @@ pub struct ShellState {
     /// The common picture the glass and menu bar colours were taken from.
     wallpaper_sampled: Option<WallpaperVersion>,
     pub desktop_color: u32,
-    /// Luminance of the wallpaper where the menu bar is, before anything
-    /// is laid over it: the top strip of the picture, else the colour.
+    /// Luminance of the wallpaper where the menu bar is: the top strip of
+    /// the picture, else the colour.
     wallpaper_luminance: f32,
-    /// What lies under the menu bar is bright: use dark text. Everything
-    /// drawn under the bar counts, the wallpaper and the tints over it.
+    /// What lies under the menu bar is bright: use dark text. What the
+    /// desktop composites there counts, the wallpaper and our X server's
+    /// desktop windows over it (`tone_menubar`).
     pub bright_menubar: bool,
     /// Status (tray) icons, in order of appearance.
     pub tray: Vec<TrayItem>,
-    /// Tints X clients lay over the wallpaper, bottom to top
-    /// (`0xAARRGGBB`); see [`ShellState::set_shades`].
-    pub shades: Vec<u32>,
     /// A tray icon is held over the dock's Trash: it lights up.
     pub trash_lit: bool,
+    /// Desktop windows of our own X server's clients, bottom to top:
+    /// laid over the wallpaper, under the menu bar (`xdesktop`).
+    pub x_desktop: Vec<u32>,
 }
 
 #[derive(Clone)]
@@ -143,10 +144,10 @@ impl ShellState {
             wallpaper_images: HashMap::new(),
             wallpaper_sampled: None,
             desktop_color: 0,
-            wallpaper_luminance: 0.,
             tray: Vec::new(),
-            shades: Vec::new(),
             trash_lit: false,
+            x_desktop: Vec::new(),
+            wallpaper_luminance: 0.,
             bright_menubar: false,
         };
         state.reload_appearance(cx);
@@ -342,14 +343,13 @@ impl ShellState {
         }
 
         // The menu bar has no backdrop of its own: its text colour follows
-        // what lies under it, the top strip of the common picture and what
-        // is laid over that (`tone_menubar`). Menus and panels get a
-        // blurred copy of the picture as their glass.
+        // what lies under it, the top strip of the common picture. Menus
+        // and panels get a blurred copy of it as their glass.
         let common = self.wallpaper.version();
         if common != self.wallpaper_sampled || common.is_none() {
             self.wallpaper_sampled = common.clone();
             self.wallpaper_luminance = luminance_of_color(color);
-            self.tone_menubar();
+            self.tone_menubar(cx);
             crate::frost::set(None, color);
             if let Some((path, _)) = common.clone() {
                 cx.spawn(async move |this, cx| {
@@ -368,7 +368,7 @@ impl ShellState {
                             crate::frost::set(paw_ui::render_image(frost), color);
                             if let Some(luminance) = luminance {
                                 state.wallpaper_luminance = luminance;
-                                state.tone_menubar();
+                                state.tone_menubar(cx);
                             }
                         }
                         cx.notify();
@@ -380,25 +380,31 @@ impl ShellState {
         cx.notify();
     }
 
-    /// The tints laid over the wallpaper now, bottom to top. The menu bar
-    /// lies over them too, so its text colour is chosen again.
-    pub fn set_shades(&mut self, shades: Vec<u32>, cx: &mut Context<Self>) {
-        if self.shades != shades {
-            self.shades = shades;
-            self.tone_menubar();
-            cx.notify();
-        }
+    /// Our X server's desktop windows now, bottom to top. Called on every
+    /// change to them, a redraw too: the desktop paints them again.
+    pub fn set_x_desktop(&mut self, ids: Vec<u32>, cx: &mut Context<Self>) {
+        self.x_desktop = ids;
+        self.tone_menubar(cx);
+        cx.notify();
     }
 
-    /// Light or dark menu bar text, by everything drawn under the bar:
-    /// the wallpaper, then each tint over it.
-    fn tone_menubar(&mut self) {
-        let under = self
-            .shades
-            .iter()
-            .fold(self.wallpaper_luminance, |below, &tint| {
-                luminance_under(below, tint)
-            });
+    /// Light or dark menu bar text, by what lies under the bar on the
+    /// primary display: the wallpaper, and the desktop windows laid over
+    /// it there, measured where the bar is.
+    fn tone_menubar(&mut self, cx: &gpui::App) {
+        let under = match cx.primary_display() {
+            Some(display) if !self.x_desktop.is_empty() => {
+                let b = display.bounds();
+                let strip = (
+                    f32::from(b.origin.x) as i32,
+                    f32::from(b.origin.y) as i32,
+                    f32::from(b.size.width).max(1.) as u32,
+                    self.config.menubar.height.max(1.) as u32,
+                );
+                crate::xdesktop::luminance_under(&self.x_desktop, self.wallpaper_luminance, strip)
+            }
+            _ => self.wallpaper_luminance,
+        };
         self.bright_menubar = under > BRIGHT;
     }
 
@@ -1178,17 +1184,9 @@ fn load_icon(
 /// Above this relative luminance the menu bar switches to dark text.
 const BRIGHT: f32 = 0.62;
 
-fn luminance_of_color(rgb: u32) -> f32 {
+pub(crate) fn luminance_of_color(rgb: u32) -> f32 {
     let channel = |shift: u32| ((rgb >> shift) & 0xff) as f32 / 255.;
     0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
-}
-
-/// The luminance of a surface once `tint` (`0xAARRGGBB`) is laid over it.
-/// Exact for a mean too: the luminance is a weighted sum of the channels,
-/// and laying a colour over is the same sum on each of them.
-fn luminance_under(below: f32, tint: u32) -> f32 {
-    let alpha = (tint >> 24) as f32 / 255.;
-    alpha * luminance_of_color(tint) + (1. - alpha) * below
 }
 
 /// The new status order after moving `key` before `before` (or after the
@@ -1258,21 +1256,7 @@ fn top_strip_luminance(image: &image::DynamicImage) -> Option<f32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BRIGHT, luminance_under, reorder};
-
-    #[test]
-    fn a_tint_over_the_wallpaper_darkens_what_the_menu_bar_lies_on() {
-        // Nothing over it: as it was. Opaque: only the tint.
-        assert_eq!(luminance_under(0.9, 0x0011_2233), 0.9);
-        assert_eq!(luminance_under(0.9, 0xff00_0000), 0.);
-        // A white wallpaper is bright; under an evening tint it is not.
-        let white = 1.;
-        assert!(white > BRIGHT);
-        assert!(luminance_under(white, 0xbe14_2a52) < BRIGHT);
-        // Two tints: one over the other.
-        let both = luminance_under(luminance_under(white, 0x8000_0000), 0x8000_0000);
-        assert!((both - 0.248).abs() < 0.01, "{both}");
-    }
+    use super::reorder;
 
     fn v(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()

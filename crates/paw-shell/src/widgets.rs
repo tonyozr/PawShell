@@ -235,10 +235,9 @@ pub fn start(host: Host, state: Entity<ShellState>, cx: &mut App) {
     match host {
         Host::Ours(server) => {
             crate::xtray::set_server(server.clone());
-            let shades = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
             let state_tray = state.clone();
             paw_xserver::ui::attach(server, cx, dockapps, move |event, cx| {
-                crate::xtray::apply(&state_tray, &shades, event, cx);
+                crate::xtray::apply(&state_tray, event, cx);
             });
         }
         #[cfg(unix)]
@@ -343,6 +342,7 @@ impl Host {
                     height: frame.height,
                     background: None,
                     ops: vec![paw_xserver::draw::Op::Image { x: 0, y: 0, bitmap }],
+                    shape: None,
                 }]
             }
         }
