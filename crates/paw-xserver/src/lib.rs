@@ -117,6 +117,15 @@ impl Server {
         self.shared.picture(id, area)
     }
 
+    /// Tells X clients the host's appearance (light or dark, accent,
+    /// contrast) from now on, over what the platform's look says: where
+    /// the platform says it some other way than this server reads (a
+    /// desktop's settings portal, with the server in front of an X
+    /// display whose XSETTINGS do not say it). Called again on a change.
+    pub fn set_appearance(&self, appearance: paw_core::Appearance) {
+        self.shared.set_appearance(appearance)
+    }
+
     /// The mapped desktop windows (`HostEvent::Desktop`), bottom to top.
     pub fn desktop_windows(&self) -> Vec<u32> {
         self.shared.desktop_windows()

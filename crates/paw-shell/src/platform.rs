@@ -606,6 +606,18 @@ pub fn publish_xsettings() {
     if let Some(Some(manager)) = XSETTINGS.get() {
         manager.publish(&x_look());
     }
+    tell_x_server_appearance();
+}
+
+/// Our own X server's clients hear the shell's appearance. On Windows the
+/// server reads the system's itself; elsewhere it comes from the desktop's
+/// settings (the portal), which the X display's XSETTINGS manager (GNOME's
+/// own) may not repeat.
+pub fn tell_x_server_appearance() {
+    #[cfg(not(windows))]
+    if let Some(server) = crate::xtray::server() {
+        server.set_appearance(system_appearance());
+    }
 }
 
 /// What X apps are told: what is known of the look, nothing made up (a

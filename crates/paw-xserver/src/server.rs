@@ -754,6 +754,9 @@ pub(crate) struct Shared {
     bitmaps: AtomicU64,
     started: Instant,
     cookie: [u8; auth::COOKIE_LEN],
+    /// The host's appearance (light or dark, accent, contrast), when the
+    /// host tells it: over what the platform's look says.
+    appearance: Mutex<Option<paw_core::Appearance>>,
 }
 
 /// Events to send once the state lock is let go: (client, event).
@@ -772,6 +775,7 @@ impl Shared {
             host: Mutex::new(None),
             damaged: Mutex::new(HashSet::new()),
             fonts: OnceLock::new(),
+            appearance: Mutex::new(None),
             bitmaps: AtomicU64::new(1),
             started: Instant::now(),
             cookie,
@@ -851,13 +855,23 @@ impl Shared {
         self.native.watch_look(changed);
     }
 
+    /// The host's appearance, over the platform's look from now on.
+    pub(crate) fn set_appearance(&self, appearance: paw_core::Appearance) {
+        *lock(&self.appearance) = Some(appearance);
+        self.refresh_look();
+    }
+
     /// Reads the host's look; when it differs from what clients were
     /// told, publishes it: `_XSETTINGS_SETTINGS` on our manager window
     /// (serial up, PropertyNotify to those watching it) and the root's
     /// RESOURCE_MANAGER.
     pub(crate) fn refresh_look(&self) {
         // Everything said: clients of this server have no other source.
-        let look = self.native.look().or_defaults();
+        let mut look = self.native.look();
+        if let Some(appearance) = *lock(&self.appearance) {
+            look.appearance = appearance;
+        }
+        let look = look.or_defaults();
         let mut out = Outbox::new();
         {
             let mut state = self.state();

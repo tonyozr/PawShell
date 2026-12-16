@@ -251,10 +251,13 @@ pub fn decode(blob: &[u8]) -> Look {
         _ => ints
             .get("Gtk/ApplicationPreferDarkTheme")
             .map(|&v| v == 1)
+            // A dark theme's name says so; another name says nothing
+            // (GNOME keeps "Adwaita" and says dark elsewhere).
             .or_else(|| {
                 theme
                     .as_ref()
-                    .map(|t| t.to_ascii_lowercase().ends_with("-dark"))
+                    .filter(|t| t.to_ascii_lowercase().ends_with("-dark"))
+                    .map(|_| true)
             }),
     };
     if let Some(&accent) = colors.get("Paw/AccentColor") {

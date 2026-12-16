@@ -235,6 +235,7 @@ pub fn start(host: Host, state: Entity<ShellState>, cx: &mut App) {
     match host {
         Host::Ours(server) => {
             crate::xtray::set_server(server.clone());
+            crate::platform::tell_x_server_appearance();
             let state_tray = state.clone();
             paw_xserver::ui::attach(server, cx, dockapps, move |event, cx| {
                 crate::xtray::apply(&state_tray, event, cx);
