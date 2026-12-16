@@ -5,6 +5,10 @@
 //! WNF quiet-hours state is only followed as a change signal: writing it
 //! alone updates neither Settings nor the notification service on
 //! Windows 11.
+//!
+//! COM runs on threads of our own (MTA). Calling it on the UI thread would
+//! set the apartment before GPUI's OLE init and crash startup
+//! (`RPC_E_CHANGED_MODE`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -27,12 +31,16 @@ const PROFILE_ON: &str = "Microsoft.QuietHoursProfile.AlarmsOnly";
 /// `WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED` — change stamp only.
 const QUIET_HOURS_WNF: u64 = 0x0D83_063E_A3BF_1C75;
 
-type GetProfileFn =
-    unsafe extern "system" fn(*mut std::ffi::c_void, *mut PWSTR) -> HRESULT;
+type GetProfileFn = unsafe extern "system" fn(*mut std::ffi::c_void, *mut PWSTR) -> HRESULT;
 type PutProfileFn = unsafe extern "system" fn(*mut std::ffi::c_void, PCWSTR) -> HRESULT;
 
 fn init_com() {
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+}
+
+/// Runs Quiet Hours COM off the caller's thread (never the GPUI UI thread).
+fn on_com_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    std::thread::scope(|scope| scope.spawn(work).join().ok())
 }
 
 /// A Quiet Hours settings object (`IUnknown` QueryInterface'd to the IID).
@@ -102,8 +110,7 @@ fn profile_is_on(id: &str) -> bool {
     lower.contains("priorityonly") || lower.contains("alarmsonly")
 }
 
-/// Whether Focus Assist / Do Not Disturb is on (`None` if unknown).
-pub fn is_on() -> Option<bool> {
+fn read_is_on() -> Option<bool> {
     let settings = QuietHours::open().ok()?;
     // Active first: on Windows 11 UserSelectedProfile can stay unrestricted
     // while DND or a Focus session is on.
@@ -113,20 +120,28 @@ pub fn is_on() -> Option<bool> {
     settings.user_selected().map(|p| profile_is_on(&p))
 }
 
+/// Whether Focus Assist / Do Not Disturb is on (`None` if unknown).
+pub fn is_on() -> Option<bool> {
+    on_com_thread(read_is_on).flatten()
+}
+
 /// Turns system Do Not Disturb on or off. `false` if Windows refused.
 pub fn set(on: bool) -> bool {
-    let Ok(settings) = QuietHours::open() else {
-        log::warn!("Windows Do Not Disturb: QuietHoursSettings unavailable");
-        return false;
-    };
-    let profile = if on { PROFILE_ON } else { PROFILE_OFF };
-    match settings.set_user_selected(profile) {
-        Ok(()) => true,
-        Err(err) => {
-            log::warn!("Windows Do Not Disturb could not be set: {err}");
-            false
+    on_com_thread(move || {
+        let Ok(settings) = QuietHours::open() else {
+            log::warn!("Windows Do Not Disturb: QuietHoursSettings unavailable");
+            return false;
+        };
+        let profile = if on { PROFILE_ON } else { PROFILE_OFF };
+        match settings.set_user_selected(profile) {
+            Ok(()) => true,
+            Err(err) => {
+                log::warn!("Windows Do Not Disturb could not be set: {err}");
+                false
+            }
         }
-    }
+    })
+    .unwrap_or(false)
 }
 
 /// Change stamp of the quiet-hours WNF state, if readable.
@@ -166,8 +181,10 @@ pub fn watch(mut changed: impl FnMut(bool) + Send + 'static) {
     let spawned = std::thread::Builder::new()
         .name("paw-dnd".into())
         .spawn(move || {
+            // This thread owns the MTA; read COM here directly (no nested
+            // worker) so the watch loop stays cheap.
             init_com();
-            let mut last = is_on();
+            let mut last = read_is_on();
             let mut last_stamp = wnf_stamp();
             let mut ticks = 0u32;
             if let Some(on) = last {
@@ -184,7 +201,7 @@ pub fn watch(mut changed: impl FnMut(bool) + Send + 'static) {
                 if !stamp_moved && ticks % 4 != 0 {
                     continue;
                 }
-                let now = is_on();
+                let now = read_is_on();
                 if now != last {
                     if let Some(on) = now {
                         log::info!(
