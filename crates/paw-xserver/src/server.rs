@@ -385,6 +385,30 @@ impl Gc {
     }
 }
 
+/// A one-bit image (bits LSB first, rows of `stride` bytes, `left` bits
+/// skipped at each row's start) as BGRA pixels: `one` and `zero` (ARGB).
+fn expand_bits(
+    data: &[u8],
+    w: usize,
+    h: usize,
+    left: usize,
+    stride: usize,
+    one: Pixel,
+    zero: Pixel,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let bit = left + x;
+            let set = data
+                .get(y * stride + bit / 8)
+                .is_some_and(|b| b >> (bit % 8) & 1 != 0);
+            out.extend_from_slice(&(if set { one } else { zero }).to_le_bytes());
+        }
+    }
+    out
+}
+
 /// An X pixel as a colour: opaque for 24-bit drawables; for 32-bit ones
 /// the alpha is the top byte (premultiplied, as compositors read it).
 fn x_color(pixel: u32, argb: bool) -> Pixel {
@@ -4117,14 +4141,44 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             let Some(gc) = ctx.gc(gc_id) else {
                 return ctx.error(BAD_GC, gc_id, major, minor);
             };
-            if format != 2 || depth < 24 {
+            let bits = depth == 1 || format == 0;
+            if !bits && (format != 2 || depth < 24) {
                 log::debug!("PutImage format {format} depth {depth}: not drawn");
                 return None;
             }
             let size = w as usize * h as usize * 4;
-            let mut bgra = r.bytes(size).to_vec();
+            let mut bgra = if bits {
+                // One bit a pixel (a bitmap, a shape's mask): XYBitmap
+                // draws a 1 in the GC's foreground and a 0 in its
+                // background; at depth 1 the bit is the pixel itself.
+                let (one, zero) = if format == 0 {
+                    (gc.foreground, gc.background)
+                } else {
+                    (1, 0)
+                };
+                let (one, zero) = {
+                    let state = ctx.shared.state();
+                    let to = |pixel: u32| match state.pixmaps.get(&drawable) {
+                        Some(p) if p.depth == 1 => 0xff00_0000 | (pixel & 1),
+                        Some(p) => x_color(pixel, p.depth == 32),
+                        None => {
+                            x_color(pixel, state.windows.get(&drawable).is_some_and(|w| w.argb))
+                        }
+                    };
+                    (to(one), to(zero))
+                };
+                let left = _left_pad as usize;
+                let stride = (w as usize + left).div_ceil(32) * 4;
+                let data = r.bytes(stride * h as usize);
+                expand_bits(data, w as usize, h as usize, left, stride, one, zero)
+            } else {
+                r.bytes(size).to_vec()
+            };
             bgra.resize(size, 0);
             for px in bgra.as_chunks_mut::<4>().0 {
+                if bits {
+                    break;
+                }
                 if depth == 32 {
                     // Premultiplied in X; GPUI takes it straight.
                     let a = px[3] as u32;
@@ -4921,4 +4975,19 @@ fn get_property(
         .zeros(12)
         .bytes(&data[start..start + take]);
     reply(seq, format, b.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_bits;
+
+    #[test]
+    fn one_bit_rows_are_lsb_first_and_padded() {
+        // 3x2, rows padded to 32 bits, one bit of left pad: row 0 is
+        // 1 0 1, row 1 is 0 1 0.
+        let data = [0b1010, 0, 0, 0, 0b0100, 0, 0, 0];
+        let px = expand_bits(&data, 3, 2, 1, 4, 0xff00_0001, 0xff00_0000);
+        let set: Vec<bool> = px.chunks(4).map(|p| p[0] == 1).collect();
+        assert_eq!(set, [true, false, true, false, true, false]);
+    }
 }
