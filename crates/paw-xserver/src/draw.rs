@@ -643,6 +643,127 @@ pub(crate) fn arc_points(
         .collect()
 }
 
+/// What `ops` shows, as straight BGRA. Fills, polygons and images; text
+/// and strokes are left out (a tray icon is shapes).
+pub fn raster(width: u32, height: u32, background: Option<Pixel>, ops: &[Op]) -> Vec<u8> {
+    let mut buf = vec![0u8; width as usize * height as usize * 4];
+    if let Some(color) = background {
+        fill_rect(&mut buf, width, height, 0, 0, width, height, color);
+    }
+    for op in flatten(ops, (0, 0, width, height)) {
+        match op {
+            Op::Fill { x, y, w, h, color } => {
+                fill_rect(&mut buf, width, height, x, y, w, h, color);
+            }
+            Op::Polygon { points, color } => fill_polygon(&mut buf, width, height, &points, color),
+            Op::Image { x, y, bitmap } => blit(&mut buf, width, height, x, y, &bitmap),
+            _ => {}
+        }
+    }
+    buf
+}
+
+fn blend(px: &mut [u8], color: Pixel) {
+    let a = color >> 24;
+    if a == 0 {
+        return;
+    }
+    let src = [color & 255, color >> 8 & 255, color >> 16 & 255];
+    if a == 255 {
+        px[..3].copy_from_slice(&src.map(|c| c as u8));
+        px[3] = 255;
+        return;
+    }
+    let inv = 255 - a;
+    let da = px[3] as u32;
+    for i in 0..3 {
+        px[i] = ((src[i] * a + px[i] as u32 * inv) / 255) as u8;
+    }
+    px[3] = (a + da * inv / 255) as u8;
+}
+
+fn fill_rect(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    color: Pixel,
+) {
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + w as i32).min(width as i32);
+    let y1 = (y + h as i32).min(height as i32);
+    for row in y0..y1 {
+        for col in x0..x1 {
+            let at = (row as usize * width as usize + col as usize) * 4;
+            blend(&mut buf[at..at + 4], color);
+        }
+    }
+}
+
+fn fill_polygon(buf: &mut [u8], width: u32, height: u32, points: &[(f32, f32)], color: Pixel) {
+    if points.len() < 3 || color >> 24 == 0 {
+        return;
+    }
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    for p in points {
+        let y = p.1.floor() as i32;
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    min_y = min_y.max(0);
+    max_y = max_y.min(height as i32 - 1);
+    let n = points.len();
+    for y in min_y..=max_y {
+        let yf = y as f32 + 0.5;
+        let mut xs = Vec::new();
+        for i in 0..n {
+            let (x0, y0) = points[i];
+            let (x1, y1) = points[(i + 1) % n];
+            if (y0 > yf) == (y1 > yf) {
+                continue;
+            }
+            let t = (yf - y0) / (y1 - y0);
+            xs.push(x0 + t * (x1 - x0));
+        }
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        for pair in xs.chunks_exact(2) {
+            let x0 = pair[0].ceil() as i32;
+            let x1 = pair[1].floor() as i32;
+            if x1 < x0 {
+                continue;
+            }
+            fill_rect(buf, width, height, x0, y, (x1 - x0 + 1) as u32, 1, color);
+        }
+    }
+}
+
+fn blit(buf: &mut [u8], width: u32, height: u32, x: i32, y: i32, bitmap: &Bitmap) {
+    for row in 0..bitmap.height {
+        let dy = y + row as i32;
+        if dy < 0 || dy >= height as i32 {
+            continue;
+        }
+        for col in 0..bitmap.width {
+            let dx = x + col as i32;
+            if dx < 0 || dx >= width as i32 {
+                continue;
+            }
+            let s = (row as usize * bitmap.width as usize + col as usize) * 4;
+            let Some(bytes) = bitmap.bgra.get(s..s + 4) else {
+                continue;
+            };
+            let color = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let at = (dy as usize * width as usize + dx as usize) * 4;
+            blend(&mut buf[at..at + 4], color);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -674,5 +795,23 @@ mod tests {
         assert_eq!(parse_color("rgb:ff/80/0"), Some(0xff8000));
         assert_eq!(parse_color("gray50"), Some(0x7f7f7f));
         assert_eq!(parse_color("no such colour"), None);
+    }
+
+    #[test]
+    fn raster_fills_red() {
+        let buf = raster(
+            2,
+            1,
+            None,
+            &[Op::Fill {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+                color: 0xffff_0000,
+            }],
+        );
+        assert_eq!(&buf[..4], &[0, 0, 255, 255]);
+        assert_eq!(&buf[4..], &[0, 0, 0, 0]);
     }
 }

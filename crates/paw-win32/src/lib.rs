@@ -73,6 +73,12 @@ pub fn terminate_process(pid: u32) -> bool {
     process::terminate(pid)
 }
 
+/// Makes a process this one started end when this one does, however it
+/// ends; what that process starts from then on, too.
+pub fn end_with_us(process: &std::process::Child) -> std::io::Result<()> {
+    process::end_with_us(process).map_err(std::io::Error::from)
+}
+
 #[doc(hidden)]
 pub fn process_image_path(pid: u32) -> Option<std::path::PathBuf> {
     process::image_path(pid)

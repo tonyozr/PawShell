@@ -23,7 +23,7 @@ pub mod ui;
 pub use paw_x11::xsettings;
 
 pub use server::{
-    CursorShape, DockApp, HostEvent, Layer, ModState, Pointer, TopLevel, WidgetHints,
+    CursorShape, DockApp, HostEvent, Layer, ModState, Pointer, TopLevel, TrayApp, WidgetHints,
 };
 
 use std::io;
@@ -98,6 +98,21 @@ impl Server {
         self.shared.dockapp(id)
     }
 
+    /// An XEmbed tray icon (`HostEvent::Tray`).
+    pub fn tray_app(&self, id: u32) -> Option<TrayApp> {
+        self.shared.tray_app(id)
+    }
+
+    /// What that icon draws, as straight BGRA.
+    pub fn tray_image(&self, id: u32) -> Option<(u32, u32, Vec<u8>)> {
+        self.shared.tray_image(id)
+    }
+
+    /// The colour of a shade window (`HostEvent::Shade`), `0xAARRGGBB`.
+    pub fn shade_color(&self, id: u32) -> Option<u32> {
+        self.shared.shade_color(id)
+    }
+
     /// Cuts off the client owning a window, as `xkill` does: Xlib clients
     /// end on it. False when there is no such window.
     pub fn kill_client(&self, id: u32) -> bool {
@@ -167,6 +182,10 @@ pub fn start(native: Arc<dyn Native>) -> anyhow::Result<Server> {
                         else {
                             continue;
                         };
+                        #[cfg(windows)]
+                        for socket in [&stream, &writer, &closer] {
+                            keep_from_children(socket);
+                        }
                         let close = move || {
                             let _ = closer.shutdown(std::net::Shutdown::Both);
                         };
@@ -218,6 +237,25 @@ pub fn start(native: Arc<dyn Native>) -> anyhow::Result<Server> {
         });
     }
     anyhow::bail!("no free X display number up to :{LAST_DISPLAY}")
+}
+
+/// On Windows a copy of a socket (`try_clone`) is a handle the programs
+/// this process starts inherit; the socket accepted is not. A program
+/// that outlives us would hold the connection open, and the client at
+/// its other end would never hear that the server is gone: widgets left
+/// by each run of the shell, kept by the tray apps it had started.
+#[cfg(windows)]
+fn keep_from_children(stream: &std::net::TcpStream) {
+    use std::os::windows::io::AsRawSocket as _;
+    use windows::Win32::Foundation::{
+        HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
+    };
+    let socket = HANDLE(stream.as_raw_socket() as *mut _);
+    if let Err(err) =
+        unsafe { SetHandleInformation(socket, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }
+    {
+        log::warn!("X client's socket stays open to programs started: {err}");
+    }
 }
 
 fn spawn_client(

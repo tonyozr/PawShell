@@ -378,6 +378,29 @@ pub fn launch(command: &str, args: &[String]) {
     }
 }
 
+/// Starts a program the shell keeps running (a widget, a Control Center
+/// tray app), not one the user opens. On Windows it has no console
+/// window and ends when the shell does, however that ends: quit, restart,
+/// crash, ended by the system. Else each run of the shell would leave
+/// its programs beside the ones the next run starts.
+pub fn start_kept(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let child = command.spawn()?;
+    #[cfg(windows)]
+    if let Err(err) = paw_win32::end_with_us(&child) {
+        log::warn!(
+            "{} may outlive the shell: {err}",
+            command.get_program().to_string_lossy()
+        );
+    }
+    Ok(child)
+}
+
 /// Opens a file, folder or shell target with its default handler.
 pub fn open_path(path: &Path) {
     #[cfg(windows)]
@@ -577,6 +600,7 @@ pub fn start_xsettings(display: Option<&str>, mode: paw_core::config::Toggle) {
 }
 
 /// Publishes the look again (it changed), when PawShell manages XSETTINGS.
+/// On Windows, PawShell's own X server tells its clients (`paw-xserver`).
 pub fn publish_xsettings() {
     #[cfg(not(windows))]
     if let Some(Some(manager)) = XSETTINGS.get() {
@@ -701,6 +725,9 @@ pub fn retry_immersive() {
 }
 
 pub fn tray_click(id: u64, kind: paw_core::TrayClick, window: &gpui::Window) {
+    if crate::xtray::click(id, kind) {
+        return;
+    }
     #[cfg(windows)]
     paw_win32::tray::click(id, kind);
     #[cfg(unix)]

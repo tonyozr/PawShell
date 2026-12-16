@@ -6,7 +6,8 @@
 //! (`FileDescription`, "Appearance" — on Unix the item's title), the same
 //! way Stage Manager's name is taken from the program. The tooltip is only
 //! the mode, `Light` or `Dark`, shown as the tile's second line. The icon
-//! is a sun or a moon and changes with the mode.
+//! is a sun or a moon and changes with the mode. On Windows it follows a
+//! change made elsewhere too (Settings, another program).
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -31,25 +32,30 @@ mod windows {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use anyhow::Context as _;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{
+        HANDLE, HWND, LPARAM, LRESULT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
+    };
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
         DeleteObject, HGDIOBJ,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, RRF_RT_REG_DWORD,
-        RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, KEY_SET_VALUE, REG_DWORD, REG_NOTIFY_CHANGE_LAST_SET,
+        REG_OPTION_NON_VOLATILE, RRF_RT_REG_DWORD, RegCloseKey, RegCreateKeyExW, RegGetValueW,
+        RegNotifyChangeKeyValue, RegOpenKeyExW, RegSetValueExW,
     };
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE};
     use windows::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
         Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateIconIndirect, CreateWindowExW, DefWindowProcW,
-        DispatchMessageW, GetMessageW, HICON, HWND_MESSAGE, ICONINFO, IDC_ARROW, LoadCursorW, MSG,
-        PostQuitMessage, RegisterClassW, RegisterWindowMessageW, WINDOW_EX_STYLE, WM_APP,
-        WM_CREATE, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+        DispatchMessageW, HICON, HWND_MESSAGE, ICONINFO, IDC_ARROW, LoadCursorW, MSG,
+        MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT,
+        RegisterClassW, RegisterWindowMessageW, WINDOW_EX_STYLE, WM_APP, WM_CREATE, WM_DESTROY,
+        WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
     };
     use windows::core::{PCWSTR, w};
 
@@ -75,7 +81,7 @@ mod windows {
                 ..Default::default()
             };
             RegisterClassW(&wc);
-            CreateWindowExW(
+            let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 class,
                 w!("PawShell Appearance"),
@@ -91,12 +97,72 @@ mod windows {
                 None,
             )
             .context("CreateWindowExW")?;
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                DispatchMessageW(&msg);
+            let watch = Watch::open();
+            if watch.is_none() {
+                log::warn!("not watching the appearance: the icon shows only our own changes");
+            }
+            let events: Vec<HANDLE> = watch.iter().map(|w| w.event).collect();
+            loop {
+                // The key written (the first handle), or messages waiting.
+                let woke = MsgWaitForMultipleObjects(Some(&events), false, INFINITE, QS_ALLINPUT);
+                anyhow::ensure!(woke != WAIT_FAILED, "waiting for messages failed");
+                if let Some(watch) = watch.as_ref().filter(|_| woke == WAIT_OBJECT_0) {
+                    watch.arm();
+                    follow(hwnd);
+                }
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        return Ok(());
+                    }
+                    DispatchMessageW(&msg);
+                }
             }
         }
-        Ok(())
+    }
+
+    /// The Personalize key, watched. Settings and other programs change
+    /// the mode too, and a message-only window hears no broadcast of it.
+    struct Watch {
+        key: HKEY,
+        event: HANDLE,
+    }
+
+    impl Watch {
+        fn open() -> Option<Self> {
+            let mut key = HKEY::default();
+            unsafe {
+                RegOpenKeyExW(HKEY_CURRENT_USER, PERSONALIZE, None, KEY_NOTIFY, &mut key)
+                    .ok()
+                    .ok()?;
+                let event = CreateEventW(None, false, false, None).ok()?;
+                let watch = Watch { key, event };
+                watch.arm().then_some(watch)
+            }
+        }
+
+        /// One notification each time: asked for again after every one.
+        fn arm(&self) -> bool {
+            unsafe {
+                RegNotifyChangeKeyValue(
+                    self.key,
+                    false,
+                    REG_NOTIFY_CHANGE_LAST_SET,
+                    Some(self.event),
+                    true,
+                )
+                .is_ok()
+            }
+        }
+    }
+
+    /// Shows the mode the registry holds now, whoever set it.
+    fn follow(hwnd: HWND) {
+        let dark = is_dark();
+        if DARK.swap(dark, Ordering::Relaxed) != dark {
+            log::info!("appearance is now {}", if dark { "dark" } else { "light" });
+            let _ = modify_icon(hwnd);
+        }
     }
 
     unsafe extern "system" fn wndproc(
@@ -291,7 +357,8 @@ mod windows {
     }
 
     fn toggle() {
-        let dark = !DARK.load(Ordering::Relaxed);
+        // From what the registry holds, not from what was last shown.
+        let dark = !is_dark();
         DARK.store(dark, Ordering::Relaxed);
         let light = if dark { 0u32 } else { 1u32 };
         set_dword(w!("SystemUsesLightTheme"), light);

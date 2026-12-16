@@ -13,7 +13,7 @@ use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Entity, FontWeight,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement, Pixels,
     Point, Render, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage,
-    Task, Window, canvas, div, img, point, prelude::FluentBuilder, px, rgb, svg,
+    Task, Window, canvas, div, img, point, prelude::FluentBuilder, px, rgb, rgba, svg,
 };
 
 use paw_core::{AudioState, MenuItem, MenuOpen, TrayClick, WindowId};
@@ -1557,6 +1557,16 @@ impl Render for DesktopView {
                 wallpaper_layer(state, self.monitor.as_deref(), window, cx),
                 |d, layer| d.child(layer),
             )
+            // X clients' tints, over the picture and under the menu bar
+            // (whose text colour counts them in: `ShellState::set_shades`).
+            .children(state.shades.iter().map(|pixel| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(rgba(pixel.rotate_left(8)))
+            }))
             .when_some(self.widgets.clone(), |d, widgets| d.child(widgets))
             .child(bar)
     }

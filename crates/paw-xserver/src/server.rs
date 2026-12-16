@@ -12,10 +12,12 @@ mod glx;
 mod present;
 mod randr;
 mod sync;
+mod tray;
 mod xinput;
 mod xkb;
 
 pub use dockapp::{DockApp, WidgetHints};
+pub use tray::TrayApp;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
@@ -168,6 +170,11 @@ pub enum HostEvent {
     DockApp(u32),
     /// Give it the keyboard (it grabbed it, or asked for the focus).
     Focus(u32),
+    /// An XEmbed tray icon to show (or redraw). Not a window of its own.
+    Tray(u32),
+    /// A window kept under every other one, over the desktop picture
+    /// (`_NET_WM_STATE_BELOW`). Not a window of its own.
+    Shade(u32),
 }
 
 /// Pointer shapes: what X cursors (cursor-font glyphs) become.
@@ -473,6 +480,9 @@ struct State {
     present: HashMap<u32, (u32, u32, u32)>,
     /// Dockapps: the window shown -> its leader.
     dockapps: HashMap<u32, u32>,
+    /// XEmbed tray icons: the window, and whether it is shown
+    /// (XEMBED_MAPPED). Embedded into the tray, not a top-level.
+    tray: HashMap<u32, bool>,
 }
 
 impl State {
@@ -507,7 +517,9 @@ impl State {
             if !w.mapped {
                 return false;
             }
-            if w.parent == ROOT {
+            // A tray icon's parent is the manager window, which is not
+            // mapped: the icon is shown by the host, not on the root.
+            if self.tray.contains_key(&id) || w.parent == ROOT {
                 return true;
             }
             id = w.parent;
@@ -836,6 +848,7 @@ impl Shared {
             if first {
                 state.windows.insert(SERVER_WINDOW, manager_window());
                 state.selections.insert(selection, (SERVER_WINDOW, 0));
+                tray::claim(&mut state);
             } else {
                 state.xsettings_serial += 1;
             }
@@ -863,24 +876,55 @@ impl Shared {
         let (tx, rx) = async_channel::unbounded();
         *lock(&self.host) = Some(tx);
         // Windows already up.
-        let mapped: Vec<HostEvent> = {
+        let (mapped, trays) = {
             let state = self.state();
-            state
+            let mapped: Vec<HostEvent> = state
                 .windows
                 .iter()
                 .filter(|(_, w)| w.parent == ROOT && w.mapped)
                 .map(|(&id, _)| id)
                 .filter(|id| !state.dockapps.values().any(|l| l == id))
-                .map(|id| match state.dockapps.contains_key(&id) {
-                    true => HostEvent::DockApp(id),
-                    false => HostEvent::Mapped(id),
+                .map(|id| {
+                    if state.dockapps.contains_key(&id) {
+                        HostEvent::DockApp(id)
+                    } else if tray::is_shade(&state, id) {
+                        HostEvent::Shade(id)
+                    } else {
+                        HostEvent::Mapped(id)
+                    }
                 })
-                .collect()
+                .collect();
+            let trays: Vec<u32> = state
+                .tray
+                .iter()
+                .filter(|(_, shown)| **shown)
+                .map(|(id, _)| *id)
+                .collect();
+            (mapped, trays)
         };
         for event in mapped {
             self.host(event);
         }
+        for id in trays {
+            self.host(HostEvent::Tray(id));
+        }
         rx
+    }
+
+    pub(crate) fn tray_app(&self, id: u32) -> Option<TrayApp> {
+        tray::describe(&self.state(), id)
+    }
+
+    pub(crate) fn tray_image(&self, id: u32) -> Option<(u32, u32, Vec<u8>)> {
+        let _ = self.tray_app(id)?;
+        let layer = self.scene(id).into_iter().next()?;
+        let bgra = draw::raster(layer.width, layer.height, layer.background, &layer.ops);
+        Some((layer.width, layer.height, bgra))
+    }
+
+    /// `0xAARRGGBB` of a shade window, when it covers itself with a colour.
+    pub(crate) fn shade_color(&self, id: u32) -> Option<u32> {
+        tray::tint(&self.scene(id))
     }
 
     pub(crate) fn toplevel(&self, id: u32) -> Option<TopLevel> {
@@ -1941,6 +1985,7 @@ fn requests(
             seq,
             out: Outbox::new(),
             damaged: None,
+            extra: None,
             big_requests: false,
         };
         let reply = request(&mut ctx, major, header[1], &body);
@@ -1950,6 +1995,7 @@ fn requests(
         let Ctx {
             out,
             damaged,
+            extra,
             big_requests,
             ..
         } = ctx;
@@ -1957,6 +2003,9 @@ fn requests(
             conn.big.store(true, Ordering::Relaxed);
         }
         shared.send(out);
+        if let Some(event) = extra {
+            shared.host(event);
+        }
         if let Some(top) = damaged {
             shared.damage(top);
         }
@@ -2028,6 +2077,7 @@ fn disconnect(shared: &Shared, client: u32) {
         state
             .dockapps
             .retain(|icon, leader| tops.contains(icon) && tops.contains(leader));
+        gone.extend(tray::take_dead(&mut state));
         state.shapes.retain(|top, _| tops.contains(top));
         state.handles.retain(|top, _| tops.contains(top));
         if state
@@ -2165,6 +2215,8 @@ struct Ctx<'a> {
     out: Outbox,
     /// A top-level drawn into: repainted after the request.
     damaged: Option<u32>,
+    /// A tray icon or a shade window, told to the host after the request.
+    extra: Option<HostEvent>,
     /// BigReqEnable: long requests from the next one on.
     big_requests: bool,
 }
@@ -2305,7 +2357,11 @@ impl Ctx<'_> {
             list.drain(..MAX_OPS / 2);
             log::debug!("drawable 0x{drawable:x}: draw list cut");
         }
-        if state.windows.contains_key(&drawable) && state.viewable(drawable) {
+        if let Some(icon) = tray::icon_of(&state, drawable) {
+            if state.windows.get(&icon).is_some_and(|w| w.mapped) {
+                self.extra = Some(HostEvent::Tray(icon));
+            }
+        } else if state.windows.contains_key(&drawable) && state.viewable(drawable) {
             self.damaged = state.toplevel(drawable);
         }
     }
@@ -2622,12 +2678,15 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                 {
                     ctx.damaged = Some(top);
                 }
-                let State {
-                    dockapps, windows, ..
-                } = &mut *state;
-                dockapps.retain(|icon, leader| {
-                    windows.contains_key(icon) && windows.contains_key(leader)
-                });
+                {
+                    let State {
+                        dockapps, windows, ..
+                    } = &mut *state;
+                    dockapps.retain(|icon, leader| {
+                        windows.contains_key(icon) && windows.contains_key(leader)
+                    });
+                }
+                hosts.extend(tray::take_dead(&mut state));
             }
             for id in hosts {
                 shared.host(HostEvent::Destroyed(id));
@@ -2669,6 +2728,16 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                     if map {
                         expose_tree(&state, id, &mut ctx.out);
                     }
+                    if state.tray.contains_key(&id) {
+                        let show = map && tray::wants_mapped(&state, id);
+                        if let Some(w) = state.windows.get_mut(&id) {
+                            w.mapped = show;
+                        }
+                        state.tray.insert(id, show);
+                        drop(state);
+                        ctx.extra = Some(tray::note(id, show));
+                        return None;
+                    }
                     if top_level && map && !over {
                         if let Some(icon) = dockapp::shown_window(&state, id) {
                             // A dockapp: its icon window is shown (as a
@@ -2692,6 +2761,11 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                             // is shown when its leader is.
                             return None;
                         }
+                    }
+                    if top_level && map && tray::is_shade(&state, id) {
+                        drop(state);
+                        ctx.extra = Some(HostEvent::Shade(id));
+                        return None;
                     }
                     if top_level {
                         drop(state);
@@ -2907,8 +2981,9 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             r.skip(3);
             let count = r.u32() as usize;
             let data = r.bytes(count * (format as usize / 8)).to_vec();
-            let title = {
+            let (title, shade) = {
                 let mut state = shared.state();
+                let was_shade = tray::is_shade(&state, window);
                 let entry = state.properties.entry((window, property)).or_insert((
                     kind,
                     format,
@@ -2921,14 +2996,32 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                 }
                 property_notify(&state, window, property, 0, shared.time(), &mut ctx.out);
                 let name = state.atoms.name(property).unwrap_or_default();
-                (name == "WM_NAME" || name == "_NET_WM_NAME")
+                let title = (name == "WM_NAME" || name == "_NET_WM_NAME")
                     && state
                         .windows
                         .get(&window)
-                        .is_some_and(|w| w.parent == ROOT && w.mapped)
+                        .is_some_and(|w| w.parent == ROOT && w.mapped);
+                let now_shade = tray::is_shade(&state, window);
+                let shade = (was_shade != now_shade
+                    && state
+                        .windows
+                        .get(&window)
+                        .is_some_and(|w| w.parent == ROOT && w.mapped))
+                .then_some(now_shade);
+                (title, shade)
             };
             if title {
                 shared.host(HostEvent::Title(window));
+            }
+            if let Some(now) = shade {
+                // It was a window, or it is one now: close whichever, then
+                // show the other.
+                shared.host(HostEvent::Unmapped(window));
+                shared.host(if now {
+                    HostEvent::Shade(window)
+                } else {
+                    HostEvent::Mapped(window)
+                });
             }
             // Named first: `apply_*` lock the state again.
             let name = shared.state().atoms.name(property).map(str::to_owned);
@@ -2937,6 +3030,26 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                 Some("WM_CLASS") => {
                     shared.apply_class(window);
                     shared.host(HostEvent::Title(window));
+                }
+                Some("_XEMBED_INFO") => {
+                    let show = {
+                        let mut state = shared.state();
+                        if !state.tray.contains_key(&window) {
+                            None
+                        } else {
+                            let show = tray::wants_mapped(&state, window);
+                            if let Some(slot) = state.tray.get_mut(&window) {
+                                *slot = show;
+                            }
+                            if let Some(w) = state.windows.get_mut(&window) {
+                                w.mapped = show;
+                            }
+                            Some(show)
+                        }
+                    };
+                    if let Some(show) = show {
+                        shared.host(tray::note(window, show));
+                    }
                 }
                 _ => {}
             }
@@ -3125,6 +3238,15 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             let mask = r.u32();
             let mut event: [u8; 32] = r.bytes(32).try_into().ok()?;
             event[0] |= 0x80; // sent by a client
+            if let Some((icon, shown)) = {
+                let mut state = shared.state();
+                tray::dock_request(&mut state, destination, &event, &mut ctx.out, shared.time())
+            } {
+                if shown {
+                    ctx.extra = Some(HostEvent::Tray(icon));
+                }
+                return None;
+            }
             let state = shared.state();
             let mut window = match destination {
                 // PointerWindow, InputFocus: the window under the pointer.

@@ -212,7 +212,7 @@ pub fn start(host: Host, state: Entity<ShellState>, cx: &mut App) {
     }
     let entity = cx.new(|cx| Widgets {
         host: Some(host.clone()),
-        state,
+        state: state.clone(),
         file,
         live: HashMap::new(),
         runs: HashMap::new(),
@@ -233,7 +233,14 @@ pub fn start(host: Host, state: Entity<ShellState>, cx: &mut App) {
         entity.update(cx, |w, cx| w.dockapp_event(event, cx));
     };
     match host {
-        Host::Ours(server) => paw_xserver::ui::attach(server, cx, dockapps),
+        Host::Ours(server) => {
+            crate::xtray::set_server(server.clone());
+            let shades = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+            let state_tray = state.clone();
+            paw_xserver::ui::attach(server, cx, dockapps, move |event, cx| {
+                crate::xtray::apply(&state_tray, &shades, event, cx);
+            });
+        }
         #[cfg(unix)]
         Host::Xorg(xorg) => {
             use paw_x11::dockapps::DockEvent;
@@ -393,7 +400,7 @@ impl Host {
     }
 }
 
-/// Starts a program for a widget, without a console window.
+/// Starts a program for a widget.
 fn spawn(command: &[String]) -> std::io::Result<Child> {
     let (program, args) = command
         .split_first()
@@ -401,13 +408,7 @@ fn spawn(command: &[String]) -> std::io::Result<Child> {
     let mut cmd = std::process::Command::new(program);
     // Our X server's DISPLAY, also where the shell itself is on another.
     paw_core::launch::widget_env(cmd.args(args));
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd.spawn()
+    crate::platform::start_kept(&mut cmd)
 }
 
 impl Widgets {

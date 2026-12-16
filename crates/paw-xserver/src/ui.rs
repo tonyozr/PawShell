@@ -9,7 +9,7 @@
 //! their lines and text are drawn sharp at the real density.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -36,9 +36,23 @@ pub enum DockAppEvent {
     Gone(u32),
 }
 
+/// A tray icon or a wallpaper tint from an X client of our server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XHostEvent {
+    Tray(u32),
+    TrayGone(u32),
+    Shade(u32),
+    ShadeGone(u32),
+}
+
 /// Shows the server's X client windows from now on; dockapps go to
-/// `dockapps` instead.
-pub fn attach(server: Server, cx: &mut App, dockapps: impl Fn(DockAppEvent, &mut App) + 'static) {
+/// `dockapps`, tray icons and wallpaper tints to `host`.
+pub fn attach(
+    server: Server,
+    cx: &mut App,
+    dockapps: impl Fn(DockAppEvent, &mut App) + 'static,
+    host: impl Fn(XHostEvent, &mut App) + 'static,
+) {
     server.set_fonts(Arc::new(GpuiFonts {
         system: cx.text_system().clone(),
     }));
@@ -46,8 +60,39 @@ pub fn attach(server: Server, cx: &mut App, dockapps: impl Fn(DockAppEvent, &mut
     let windows: Rc<RefCell<HashMap<u32, WindowHandle<XWindow>>>> = Rc::default();
     // Dockapps shown: the window shown -> its leader.
     let mut docked: HashMap<u32, u32> = HashMap::new();
+    let mut trays = HashSet::new();
+    let mut shades = HashSet::new();
     cx.spawn(async move |cx| {
         while let Ok(event) = events.recv().await {
+            match event {
+                HostEvent::Tray(id) => {
+                    trays.insert(id);
+                    cx.update(|cx| host(XHostEvent::Tray(id), cx));
+                    continue;
+                }
+                HostEvent::Shade(id) => {
+                    shades.insert(id);
+                    cx.update(|cx| host(XHostEvent::Shade(id), cx));
+                    continue;
+                }
+                HostEvent::Damaged(id) if trays.contains(&id) => {
+                    cx.update(|cx| host(XHostEvent::Tray(id), cx));
+                    continue;
+                }
+                HostEvent::Damaged(id) if shades.contains(&id) => {
+                    cx.update(|cx| host(XHostEvent::Shade(id), cx));
+                    continue;
+                }
+                HostEvent::Unmapped(id) | HostEvent::Destroyed(id) => {
+                    if trays.remove(&id) {
+                        cx.update(|cx| host(XHostEvent::TrayGone(id), cx));
+                    }
+                    if shades.remove(&id) {
+                        cx.update(|cx| host(XHostEvent::ShadeGone(id), cx));
+                    }
+                }
+                _ => {}
+            }
             if let Some(event) = dockapp_event(&server, &mut docked, event) {
                 cx.update(|cx| dockapps(event, cx));
                 continue;
@@ -101,6 +146,7 @@ fn dockapp_event(
             Some(DockAppEvent::Gone(icon))
         }
         HostEvent::Mapped(_) | HostEvent::Title(_) | HostEvent::Focus(_) => None,
+        HostEvent::Tray(_) | HostEvent::Shade(_) => None,
     }
 }
 
@@ -112,6 +158,7 @@ fn handle(
 ) {
     match event {
         HostEvent::Mapped(_) | HostEvent::DockApp(_) => {}
+        HostEvent::Tray(_) | HostEvent::Shade(_) => {}
         HostEvent::Unmapped(id) | HostEvent::Destroyed(id) => {
             if let Some(handle) = windows.borrow_mut().remove(&id) {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -355,7 +402,8 @@ impl Painter {
             let bgra = less_color(bytes, keep);
             let muted = image::RgbaImage::from_raw(w, h, bgra)
                 .map(|b| Arc::new(RenderImage::new(vec![image::Frame::new(b)])));
-            self.muted.insert(key, muted.unwrap_or_else(|| texture.clone()));
+            self.muted
+                .insert(key, muted.unwrap_or_else(|| texture.clone()));
         }
     }
 

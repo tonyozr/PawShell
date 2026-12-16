@@ -7,7 +7,7 @@ use std::process::Child;
 use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext as _, Context, Entity, Global, Task};
-use paw_core::tray::{self as model, TrayCompanionsFile, THEME_DEMO};
+use paw_core::tray::{self as model, THEME_DEMO, TrayCompanionsFile};
 
 use crate::state::{ShellState, TrayItem};
 
@@ -212,10 +212,7 @@ impl Companions {
                     run.child = Some(child);
                 }
                 Err(err) => {
-                    log::warn!(
-                        "tray companions: cannot start {}: {err}",
-                        command.join(" ")
-                    );
+                    log::warn!("tray companions: cannot start {}: {err}", command.join(" "));
                     run.failures += 1;
                     run.next = Some(now + backoff(run.failures));
                 }
@@ -232,11 +229,7 @@ impl Companions {
     fn remember(&mut self, item: &TrayItem) {
         let command = launch_of(item.key.as_ref(), item.command.clone());
         let title = if item.app.is_empty() {
-            item.tooltip
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .to_string()
+            item.tooltip.lines().next().unwrap_or_default().to_string()
         } else {
             item.app.to_string()
         };
@@ -262,11 +255,7 @@ pub fn remember_live(cx: &mut App, item: &TrayItem) {
     let mut file = TrayCompanionsFile::load().0;
     let command = launch_of(item.key.as_ref(), item.command.clone());
     let title = if item.app.is_empty() {
-        item.tooltip
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .to_string()
+        item.tooltip.lines().next().unwrap_or_default().to_string()
     } else {
         item.app.to_string()
     };
@@ -382,11 +371,5 @@ fn spawn(command: &[String]) -> std::io::Result<Child> {
         .ok_or_else(|| std::io::Error::other("no command"))?;
     let mut cmd = std::process::Command::new(program);
     paw_core::launch::app_env(cmd.args(args));
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd.spawn()
+    crate::platform::start_kept(&mut cmd)
 }

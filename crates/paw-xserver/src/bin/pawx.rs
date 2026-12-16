@@ -11,6 +11,6 @@ fn main() -> anyhow::Result<()> {
         // No windows until a client makes one; stays until killed.
         .with_quit_mode(gpui::QuitMode::Explicit)
         // Dockapps are the shell's widgets: not shown here.
-        .run(move |cx| paw_xserver::ui::attach(server, cx, |_, _| {}));
+        .run(move |cx| paw_xserver::ui::attach(server, cx, |_, _| {}, |_, _| {}));
     Ok(())
 }

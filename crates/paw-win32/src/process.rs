@@ -1,9 +1,11 @@
 //! Process identity: image path and human readable name.
 
 use std::ffi::c_void;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HWND, LPARAM};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
@@ -14,7 +16,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, GetWindowThreadProcessId,
 };
-use windows::core::{BOOL, HSTRING, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 use crate::from_wide;
 
@@ -168,5 +170,112 @@ pub fn terminate(pid: u32) -> bool {
         let ended = TerminateProcess(process, 1).is_ok();
         let _ = CloseHandle(process);
         ended
+    }
+}
+
+/// The job whose processes end with this one. Only this process holds
+/// it, and never closes it: the system does when the process ends,
+/// however it ends, and a job set so ends what is in it then.
+fn job() -> windows::core::Result<HANDLE> {
+    use windows::Win32::System::JobObjects::{
+        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    static JOB: OnceLock<windows::core::Result<usize>> = OnceLock::new();
+    JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(None, PCWSTR::null())?;
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let set = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if let Err(err) = set {
+            let _ = CloseHandle(job);
+            return Err(err);
+        }
+        Ok(job.0 as usize)
+    })
+    .clone()
+    .map(|job| HANDLE(job as *mut c_void))
+}
+
+/// Makes a process this one started end when this one does: on quitting,
+/// restarting, crashing or being ended. What that process starts from
+/// then on ends with it.
+pub fn end_with_us(process: &impl AsRawHandle) -> windows::core::Result<()> {
+    use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+    unsafe { AssignProcessToJobObject(job()?, HANDLE(process.as_raw_handle())) }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    const ROLE: &str = "PAW_END_WITH_US_ROLE";
+    const TEST: &str = "process::tests::what_we_started_ends_when_we_are_ended";
+
+    /// This test again, as another of its parts.
+    fn again(role: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().expect("test program"));
+        command
+            .args(["--exact", TEST, "--nocapture"])
+            .env(ROLE, role);
+        command
+    }
+
+    /// The test runs itself three times: as the test proper, as the
+    /// process standing for the shell, and as a program that one starts.
+    #[test]
+    fn what_we_started_ends_when_we_are_ended() {
+        match std::env::var(ROLE).as_deref() {
+            Ok("shell") => {
+                let started = again("started")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("program");
+                super::end_with_us(&started).expect("joins the job");
+                println!("started={}", started.id());
+                std::thread::sleep(Duration::from_secs(60));
+                std::process::exit(0);
+            }
+            Ok("started") => {
+                std::thread::sleep(Duration::from_secs(60));
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+        let mut shell = again("shell")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("shell");
+        let pid: u32 = BufReader::new(shell.stdout.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| line.strip_prefix("started=")?.parse().ok())
+            .expect("the program's pid");
+        let started = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.expect("program");
+
+        // The hardest way to go: no code of the shell's runs.
+        shell.kill().expect("ends the shell");
+        shell.wait().expect("the shell ended");
+        let ended = unsafe { WaitForSingleObject(started, 5000) } == WAIT_OBJECT_0;
+        unsafe {
+            let _ = CloseHandle(started);
+        }
+        if !ended {
+            super::terminate(pid);
+        }
+        assert!(ended, "the program outlived the process that started it");
     }
 }
