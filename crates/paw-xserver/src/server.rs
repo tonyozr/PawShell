@@ -1165,6 +1165,13 @@ impl Shared {
         }
     }
 
+    pub(crate) fn window_icon(&self, id: u32) -> Option<(u32, u32, Vec<u32>)> {
+        let state = self.state();
+        let atom = state.atoms.find("_NET_WM_ICON")?;
+        let (_, _, data) = state.properties.get(&(id, atom))?;
+        icons(data).into_iter().next()
+    }
+
     /// A top-level's _NET_WM_ICON, to the window showing it.
     fn apply_icon(&self, top: u32) {
         let found = {

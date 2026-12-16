@@ -23,6 +23,41 @@ cargo run              # debug build of `pawshell`
 cargo run --release
 ```
 
+For Desktop Files, build `cargo build -p paw-desktopfiles` in the same profile
+as the shell. Installers include it. Click **Desktop Files** in Control Center
+to show or hide icons on the primary display. Right-click the tile to choose
+files, folders, local disks, external disks, optical media and network volumes.
+Enable **Show Hidden Files** to see hidden items at half opacity. Choose
+**Unhide** on an item to restore it. For names beginning with a dot,
+PawShell remembers a visibility exception and keeps the original name.
+Double-click an icon to open it. An expanding copy of the icon confirms the
+launch request. Right-click for file actions, the path,
+settings or a reset of a manually placed icon. **Add Folder** in the Desktop
+menu creates a folder. Right-click a file or folder to rename it or choose
+**Move to Folder**. Drag onto a highlighted folder to move into it, or onto
+empty space to reposition the icon. The Windows folder action copies across drives.
+
+Drop files from the file manager onto the desktop or a folder. PawShell
+tries to move them and skips name collisions. Drag out to another app to
+offer a file to it. Drop a folder on the **+** at the right of the dock or on empty
+dock space to pin it. You can also choose **Pin to Dock** in its context menu. Drop files
+on a dock folder to move them, on an application to open them, or on Trash
+to recycle them. Dragging a pinned folder from the dock to Trash only
+removes its shortcut. The folder and its contents stay on disk.
+Press and hold **Hide** to set the Windows hidden attribute or the FreeBSD
+`UF_HIDDEN` flag. Both preserve the name. On FreeBSD, use `chflags nohidden`
+with the file path to show it again. Linux keeps the original name and adds
+it to the desktop directory’s `.hidden` file. Remove its line to show it again.
+Positions are saved relative to the upper-right corner. Returning an icon
+to its automatic cell clears its saved position. Hiding or removing
+an item clears its saved position. Turning off Desktop Files clears all positions.
+Unix shows mounted volumes.
+
+The companion publishes an unmapped X11 window per item on the widget
+display. It sends window IDs over stdout and exits when its parent closes
+stdin. The GPUI compositor reads titles and previews from X11 and places
+icons in free cells beside the widgets.
+
 ## Install
 
 The same command everywhere (`cargo xtask`, the Rust way of `make install`):
@@ -129,7 +164,7 @@ To try it without signing out, nested in a window (a debug build is much
 slower than the installed release build):
 
 ```sh
-cargo build --release -p paw-shell
+cargo build --release -p paw-shell -p paw-desktopfiles
 Xephyr :5 -screen 1440x900 &
 DISPLAY=:5 GDK_BACKEND=x11 PATH=$PWD/target/release:$PATH \
   env -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS PAWSHELL_COMPOSITOR=off \
@@ -215,6 +250,9 @@ control_center = []
 tile_order = []
 
 [desktop]
+show_files = false
+show_hidden_files = false
+hidden_categories = [] # files, folders, local, external, optical, network
 # A picture of your own instead of the platform's background (Windows:
 # Settings > Personalization), and how it covers the display: fill, fit,
 # stretch, tile, center or span.
@@ -267,6 +305,7 @@ Not every feature exists on every platform yet: see *Platform support* in
 | `paw-freedesktop` | freedesktop services: desktop entries, icon themes, notifications, sound, appearance, session |
 | `paw-ui`          | shared GPUI bits: embedded assets (paw animation), icon conversion |
 | `paw-shell`       | the GPUI app: desktop + menu bar (GPUI-drawn menus), dock |
+| `paw-desktopfiles` | desktop directory and volume watcher, X11 previews |
 | `paw-session`     | `pawsession`: session chooser started instead of Explorer, see docs/SESSION.md |
 | `xtask`           | `cargo xtask install` / `uninstall`: the project's tasks |
 

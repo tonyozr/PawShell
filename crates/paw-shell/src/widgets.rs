@@ -1245,6 +1245,7 @@ fn radius(tile: (f32, f32)) -> f32 {
 
 /// One desktop's widgets: those of its display.
 pub struct WidgetsView {
+    files: crate::desktop_files::Grid,
     widgets: Entity<Widgets>,
     state: Entity<ShellState>,
     monitor: Option<String>,
@@ -1304,6 +1305,7 @@ impl WidgetsView {
             widgets,
             state,
             monitor,
+            files: Default::default(),
             primary,
             painters: HashMap::new(),
             grip: None,
@@ -1710,6 +1712,10 @@ impl Render for WidgetsView {
             hsla(0., 0., 0., 0.75)
         };
         let mut layer = div().id("widgets").absolute().top_0().left_0().size_full();
+        if self.primary {
+            let occupied = shown.iter().map(|s| s.rect).collect::<Vec<_>>();
+            layer = layer.child(self.files.layer(area, &occupied, &self.state, window, cx));
+        }
         for s in shown {
             let r = radius(s.look.tile);
             let Some(icon) = s.icon else {

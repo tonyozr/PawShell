@@ -87,7 +87,7 @@ fi
 
 if [ "$action" = install ] && [ -z "$prebuilt" ]; then
     # As the user: target/ stays theirs.
-    cargo build --release -p paw-shell -p paw-widgets -p paw-theme
+    cargo build --release -p paw-shell -p paw-widgets -p paw-theme -p paw-desktopfiles
 fi
 
 # The folders written to, and whether any is not the user's to write.
@@ -182,7 +182,7 @@ fi
 case "$action" in
     uninstall)
         gone "$PREFIX/bin/pawshell" "$PREFIX/bin/pawshell-session" \
-            "$PREFIX/bin/paw-widgets" "$PREFIX/bin/paw-theme" "$share" \
+            "$PREFIX/bin/paw-widgets" "$PREFIX/bin/paw-theme" "$PREFIX/bin/paw-desktopfiles" "$share" \
             "$PREFIX/share/xdg-desktop-portal/pawshell-portals.conf" \
             "$SESSIONS/pawshell.desktop"
         [ -n "$units" ] && gone "$units/pawshell-session.target"
@@ -196,6 +196,7 @@ put 755 target/release/pawshell "$PREFIX/bin/pawshell"
 put 755 target/release/paw-widgets "$PREFIX/bin/paw-widgets"
 # Demo tray app for Control Center (light/dark appearance).
 put 755 target/release/paw-theme "$PREFIX/bin/paw-theme"
+put 755 target/release/paw-desktopfiles "$PREFIX/bin/paw-desktopfiles"
 put 755 packaging/pawshell-session "$PREFIX/bin/pawshell-session"
 # What the session gives the window manager and the compositor.
 put 644 packaging/picom.conf "$share/picom.conf"

@@ -130,6 +130,7 @@ fn height_for(audio: Option<&AudioState>, tiles: usize, outputs_open: bool) -> f
 
 #[derive(Clone)]
 enum TileKind {
+    DesktopFiles,
     DoNotDisturb,
     Keyboard,
     /// An app's status icon, moved in from the menu bar.
@@ -152,6 +153,7 @@ fn tiles(state: &Entity<ShellState>, cx: &App) -> Vec<(SharedString, TileKind)> 
     let mut tiles: Vec<(SharedString, TileKind)> = vec![
         (DND_KEY.into(), TileKind::DoNotDisturb),
         (KEYBOARD_KEY.into(), TileKind::Keyboard),
+        ("pawshell:desktopfiles".into(), TileKind::DesktopFiles),
     ];
     tiles.extend(
         read.tray
@@ -492,6 +494,22 @@ impl ControlCenter {
                         DragPreview::Svg(paw_ui::status_icon("moon")),
                     )
                 }
+                TileKind::DesktopFiles => {
+                    let on = crate::desktop_files::running(cx);
+                    (
+                        round_icon(p, "desktopfiles", on, None),
+                        "Desktop Files".into(),
+                        if on {
+                            "On"
+                        } else if self.state.read(cx).config.desktop.show_files {
+                            "Unavailable"
+                        } else {
+                            "Off"
+                        }
+                        .into(),
+                        DragPreview::Svg(paw_ui::status_icon("desktopfiles")),
+                    )
+                }
                 TileKind::Keyboard => (
                     round_icon(p, "keyboard", false, None),
                     "Keyboard".into(),
@@ -587,6 +605,19 @@ impl ControlCenter {
                 crate::notify::set_do_not_disturb(!crate::notify::do_not_disturb());
                 cx.notify();
             })),
+            TileKind::DesktopFiles => tile
+                .on_click(cx.listener(|view, event: &ClickEvent, _, cx| {
+                    if !event.is_right_click() {
+                        crate::desktop_files::change(&view.state, None, cx);
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|view, _, window, cx| {
+                        crate::desktop_files::settings(view.state.clone(), cx);
+                        window.remove_window();
+                    }),
+                ),
             TileKind::Keyboard => tile.on_click(cx.listener(|view, _, _, cx| {
                 platform::next_keyboard_layout();
                 view.keyboard = None;
@@ -943,8 +974,8 @@ impl Render for ControlCenter {
             .on_drag_move::<DraggedStatus>(cx.listener(
                 |view, event: &DragMoveEvent<DraggedStatus>, _, cx| {
                     let key = event.drag(cx).key.clone();
-                    let out =
-                        !event.bounds.contains(&event.event.position) && key.as_ref() != DND_KEY;
+                    let out = !event.bounds.contains(&event.event.position)
+                        && !matches!(key.as_ref(), DND_KEY | "pawshell:desktopfiles");
                     let drag_out = out.then_some(key);
                     if view.drag_out != drag_out {
                         view.drag_out = drag_out;

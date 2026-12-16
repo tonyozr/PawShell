@@ -310,6 +310,21 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     Some((at.x, at.y))
 }
 
+/// Mouse capture keeps delivering moves to the desktop even over another app.
+pub fn pointer_left_desktop(desktop: isize, dock: isize) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    let mut at = windows::Win32::Foundation::POINT::default();
+    unsafe {
+        if GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 || GetCursorPos(&mut at).is_err() {
+            return false;
+        }
+        let target = WindowFromPoint(at);
+        !target.0.is_null()
+            && GetAncestor(target, GA_ROOT) != GetAncestor(HWND(desktop as *mut _), GA_ROOT)
+            && GetAncestor(target, GA_ROOT) != HWND(dock as *mut _)
+    }
+}
+
 /// The arguments to start a window's program with again, for pinning it:
 /// its relaunch command when it sets one for its own program (as the
 /// taskbar takes it), else those it was started with. Files and URLs among

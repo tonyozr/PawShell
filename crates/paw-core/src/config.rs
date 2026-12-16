@@ -176,6 +176,14 @@ pub struct PinnedApp {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopConfig {
+    pub show_files: bool,
+    pub show_hidden_files: bool,
+    /// Dot-prefixed names explicitly shown without renaming them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub visible_dotfiles: Vec<String>,
+    pub hidden_categories: Vec<String>,
+    /// Manual icon positions, in columns from the right and rows from the top.
+    pub file_positions: std::collections::BTreeMap<String, [u32; 2]>,
     /// Explicit wallpaper. When absent the platform wallpaper is followed.
     pub wallpaper: Option<PathBuf>,
     /// How the explicit wallpaper covers the display.

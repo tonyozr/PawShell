@@ -31,6 +31,8 @@ pub enum Payload {
     App { name: String, target: PathBuf },
     /// An item of the dock.
     Dock(DockItem),
+    /// A dock shortcut, never a filesystem drag.
+    DockFolder(PathBuf),
     /// A widget (its id): out of the dock, or over it from the desktop.
     Widget { id: String },
 }
@@ -61,10 +63,10 @@ pub struct Drags {
 
 /// The ghost window: the picture centred on the pointer, a hint below.
 const GHOST_W: f32 = 140.;
-const GHOST_H: f32 = 104.;
+const GHOST_H: f32 = 140.;
 const GHOST_ICON: f32 = 56.;
 /// The picture's centre, from the ghost window's top-left.
-const GHOST_CENTRE: (f32, f32) = (GHOST_W / 2., 4. + GHOST_ICON / 2.);
+const GHOST_CENTRE: (f32, f32) = (GHOST_W / 2., 40. + GHOST_ICON / 2.);
 
 thread_local! {
     static DRAGS: RefCell<Option<Entity<Drags>>> = const { RefCell::new(None) };
@@ -338,6 +340,13 @@ impl Render for GhostView {
                 self.widget = Some(id.clone());
             }
         }
+        // At the bottom edge there is no space below the Trash.
+        let hint_above = self
+            .drags
+            .read(cx)
+            .current
+            .as_ref()
+            .is_some_and(|d| matches!(d.payload, Payload::DockFolder(_)));
         // A widget: its live picture.
         let widget = self.widget.clone().and_then(|id| {
             let widgets = crate::widgets::widgets(cx)?;
@@ -383,7 +392,11 @@ impl Render for GhostView {
                 d.child(
                     div()
                         .absolute()
-                        .top(px(GHOST_CENTRE.1 + GHOST_ICON / 2. + 6.))
+                        .top(px(if hint_above {
+                            4.
+                        } else {
+                            GHOST_CENTRE.1 + GHOST_ICON / 2. + 6.
+                        }))
                         .left_0()
                         .w_full()
                         .flex()

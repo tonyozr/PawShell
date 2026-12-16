@@ -334,6 +334,14 @@ pub fn is_shell_target(command: &str) -> bool {
 }
 
 pub fn launch(command: &str, args: &[String]) {
+    drop(launch_result(command, args));
+}
+
+fn launch_result(
+    command: &str,
+    args: &[String],
+) -> futures::channel::oneshot::Receiver<anyhow::Result<()>> {
+    let (tx, rx) = futures::channel::oneshot::channel();
     let command = command.to_string();
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut args = args.to_vec();
@@ -369,13 +377,15 @@ pub fn launch(command: &str, args: &[String]) {
                 ))
                 .map_err(anyhow::Error::from),
             };
-            if let Err(err) = result {
+            if let Err(err) = &result {
                 log::error!("cannot start {command}: {err:#}");
             }
+            let _ = tx.send(result);
         });
     if let Err(err) = spawned {
         log::error!("launch thread: {err}");
     }
+    rx
 }
 
 /// Starts a program the shell keeps running (a widget, a Control Center
@@ -403,15 +413,15 @@ pub fn start_kept(command: &mut std::process::Command) -> std::io::Result<std::p
 
 /// Opens a file, folder or shell target with its default handler.
 pub fn open_path(path: &Path) {
-    #[cfg(windows)]
-    launch(&path.to_string_lossy(), &[]);
+    drop(open_path_result(path));
+}
+
+pub fn open_path_result(path: &Path) -> futures::channel::oneshot::Receiver<anyhow::Result<()>> {
     #[cfg(not(windows))]
-    if path.extension().is_some_and(|e| e == "desktop") {
-        // An app: started, not opened in a text editor.
-        launch(&path.to_string_lossy(), &[]);
-    } else {
-        launch("xdg-open", &[path.to_string_lossy().into_owned()]);
+    if !path.extension().is_some_and(|e| e == "desktop") {
+        return launch_result("xdg-open", &[path.to_string_lossy().into_owned()]);
     }
+    launch_result(&path.to_string_lossy(), &[])
 }
 
 /// Icon for an executable or file that is not running (pinned apps).
@@ -1180,33 +1190,38 @@ pub fn drag_file(path: &Path) {
 
 /// Moves files to the Trash (off the UI thread).
 pub fn trash_files(paths: Vec<PathBuf>) {
-    run_detached("paw-trash-files", move || {
-        #[cfg(windows)]
-        paw_win32::trash::recycle(&paths);
-        #[cfg(not(windows))]
-        {
-            let _ = std::process::Command::new("gio")
-                .arg("trash")
-                .args(&paths)
-                .status();
-        }
-    });
+    run_detached("paw-trash-files", move || trash_files_now(paths));
+}
+
+pub fn trash_files_now(paths: Vec<PathBuf>) {
+    #[cfg(windows)]
+    paw_win32::trash::recycle(&paths);
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("gio")
+            .arg("trash")
+            .args(&paths)
+            .status();
+    }
 }
 
 /// Moves files into a folder (copies across drives), off the UI thread.
 pub fn move_files_into(paths: Vec<PathBuf>, folder: PathBuf) {
-    run_detached("paw-move-files", move || {
-        #[cfg(windows)]
-        paw_win32::trash::move_into(&paths, &folder);
-        #[cfg(not(windows))]
-        {
-            let _ = std::process::Command::new("mv")
-                .arg("-n")
-                .args(&paths)
-                .arg(&folder)
-                .status();
-        }
-    });
+    run_detached("paw-move-files", move || move_files_now(paths, folder));
+}
+
+/// Blocking counterpart for callers tracking completion on their own worker.
+pub fn move_files_now(paths: Vec<PathBuf>, folder: PathBuf) {
+    #[cfg(windows)]
+    paw_win32::trash::move_into(&paths, &folder);
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("mv")
+            .arg("-n")
+            .args(&paths)
+            .arg(&folder)
+            .status();
+    }
 }
 
 /// Where the mouse pointer is (physical px), where the platform tells.
@@ -1281,14 +1296,22 @@ pub fn empty_trash() {
 /// Asks for a folder (the system's dialog, off the UI thread) and hands
 /// it to `chosen` on the UI thread.
 pub fn pick_folder(cx: &mut gpui::App, chosen: impl FnOnce(PathBuf, &mut gpui::App) + 'static) {
+    pick_folder_with_title("Add a Folder to the Dock", cx, chosen);
+}
+
+pub fn pick_folder_with_title(
+    title: &'static str,
+    cx: &mut gpui::App,
+    chosen: impl FnOnce(PathBuf, &mut gpui::App) + 'static,
+) {
     let (tx, rx) = futures::channel::oneshot::channel();
     let spawned = std::thread::Builder::new()
         .name("paw-pick-folder".into())
         .spawn(move || {
             #[cfg(windows)]
-            let path = paw_win32::trash::pick_folder("Add a Folder to the Dock");
+            let path = paw_win32::trash::pick_folder(title);
             #[cfg(not(windows))]
-            let path = pick_folder_freedesktop("Add a Folder to the Dock");
+            let path = pick_folder_freedesktop(title);
             let _ = tx.send(path);
         });
     if spawned.is_err() {

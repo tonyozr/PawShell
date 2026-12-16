@@ -500,7 +500,10 @@ fn run_shell_command(id: u64, state: &Entity<ShellState>, cx: &mut App) {
             platform::open_system_settings();
         }
         CMD_TASK_MANAGER => platform::open_task_manager(),
-        CMD_RELOAD => state.update(cx, |s, cx| s.reload_config(cx)),
+        CMD_RELOAD => {
+            state.update(cx, |s, cx| s.reload_config(cx));
+            crate::desktop_files::start(state.clone(), cx);
+        }
         CMD_LOCK => platform::power(platform::Power::Lock),
         CMD_SIGN_OUT => platform::power(platform::Power::SignOut),
         CMD_RESTART => platform::power(platform::Power::Restart),
@@ -596,6 +599,7 @@ const APP_SHOW_ALL: u64 = 4;
 /// The Desktop's own menu (no app active).
 const DESKTOP_HIDE_ALL: u64 = 20;
 const DESKTOP_BACKGROUND: u64 = 21;
+const DESKTOP_ADD_FOLDER: u64 = 22;
 /// Add Widget: the catalog's widgets from here on.
 const DESKTOP_ADD_WIDGET: u64 = 40;
 /// Shown in bold when no app is active: the desktop is (the Finder's place
@@ -719,6 +723,7 @@ impl AppMenus {
             MenuItem::command("Hide All Windows", DESKTOP_HIDE_ALL),
             MenuItem::separator(),
             MenuItem::command("Change Desktop Background…", DESKTOP_BACKGROUND),
+            MenuItem::command("Add Folder", DESKTOP_ADD_FOLDER),
         ];
         if let Some(add) = crate::widgets::add_menu(DESKTOP_ADD_WIDGET) {
             items.push(add);
@@ -743,6 +748,7 @@ impl AppMenus {
                 s.minimize_windows(&all)
             }
             DESKTOP_BACKGROUND => platform::open_background_settings(),
+            DESKTOP_ADD_FOLDER => crate::desktop_files::add_folder(self.state.clone(), cx),
             n if n >= DESKTOP_ADD_WIDGET => {
                 crate::widgets::add_from_menu((n - DESKTOP_ADD_WIDGET) as usize, cx)
             }
@@ -1495,11 +1501,17 @@ impl Render for DesktopView {
             .relative()
             .font_family(ui_font())
             .bg(rgb(state.wallpaper_for(self.monitor.as_deref()).0.color))
+            .on_drop(cx.listener(|_, paths: &gpui::ExternalPaths, _, cx| {
+                crate::desktop_files::receive(paths, None, cx);
+            }))
             // A click on the wallpaper (or empty menu bar) dismisses menus;
             // a right click shows the focused app's menu there.
             // Never takes the focus from the app: the desktop shows as
             // active only when nothing else is (see the tracker).
-            .on_mouse_down(MouseButton::Left, |_, _, cx| menu::close_all(cx))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                crate::desktop_files::deselect(cx);
+                menu::close_all(cx)
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|view, event: &MouseDownEvent, window, cx| {

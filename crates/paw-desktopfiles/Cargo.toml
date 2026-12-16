@@ -1,0 +1,24 @@
+[package]
+name = "paw-desktopfiles"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+x11rb.workspace = true
+dirs.workspace = true
+image.workspace = true
+anyhow.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+paw-core.workspace = true
+
+[target.'cfg(target_os = "freebsd")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+paw-xserver.workspace = true

@@ -27,11 +27,19 @@ async-channel.workspace = true
 futures.workspace = true
 dirs.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(target_os = "freebsd")'.dependencies]
+libc.workspace = true
+
 [target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 paw-win32.workspace = true
 gpui_platform.workspace = true
 
 [target.'cfg(not(windows))'.dependencies]
+x11rb.workspace = true
 # X11 is the primary protocol on Unix-likes; Wayland may come later via layer-shell.
 gpui_platform = { workspace = true, features = ["x11"] }
 paw-freedesktop.workspace = true

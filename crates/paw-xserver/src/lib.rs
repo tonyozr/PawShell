@@ -56,6 +56,10 @@ impl Server {
     pub fn host_events(&self) -> async_channel::Receiver<HostEvent> {
         self.shared.host_events()
     }
+    /// First image in the client's _NET_WM_ICON property, as ARGB.
+    pub fn window_icon(&self, id: u32) -> Option<(u32, u32, Vec<u32>)> {
+        self.shared.window_icon(id)
+    }
     pub fn toplevel(&self, id: u32) -> Option<TopLevel> {
         self.shared.toplevel(id)
     }

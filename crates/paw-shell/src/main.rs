@@ -7,6 +7,7 @@ mod center;
 mod companions;
 mod control;
 mod desktop;
+mod desktop_files;
 mod discover;
 mod dock;
 mod drag;
@@ -255,6 +256,7 @@ fn main() {
             if let Some(host) = widget_host {
                 widgets::start(host, state.clone(), cx);
             }
+            desktop_files::start(state.clone(), cx);
             companions::start(state.clone(), cx);
             if std::env::var_os("PAWSHELL_DEMO_CC_ITEMS").is_some() {
                 let icon = platform::file_icon(std::path::Path::new(r"C:\Windows\notepad.exe"), 32);

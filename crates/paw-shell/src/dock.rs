@@ -112,6 +112,7 @@ enum Kind {
     Separator,
     /// Room opened where a dragged app would land.
     Gap,
+    PinFolder,
     /// A folder at the end of the dock: a click lists what is in it.
     Folder(std::path::PathBuf, SharedString),
     /// A widget (its id, its name), live, before the folders.
@@ -120,7 +121,8 @@ enum Kind {
 }
 
 /// What files dropped on a dock item do.
-enum FileDrop {
+pub(crate) enum FileDrop {
+    Pin,
     Trash,
     /// Moved into the folder.
     Into(std::path::PathBuf),
@@ -129,12 +131,23 @@ enum FileDrop {
 }
 
 impl Kind {
+    fn file_drop(&self) -> Option<FileDrop> {
+        match self {
+            Kind::PinFolder => Some(FileDrop::Pin),
+            Kind::Trash => Some(FileDrop::Trash),
+            Kind::Folder(path, _) => Some(FileDrop::Into(path.clone())),
+            Kind::App(item) => Some(FileDrop::OpenWith(item.clone())),
+            _ => None,
+        }
+    }
+
     /// The name shown above it.
     fn name(&self) -> Option<SharedString> {
         match self {
             Kind::App(item) => Some(item.name.clone()),
             Kind::Apps => Some("Apps".into()),
             Kind::Folder(_, name) | Kind::Widget(_, name) => Some(name.clone()),
+            Kind::PinFolder => Some("Pin to Dock".into()),
             Kind::Trash => Some("Trash".into()),
             Kind::Separator | Kind::Gap => None,
         }
@@ -214,6 +227,9 @@ pub struct DockView {
     /// Last layout, window coordinates: the pill and each slot's icon.
     pill: Rect,
     placed: Vec<(SharedString, Rect)>,
+    file_hover: Option<SharedString>,
+    folder_drag: Option<bool>,
+    previews: Vec<crate::desktop_files::DragPreview>,
     /// Where a press started (window coordinates): moved far enough, it
     /// becomes a drag.
     press_origin: Option<(SharedString, f32, f32)>,
@@ -246,6 +262,9 @@ pub struct DockView {
 
 impl DockView {
     pub fn new(state: Entity<ShellState>, handle: NativeHandle, cx: &mut Context<Self>) -> Self {
+        let reference = DockReference(cx.weak_entity());
+        cx.set_global(reference);
+        DOCK_HANDLE.set(handle);
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
         let drags = crate::drag::drags(cx);
         cx.observe(&drags, |this, drags, cx| this.drag_changed(drags, cx))
@@ -273,6 +292,9 @@ impl DockView {
             art: HashMap::new(),
             pill: Rect::default(),
             placed: Vec::new(),
+            file_hover: None,
+            folder_drag: None,
+            previews: Vec::new(),
             press_origin: None,
             dragged: false,
             drop_at: None,
@@ -519,6 +541,10 @@ impl DockView {
             Kind::App(item) if s.key == key => {
                 Some((crate::drag::Payload::Dock(item.clone()), item.icon.clone()))
             }
+            Kind::Folder(path, _) if s.key == key => Some((
+                crate::drag::Payload::DockFolder(path.clone()),
+                self.folder_icons.get(path).cloned().flatten(),
+            )),
             Kind::Widget(id, _) if s.key == key => {
                 Some((crate::drag::Payload::Widget { id: id.clone() }, None))
             }
@@ -579,6 +605,12 @@ impl DockView {
             }
             return;
         };
+        if matches!(drag.payload, crate::drag::Payload::DockFolder(_)) {
+            let trash = self.folder_over_trash(drag.at);
+            crate::drag::set_target(trash, trash.then(|| "Remove from Dock".into()), cx);
+            cx.notify();
+            return;
+        }
         let widget = matches!(drag.payload, crate::drag::Payload::Widget { .. });
         let at = self.drop_index(drag.at);
         if widget {
@@ -600,6 +632,10 @@ impl DockView {
             self.drop_at = at;
         }
         cx.notify();
+    }
+
+    fn folder_over_trash(&self, at: ScreenPoint) -> bool {
+        matches!(self.file_target(at), Some((_, FileDrop::Trash, _)))
     }
 
     /// The pin index a drop at `at` (screen) would take; `None` when not
@@ -646,6 +682,12 @@ impl DockView {
         self.drop_at = None;
         self.dragged = false;
         let key: Option<SharedString> = self.state.update(cx, |s, cx| match (&drag.payload, at) {
+            (Payload::DockFolder(path), _) => {
+                if self.folder_over_trash(drag.at) {
+                    s.remove_folder(path, cx);
+                }
+                None
+            }
             (Payload::App { name, target }, Some(i)) => {
                 Some(s.pin_entry(name, target, i, cx).0.into())
             }
@@ -1045,9 +1087,18 @@ impl DockView {
     ) -> AnyElement {
         let local = |r: Rect| (r.x - at.x, r.y - at.y);
         let (dx, dy) = local(draw);
-        let trash_lit = matches!(slot.kind, Kind::Trash) && self.state.read(cx).trash_lit;
+        let trash_lit = matches!(slot.kind, Kind::Trash)
+            && (self.state.read(cx).trash_lit
+                || crate::drag::drags(cx)
+                    .read(cx)
+                    .current
+                    .as_ref()
+                    .is_some_and(|d| {
+                        matches!(d.payload, crate::drag::Payload::DockFolder(_)) && d.over_target
+                    }));
         if matches!(slot.kind, Kind::Trash) {
             let origin = window.bounds().origin;
+
             TRASH_ON_SCREEN.set(Some(gpui::Bounds {
                 origin: gpui::point(origin.x + px(at.x), origin.y + px(at.y)),
                 size: gpui::size(px(at.w), px(at.h)),
@@ -1062,13 +1113,8 @@ impl DockView {
             .w(px(at.w))
             .h(px(at.h));
         // Files dragged in from other programs: what a drop here does.
-        let drop: Option<FileDrop> = match &slot.kind {
-            Kind::Trash => Some(FileDrop::Trash),
-            Kind::Folder(path, _) => Some(FileDrop::Into(path.clone())),
-            Kind::App(item) => Some(FileDrop::OpenWith(item.clone())),
-            _ => None,
-        };
-        if trash_lit {
+        let drop = slot.kind.file_drop();
+        if trash_lit || self.file_hover.as_ref() == Some(&slot.key) {
             // A tray icon held over it (dragged from the menu bar).
             let (lit_x, lit_y, lit_w) = (draw.x - at.x, draw.y - at.y, draw.w);
             el = el.child(
@@ -1101,8 +1147,11 @@ impl DockView {
                 .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
                     cx.stop_propagation();
                     this.pointer_left(cx);
+                    this.folder_drag = None;
+                    cx.notify();
                     let files = paths.paths().to_vec();
                     match &drop {
+                        FileDrop::Pin => pin_folders(&this.state, &files, cx),
                         FileDrop::Trash => platform::trash_files(files),
                         FileDrop::Into(folder) => platform::move_files_into(files, folder.clone()),
                         FileDrop::OpenWith(item) => {
@@ -1233,6 +1282,19 @@ impl DockView {
                 img(paw_ui::paw(0, icon * 0.74, window)).size(px(draw.w * 0.74)),
                 theme.dock_tile,
             ),
+            Kind::PinFolder => tile(
+                draw,
+                dx,
+                dy,
+                presence,
+                shade,
+                theme,
+                div()
+                    .text_size(px(draw.w * 0.72))
+                    .text_color(gpui::rgb(0xffffff))
+                    .child("+"),
+                theme.dock_tile,
+            ),
             Kind::Separator | Kind::Gap => div().into_any_element(),
         };
         el = el.child(picture);
@@ -1336,7 +1398,9 @@ impl DockView {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let anchor = this.anchor_of(&click_key);
-                    this.show_stack(path.clone(), name.clone(), anchor, cx)
+                    if !this.dragged {
+                        this.show_stack(path.clone(), name.clone(), anchor, cx)
+                    }
                 }))
                 .on_mouse_down(
                     MouseButton::Right,
@@ -1448,7 +1512,7 @@ impl DockView {
                 )
                 .into_any_element()
             }
-            Kind::Separator | Kind::Gap => el.into_any_element(),
+            Kind::PinFolder | Kind::Separator | Kind::Gap => el.into_any_element(),
         }
     }
 
@@ -1690,7 +1754,7 @@ impl Render for DockView {
             }
         }
         // Folders and the Trash at the end, past a line of their own.
-        if !folders.is_empty() || show_trash {
+        if !folders.is_empty() || show_trash || self.folder_drag == Some(true) {
             wanted.push(Slot {
                 key: SEPARATOR2_KEY.into(),
                 kind: Kind::Separator,
@@ -1724,6 +1788,12 @@ impl Render for DockView {
             wanted.push(Slot {
                 key: format!("\u{0}folder:{}", folder.display()).into(),
                 kind: Kind::Folder(folder, name),
+            });
+        }
+        if self.folder_drag == Some(true) {
+            wanted.push(Slot {
+                key: "desktop-pin".into(),
+                kind: Kind::PinFolder,
             });
         }
         if show_trash {
@@ -2121,6 +2191,9 @@ impl Render for DockView {
                         linear_color_stop(hsla(0., 0., 1., 0.), 1.),
                     )),
             )
+            .when(self.file_hover.as_deref() == Some("desktop-pin"), |d| {
+                d.child(layer().bg(hsla(0., 0., 1., 0.15)))
+            })
             // The rim: a fine edge, lit along the top, a touch darker below.
             .child(
                 layer()
@@ -2160,6 +2233,7 @@ impl Render for DockView {
                     .children(children)
                     .children(tip),
             )
+            .children(self.previews.iter().map(|p| p.render(self.screen_origin())))
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                 let p = event.position;
                 this.pointer_moved(f32::from(p.x), f32::from(p.y), magnify_on, cx)
@@ -2206,13 +2280,25 @@ impl Render for DockView {
             }))
             // Any other click on the dock dismisses open menus.
             .on_mouse_down(MouseButton::Left, |_, _, cx| menu::close_all(cx))
+            .on_drag_move::<ExternalPaths>(cx.listener(
+                |this, event: &gpui::DragMoveEvent<ExternalPaths>, _, cx| {
+                    // Check the filesystem only once per incoming drag.
+                    if this.folder_drag.is_none() {
+                        this.folder_drag = Some(event.drag(cx).paths().iter().any(|p| p.is_dir()));
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_file_drop_exit(cx.listener(|this, _, _, cx| {
+                this.folder_drag = None;
+                cx.notify();
+            }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.folder_drag = None;
+                cx.notify();
                 // Folders dropped on the dock (not on an icon) stay in it.
                 this.pointer_left(cx);
-                let state = this.state.clone();
-                for path in paths.paths().iter().filter(|p| p.is_dir()) {
-                    state.update(cx, |s, cx| s.add_folder(path.clone(), cx));
-                }
+                pin_folders(&this.state, paths.paths(), cx);
             }))
             .on_mouse_down(
                 MouseButton::Right,
@@ -2250,6 +2336,7 @@ fn widget_key(id: &str) -> SharedString {
 thread_local! {
     /// Where the Trash is on the screen, for drops from other windows of
     /// ours (a tray icon dragged from the menu bar).
+    static DOCK_HANDLE: std::cell::Cell<platform::NativeHandle> = const {std::cell::Cell::new(platform::NativeHandle::Unknown)};
     static TRASH_ON_SCREEN: std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>> =
         const { std::cell::Cell::new(None) };
 }
@@ -2257,4 +2344,156 @@ thread_local! {
 /// Whether a point on the screen is over the dock's Trash.
 pub(crate) fn over_trash(at: gpui::Point<gpui::Pixels>) -> bool {
     TRASH_ON_SCREEN.get().is_some_and(|b| b.contains(&at))
+}
+
+pub(crate) fn handle() -> platform::NativeHandle {
+    DOCK_HANDLE.get()
+}
+
+struct DockReference(gpui::WeakEntity<DockView>);
+impl gpui::Global for DockReference {}
+
+type ScreenPoint = gpui::Point<gpui::Pixels>;
+
+// The desktop owns mouse capture. Hit-test the dock's actual animated
+// rectangles, using the same actions as an ExternalPaths drop.
+impl DockView {
+    fn file_target(&self, point: ScreenPoint) -> Option<(SharedString, FileDrop, ScreenPoint)> {
+        let at = point - self.screen_origin();
+        let x = f32::from(at.x);
+        let y = f32::from(at.y) - self.ui.get(&"hide").max(0.) * (self.pill.h + 4.);
+        let (key, action, rect) = hit_file_target(self.pill, &self.placed, &self.slots, x, y)?;
+        let center = self.to_screen(rect.x + rect.w / 2., rect.y + rect.h / 2.);
+        Some((key, action, center))
+    }
+}
+
+fn hit_file_target(
+    pill: Rect,
+    placed: &[(SharedString, Rect)],
+    slots: &[Slot],
+    x: f32,
+    y: f32,
+) -> Option<(SharedString, FileDrop, Rect)> {
+    for (key, r) in placed {
+        if r.contains(x, y)
+            && let Some(drop) = slots
+                .iter()
+                .find(|s| &s.key == key)
+                .and_then(|s| s.kind.file_drop())
+        {
+            return Some((key.clone(), drop, *r));
+        }
+    }
+    pill.contains(x, y)
+        .then(|| ("desktop-pin".into(), FileDrop::Pin, pill))
+}
+
+pub(crate) fn file_target(at: ScreenPoint, cx: &gpui::App) -> Option<(FileDrop, ScreenPoint)> {
+    let dock = cx.try_global::<DockReference>()?.0.upgrade()?;
+    dock.read(cx)
+        .file_target(at)
+        .map(|(_, action, center)| (action, center))
+}
+
+pub(crate) fn drag_previews(previews: Vec<crate::desktop_files::DragPreview>, cx: &mut gpui::App) {
+    let Some(dock) = cx.try_global::<DockReference>().and_then(|v| v.0.upgrade()) else {
+        return;
+    };
+    if previews.is_empty() && dock.read(cx).previews.is_empty() {
+        return;
+    }
+    dock.update(cx, |v, cx| {
+        v.previews = previews;
+        cx.notify();
+    });
+}
+
+pub(crate) fn file_hover(at: Option<ScreenPoint>, folder: bool, cx: &mut gpui::App) {
+    let Some(dock) = cx.try_global::<DockReference>().and_then(|v| v.0.upgrade()) else {
+        return;
+    };
+    let hovered = at
+        .and_then(|p| dock.read(cx).file_target(p))
+        .filter(|(_, action, _)| folder || !matches!(action, FileDrop::Pin))
+        .map(|(key, _, _)| key);
+    let folder = at.map(|_| folder);
+    if dock.read(cx).file_hover != hovered || dock.read(cx).folder_drag != folder {
+        dock.update(cx, |v, cx| {
+            v.folder_drag = folder;
+            v.file_hover = hovered;
+            cx.notify();
+        });
+    }
+}
+
+fn pin_folders(state: &Entity<ShellState>, paths: &[std::path::PathBuf], cx: &mut gpui::App) {
+    for path in paths.iter().filter(|p| p.is_dir()) {
+        state.update(cx, |s, cx| s.add_folder(path.clone(), cx));
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::{FileDrop, Kind, Rect, Slot, hit_file_target};
+    #[test]
+    fn desktop_drop_distinguishes_empty_space_folder_and_trash() {
+        let pill = Rect {
+            x: 0.,
+            y: 10.,
+            w: 240.,
+            h: 70.,
+        };
+        let slots = [
+            Slot {
+                key: "desktop-pin".into(),
+                kind: Kind::PinFolder,
+            },
+            Slot {
+                key: "folder".into(),
+                kind: Kind::Folder("docs".into(), "Docs".into()),
+            },
+            Slot {
+                key: "trash".into(),
+                kind: Kind::Trash,
+            },
+        ];
+        let placed = [
+            (
+                "desktop-pin".into(),
+                Rect {
+                    x: 115.,
+                    y: 4.,
+                    w: 42.,
+                    h: 76.,
+                },
+            ),
+            (
+                "folder".into(),
+                Rect {
+                    x: 60.,
+                    y: 4.,
+                    w: 54.,
+                    h: 76.,
+                },
+            ),
+            (
+                "trash".into(),
+                Rect {
+                    x: 160.,
+                    y: 10.,
+                    w: 52.,
+                    h: 70.,
+                },
+            ),
+        ];
+        let action = |x, y| hit_file_target(pill, &placed, &slots, x, y).map(|(_, a, _)| a);
+        assert!(matches!(action(135., 5.), Some(FileDrop::Pin)));
+        assert!(matches!(action(28., 25.), Some(FileDrop::Pin)));
+        assert!(
+            matches!(action(80.,5.),Some(FileDrop::Into(path)) if path==std::path::Path::new("docs"))
+        );
+        assert!(matches!(action(174., 35.), Some(FileDrop::Trash)));
+        assert!(action(174., 8.).is_none());
+    }
 }

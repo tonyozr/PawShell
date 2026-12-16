@@ -9,6 +9,8 @@
 pub mod appearance;
 pub mod backend;
 pub mod config;
+#[cfg(any(target_os = "linux", test))]
+pub mod dot_hidden;
 pub mod icon;
 pub mod launch;
 pub mod menu;
