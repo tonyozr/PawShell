@@ -64,7 +64,7 @@
       </Component>
       <Component Id="Theme" Guid="{A3E7C1D2-9F4B-4E8A-B2C5-1D6E8F0A2B4C}">
         <File Id="paw_theme.exe" Source="$(SourceDir)\paw-theme.exe" />
-        <File Id="paw_theme.pdb" Source="$(SourceDir)\paw-theme.pdb" />
+        <File Id="paw_theme.pdb" Source="$(SourceDir)\paw_theme.pdb" />
         <RegistryValue Root="HKCU" Key="Software\PawShell\Installer" Name="Theme"
           Type="integer" Value="1" KeyPath="yes" />
       </Component>
