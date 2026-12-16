@@ -1,6 +1,48 @@
 //! Screen-space path from the last point on the owning row to the submenu.
 type Position = (f32, f32);
 
+/// Only one popup in a session can own the pointer. Dropping the pending
+/// task cancels a deferred selection, including one in an ancestor window.
+pub(super) struct Hover<T> {
+    level: Option<usize>,
+    pub(super) aim: Aim,
+    pub(super) pending: Option<T>,
+}
+
+impl<T> Hover<T> {
+    pub(super) fn new() -> Self {
+        Self {
+            level: None,
+            aim: Aim::default(),
+            pending: None,
+        }
+    }
+
+    pub(super) fn enter(&mut self, level: usize) {
+        if self.level != Some(level) {
+            self.reset();
+            self.level = Some(level);
+        }
+    }
+
+    pub(super) fn leave(&mut self, level: usize) {
+        // A late exit from the parent must not clear the child's state.
+        if self.level == Some(level) {
+            self.reset();
+        }
+    }
+
+    pub(super) fn press(&mut self, level: usize) -> bool {
+        let deferred = self.level == Some(level) && self.pending.is_some();
+        self.reset();
+        deferred
+    }
+
+    pub(super) fn reset(&mut self) {
+        *self = Self::new();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Aim {
     origin: Option<Position>,
@@ -62,11 +104,52 @@ mod tests {
 
     #[test]
     fn returning_from_the_child_requires_a_new_origin() {
-        let mut aim = Aim::default();
-        aim.start((10., 20.));
-        assert!(aim.approaches((40., 50.), (100., 0.), (260., 140.)));
-        aim = Aim::default();
-        assert!(!aim.approaches((95., 90.), (100., 0.), (260., 140.)));
+        let mut hover = Hover::new();
+        hover.enter(0);
+        hover.aim.start((10., 20.));
+        hover.pending = Some(());
+        // A move over child padding can arrive without a parent exit.
+        hover.enter(1);
+        assert!(hover.pending.is_none());
+        hover.enter(0);
+        assert!(!hover.aim.approaches((95., 90.), (100., 0.), (260., 140.)));
+    }
+
+    #[test]
+    fn only_the_owning_window_can_cancel_on_hover_loss() {
+        let mut hover = Hover::new();
+        hover.enter(1);
+        hover.pending = Some(());
+        hover.enter(1);
+        hover.leave(0);
+        assert!(hover.pending.is_some());
+        hover.leave(1);
+        assert!(hover.pending.is_none());
+    }
+
+    #[test]
+    fn click_only_commits_a_deferred_row_in_its_own_window() {
+        let mut hover = Hover::new();
+        hover.enter(0);
+        hover.pending = Some(());
+        assert!(!hover.press(1));
+        assert!(hover.pending.is_none());
+        hover.enter(1);
+        hover.pending = Some(());
+        assert!(hover.press(1));
+        assert!(!hover.press(1));
+    }
+
+    #[test]
+    fn session_reset_cancels_the_task_and_forgets_the_triangle() {
+        let mut hover = Hover::new();
+        hover.enter(0);
+        hover.aim.start((10., 20.));
+        let token = std::rc::Rc::new(());
+        hover.pending = Some(token.clone());
+        hover.reset();
+        assert_eq!(std::rc::Rc::strong_count(&token), 1);
+        assert!(!hover.aim.approaches((40., 50.), (100., 0.), (260., 140.)));
     }
 
     #[test]

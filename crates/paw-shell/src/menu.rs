@@ -145,6 +145,7 @@ impl SearchState {
 }
 
 struct Session {
+    hover: aim::Hover<Task<()>>,
     /// Window of each open level; index = level.
     levels: Vec<AnyWindowHandle>,
     search: Option<Rc<SearchState>>,
@@ -181,6 +182,7 @@ impl MenuHandle {
                 return;
             }
             session.closed = true;
+            session.hover.reset();
             session.on_select = None;
             (std::mem::take(&mut session.levels), session.on_close.take())
         };
@@ -321,6 +323,7 @@ pub fn open_searchable(
 ) -> MenuHandle {
     let handle = MenuHandle(Rc::new(RefCell::new(Session {
         levels: Vec::new(),
+        hover: aim::Hover::new(),
         search: search.map(|spec| {
             Rc::new(SearchState {
                 spec,
@@ -538,8 +541,6 @@ struct MenuView {
     selected: Option<usize>,
     /// Row whose submenu is open.
     child: Option<usize>,
-    aim: aim::Aim,
-    pending_hover: Option<Task<()>>,
     focus: FocusHandle,
     /// Alt is held: rows with an alternate show it.
     alt: bool,
@@ -611,8 +612,6 @@ impl MenuView {
             level,
             selected,
             child: None,
-            aim: aim::Aim::default(),
-            pending_hover: None,
             focus,
             alt,
             _activation: activation,
@@ -732,8 +731,11 @@ impl MenuView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Dropping the task cancels the previous row's timeout.
-        self.pending_hover = None;
+        {
+            let mut session = self.session.0.borrow_mut();
+            session.hover.enter(self.level);
+            session.hover.pending = None;
+        }
         let at = window.bounds().origin + event.position;
         let position = (f32::from(at.x), f32::from(at.y));
         if event.pressed_button.is_none()
@@ -741,7 +743,7 @@ impl MenuView {
             && self.child.is_some_and(|owner| owner != index)
             && let Some(child) = self.session.level_window(self.level + 1)
             && let Ok(bounds) = child.update(cx, |_, window, _| window.bounds())
-            && self.aim.approaches(
+            && self.session.0.borrow_mut().hover.aim.approaches(
                 position,
                 (bounds.origin.x.into(), bounds.origin.y.into()),
                 (bounds.right().into(), bounds.bottom().into()),
@@ -750,7 +752,7 @@ impl MenuView {
             // A stop means the user wants this sibling. The parent stops
             // receiving moves when the pointer enters the child window.
             let local = event.position;
-            self.pending_hover = Some(cx.spawn_in(window, async move |this, cx| {
+            let task = cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(HOVER_GRACE).await;
                 let _ = this.update_in(cx, |view, window, cx| {
                     if window.is_window_hovered()
@@ -758,14 +760,15 @@ impl MenuView {
                         && view.session.is_open()
                         && view.session.level_window(view.level + 1) == Some(child)
                     {
-                        view.aim.start(position);
+                        view.session.0.borrow_mut().hover.aim.start(position);
                         view.hover(index, window, cx);
                     }
                 });
-            }));
+            });
+            self.session.0.borrow_mut().hover.pending = Some(task);
             return;
         }
-        self.aim.start(position);
+        self.session.0.borrow_mut().hover.aim.start(position);
         self.hover(index, window, cx);
     }
 
@@ -934,8 +937,7 @@ impl MenuView {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.pending_hover = None;
-        self.aim = aim::Aim::default();
+        self.session.0.borrow_mut().hover.reset();
         if self.search.is_some() {
             let keystroke = &event.keystroke;
             let modifiers = keystroke.modifiers;
@@ -1113,6 +1115,11 @@ fn hold_wash(shown: f32, highlighted: bool, committed: bool, accent: Hsla) -> im
 
 impl Render for MenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // GPUI refreshes the window on WM_MOUSELEAVE without a MouseExitEvent.
+        #[cfg(windows)]
+        if !window.is_window_hovered() {
+            self.session.0.borrow_mut().hover.leave(self.level);
+        }
         self.advance_hold(window, cx);
         let c = colors(crate::theme::appearance(window));
         // Long menus scroll inside a screen-high window.
@@ -1121,6 +1128,10 @@ impl Render for MenuView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .on_scroll(cx.listener(|view, _: &gpui::ScrollEvent, _, _| {
+                // Rows can move under a stationary pointer.
+                view.session.0.borrow_mut().hover.reset();
+            }))
             .px(px(PAD))
             .pb(px(PAD))
             .when(self.search.is_none(), |d| d.pt(px(PAD)))
@@ -1210,8 +1221,8 @@ impl Render for MenuView {
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                        if this.pending_hover.take().is_some() {
-                            this.aim = aim::Aim::default();
+                        let deferred = this.session.0.borrow_mut().hover.press(this.level);
+                        if deferred {
                             this.hover(i, window, cx);
                         }
                         this.press = Some((i, event.position));
@@ -1264,9 +1275,12 @@ impl Render for MenuView {
             .track_focus(&self.focus)
             // The triangle is one-way. Returning from a child should
             // immediately select whichever parent row the pointer enters.
+            .on_mouse_move(cx.listener(|view, _: &gpui::MouseMoveEvent, _, _| {
+                // Include padding and separators, even if the exit was missed.
+                view.session.0.borrow_mut().hover.enter(view.level);
+            }))
             .on_mouse_exit(cx.listener(|view, _: &gpui::MouseExitEvent, _, _| {
-                view.pending_hover = None;
-                view.aim = aim::Aim::default();
+                view.session.0.borrow_mut().hover.leave(view.level);
             }))
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(|view, event: &KeyUpEvent, _, cx| {
