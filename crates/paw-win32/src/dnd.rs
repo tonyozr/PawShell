@@ -38,7 +38,7 @@ type UpdateFn = unsafe extern "system" fn(
     check_stamp: u32,
 ) -> i32;
 
-fn ntdll_fn(name: PCSTR) -> Option<unsafe extern "system" fn()> {
+fn ntdll_fn(name: PCSTR) -> Option<unsafe extern "system" fn() -> isize> {
     unsafe {
         let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
         GetProcAddress(ntdll, name)
