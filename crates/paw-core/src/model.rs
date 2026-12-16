@@ -68,6 +68,9 @@ pub enum ShellEvent {
     /// The desktop wallpaper, colours or the platform's look (light/dark,
     /// accent) changed; re-read them.
     AppearanceChanged,
+    /// System Do Not Disturb (Focus Assist / Quiet Hours, GNOME banners,
+    /// Plasma `Inhibited`, …) flipped; the shell's own switch follows.
+    DoNotDisturbChanged(bool),
     /// A status (tray / notification-area) icon appeared or changed.
     TrayUpserted(TrayIcon),
     TrayRemoved(u64),

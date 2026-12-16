@@ -13,6 +13,8 @@
 //!   font, background): the XDG portal, then the desktop's own store.
 //! - [`controls`]: Control Center's radios, network and media player
 //!   (NetworkManager, rfkill, MPRIS).
+//! - [`dnd`]: Do Not Disturb as the home desktop and our notification
+//!   service expose it (GNOME show-banners, Plasma `Inhibited`, XFCE).
 //! - [`openbox`]: the window manager's theme and title bars, as the home
 //!   desktop has them.
 //! - [`session`]: lock, sign out, restart, shut down (logind).
@@ -23,6 +25,7 @@ pub mod appmenu;
 pub mod apps;
 pub mod audio;
 pub mod controls;
+pub mod dnd;
 pub mod home;
 pub mod icons;
 pub mod notify;

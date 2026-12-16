@@ -149,7 +149,9 @@ dragged out of the panel.
 - **Control Center** (`paw-shell/src/control.rs`): radios (Wi-Fi,
   Bluetooth) through `Windows.Devices.Radios`, the network in use through
   `NetworkInformation`, now playing through the system media transport
-  controls (`paw-win32/src/controls.rs`); Do Not Disturb holds back banners.
+  controls (`paw-win32/src/controls.rs`); Do Not Disturb holds back banners
+  and stays in step with Windows Focus Assist / Do Not Disturb through
+  Quiet Hours Settings (`IQuietHoursSettings`, `paw-win32/src/dnd.rs`).
   App icons dragged onto its menu bar icon become tiles of their own (round
   icon, app name, tooltip; a click is the icon's click), listed in
   `menubar.control_center`; how to start each again is kept as `[[tray]]`
@@ -331,11 +333,12 @@ dragged out of the panel.
 - **Notifications**: `org.freedesktop.Notifications` on the session bus,
   when no one else holds the name: summary, body (markup removed), icon
   (`image-data`, `image-path`, `app_icon`, or the `desktop-entry`'s), and a
-  click starts or brings up the `desktop-entry` app. Actions are not
-  offered yet.
+  click starts or brings up the `desktop-entry` app. Exposes `Inhibited`,
+  `Inhibit` / `UnInhibit` for Do Not Disturb. Actions are not offered yet.
 - **Sound**: `pactl` (PulseAudio and PipeWire): volume, mute, output.
 - **Control Center**: Wi-Fi and the network through `nmcli`, Bluetooth
-  through `rfkill`, now playing and its buttons through MPRIS.
+  through `rfkill`, now playing and its buttons through MPRIS; Do Not
+  Disturb follows the home desktop (`paw-freedesktop/src/dnd.rs`).
 - **Power**: a screen locker on `PATH`, else `loginctl lock-session`;
   `loginctl terminate-session`, `systemctl reboot` / `poweroff`.
 - **Settings**: GNOME Settings (told it runs in GNOME, its panels for sound
@@ -463,6 +466,7 @@ differs is where the data comes from and how the shell talks to the system.
 | Menus close on a click into another app | low-level mouse hook while open | XInput 2 raw button events while open |
 | Sound in the menu bar | Core Audio, `IPolicyConfig` | `pactl`; FreeBSD without a PulseAudio server: OSS, `/dev/sndstat` and mixer(8) |
 | Control Center: radios, network, now playing | `Windows.Devices.Radios`, `NetworkInformation`, media transport controls | `nmcli`, `rfkill`, MPRIS; without NetworkManager (FreeBSD): ifconfig(8), wlan(4) interfaces |
+| Control Center: Do Not Disturb | Focus Assist / Quiet Hours (WNF) | Own `Inhibited` when we show notifications; else GNOME `show-banners`, Plasma `Inhibited`, XFCE xfconf |
 | Keyboard layout in the menu bar | `GetKeyboardLayout`, `WM_INPUTLANGCHANGEREQUEST` | XKB group and `_XKB_RULES_NAMES` |
 | Background | `HKCU\Control Panel\Desktop`, `IDesktopWallpaper` | `org.gnome.desktop.background` (JPEG XL and SVG converted) |
 | Light/dark, accent | registry (`Personalize`, `DWM`) | `org.gnome.desktop.interface` |
