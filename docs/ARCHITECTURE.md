@@ -359,8 +359,12 @@ through `DISPLAY`. What sets it apart: its windows are the platform's own.
   lists), each with an X id of its own (stable while the window lives).
   Properties are made on request: `WM_NAME`, `_NET_WM_NAME`, `WM_CLASS`
   (program name), `_NET_WM_PID`, `_NET_WM_STATE` (`_HIDDEN` when
-  minimized); on the root `_NET_CLIENT_LIST(_STACKING)`, `_NET_ACTIVE_WINDOW`,
+  minimized), `WM_HINTS` (input off for a window that never takes the
+  focus, `WS_EX_NOACTIVATE`: the on-screen keyboard); on the root `_NET_CLIENT_LIST(_STACKING)`, `_NET_ACTIVE_WINDOW`,
   `_NET_SUPPORTED`.
+  X clients' own top-levels are in the same lists, by their own ids (the
+  shell's windows are not), `_HIDDEN` when minimized. `WM_CHANGE_STATE`
+  to the root minimizes either kind, `MapWindow` brings it back.
 - **Requests that act on them.** `ConfigureWindow` moves and resizes (the
   visible frame, without Windows' invisible borders) and raises,
   `MapWindow`/`UnmapWindow` restore and minimize (never hide),

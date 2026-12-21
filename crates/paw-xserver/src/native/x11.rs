@@ -31,7 +31,7 @@ x11rb::atom_manager! {
         _NET_WM_DESKTOP, _NET_WM_ICON, _NET_WM_ICON_GEOMETRY, _NET_WM_NAME, _NET_WM_PID, _NET_WM_STATE,
         _NET_WM_STATE_HIDDEN, _NET_WM_STATE_SKIP_TASKBAR, _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_DIALOG, _NET_WM_WINDOW_TYPE_NORMAL,
-        WM_CHANGE_STATE, WM_STATE,
+        WM_CHANGE_STATE, WM_PROTOCOLS, WM_STATE, WM_TAKE_FOCUS,
     }
 }
 
@@ -218,6 +218,8 @@ impl X11Display {
                         a._NET_WM_NAME,
                         AtomEnum::WM_NAME.into(),
                         AtomEnum::WM_CLASS.into(),
+                        AtomEnum::WM_HINTS.into(),
+                        a.WM_PROTOCOLS,
                     ]
                     .map(get),
                 ))
@@ -229,8 +231,18 @@ impl X11Display {
         let mut windows = Vec::new();
         for (id, geometry, corner, properties) in asked {
             // Every reply is taken, also of a window that is gone.
-            let [kind, state, wm_state, on, pid, name, old_name, class] =
-                properties.map(|c| c.and_then(|c| c.reply().ok()));
+            let [
+                kind,
+                state,
+                wm_state,
+                on,
+                pid,
+                name,
+                old_name,
+                class,
+                hints,
+                protocols,
+            ] = properties.map(|c| c.and_then(|c| c.reply().ok()));
             let (Ok(geometry), Ok(corner)) = (geometry.reply(), corner.reply()) else {
                 continue;
             };
@@ -263,6 +275,10 @@ impl X11Display {
                 .filter(|s| !s.is_empty())
                 .last()
                 .map_or(String::new(), |s| String::from_utf8_lossy(s).into_owned());
+            // ICCCM's "No Input": says so in WM_HINTS (flags, then input),
+            // and does not take the focus by itself either.
+            let no_input = matches!(list(&hints)[..], [flags, 0, ..] if flags & 1 != 0)
+                && !list(&protocols).contains(&a.WM_TAKE_FOCUS);
             windows.push(NativeWindow {
                 id: id as u64,
                 title,
@@ -276,6 +292,8 @@ impl X11Display {
                 },
                 minimized: states.contains(&a._NET_WM_STATE_HIDDEN)
                     || first(&wm_state) == Some(ICONIC),
+                takes_focus: !no_input,
+                own: false,
             });
         }
         windows

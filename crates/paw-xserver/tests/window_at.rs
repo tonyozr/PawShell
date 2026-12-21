@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex};
 
 use paw_xserver::native::{Action, Native, NativeWindow, Rect};
 use x11rb::connection::Connection;
+use x11rb::properties::WmHints;
 use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    ClipOrdering, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, Rectangle, WindowClass,
+    AtomEnum, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, Rectangle,
+    WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 
@@ -59,6 +61,8 @@ fn native(id: u64, x: i32, y: i32, w: u32, h: u32) -> NativeWindow {
             h,
         },
         minimized: false,
+        takes_focus: true,
+        own: false,
     }
 }
 
@@ -81,6 +85,34 @@ fn window(conn: &RustConnection, root: u32, x: i16, y: i16, popup: bool) -> u32 
     .unwrap();
     conn.map_window(id).unwrap().check().unwrap();
     id
+}
+
+#[test]
+fn a_window_that_takes_no_focus_says_so() {
+    let keyboard = NativeWindow {
+        takes_focus: false,
+        ..native(2, 0, 0, 100, 100)
+    };
+    let desktop = Arc::new(Desktop {
+        pointer: Mutex::new((0, 0)),
+        windows: Mutex::new(vec![native(1, 200, 200, 300, 300), keyboard]),
+    });
+    let server = paw_xserver::start(desktop).expect("server");
+    let (conn, screen) = RustConnection::connect(Some(&server.env)).expect("connect");
+    let root = conn.setup().roots[screen].root;
+    let list = conn.intern_atom(false, b"_NET_CLIENT_LIST").unwrap();
+    let list = list.reply().unwrap().atom;
+    let listed = conn.get_property(false, root, list, AtomEnum::WINDOW, 0, 9);
+    let listed = listed.unwrap().reply().unwrap();
+    let input: Vec<_> = listed
+        .value32()
+        .expect("windows")
+        .map(|w| {
+            let hints = WmHints::get(&conn, w).unwrap().reply().unwrap();
+            hints.expect("WM_HINTS").input
+        })
+        .collect();
+    assert_eq!(input, [Some(true), Some(false)]);
 }
 
 #[test]

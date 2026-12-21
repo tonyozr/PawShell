@@ -40,6 +40,13 @@ pub struct NativeWindow {
     pub rect: Rect,
     /// Minimized: unmapped for X.
     pub minimized: bool,
+    /// Takes the keyboard focus. An on-screen keyboard does not: it types
+    /// into the window that has it. X clients see that in WM_HINTS, and
+    /// tools that switch between windows leave such ones alone.
+    pub takes_focus: bool,
+    /// Of our process: an X client's (the server knows its handle), or
+    /// one of the shell's, which X clients are not shown.
+    pub own: bool,
 }
 
 /// What X requests do to a native window.

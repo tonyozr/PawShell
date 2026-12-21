@@ -195,10 +195,6 @@ fn describe(window: HWND) -> Option<NativeWindow> {
     };
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
-    // Our own windows (those of X clients among them) are not native ones.
-    if pid == std::process::id() {
-        return None;
-    }
     Some(NativeWindow {
         id: id_of(window),
         title: title(window),
@@ -206,6 +202,9 @@ fn describe(window: HWND) -> Option<NativeWindow> {
         pid,
         rect,
         minimized,
+        takes_focus: unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32 & WS_EX_NOACTIVATE.0
+            == 0,
+        own: pid == std::process::id(),
     })
 }
 

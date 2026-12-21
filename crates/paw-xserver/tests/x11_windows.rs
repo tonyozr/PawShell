@@ -99,6 +99,8 @@ fn a_displays_windows_are_listed_and_managed() {
             h: 100,
         },
         minimized,
+        takes_focus: true,
+        own: false,
     };
     let display = Arc::new(Display {
         windows: Mutex::new(vec![

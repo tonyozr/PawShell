@@ -121,6 +121,7 @@ const ATOM_ATOM: u32 = 4;
 const ATOM_CARDINAL: u32 = 6;
 const ATOM_STRING: u32 = 31;
 const ATOM_WINDOW: u32 = 33;
+const ATOM_WM_HINTS: u32 = 35;
 
 // Event masks.
 const KEY_PRESS_MASK: u32 = 0x1;
@@ -620,6 +621,16 @@ impl State {
         self.native_to_x.insert(native, id);
         self.x_to_native.insert(id, native);
         id
+    }
+
+    /// The id of one of the platform's windows: the client's own, where it
+    /// shows a client's top-level. None for the shell's.
+    fn listed_id(&mut self, w: &NativeWindow) -> Option<u32> {
+        let shown = self.handles.iter().find(|&(_, &h)| h == w.id);
+        match shown {
+            Some((&top, _)) => Some(top),
+            None => (!w.own).then(|| self.x_id(w.id)),
+        }
     }
 
     fn toplevel(&self, mut id: u32) -> Option<u32> {
@@ -3035,6 +3046,15 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                     let mut state = shared.state();
                     let w = state.windows.get_mut(&id).expect("checked");
                     if w.mapped == map {
+                        // Minimized, it stays mapped for its client: this
+                        // brings it back.
+                        let handle = state.handles.get(&id).copied().filter(|_| map);
+                        drop(state);
+                        if let Some(handle) = handle
+                            && native.window(handle).is_some_and(|w| w.minimized)
+                        {
+                            native.act(handle, Action::Show);
+                        }
                         return None;
                     }
                     w.mapped = map;
@@ -3274,8 +3294,13 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                 Some(Target::Root) => {
                     let windows = native.windows();
                     let mut state = shared.state();
-                    let mut children: Vec<u32> = windows.iter().map(|w| state.x_id(w.id)).collect();
-                    children.extend(state.children(ROOT));
+                    let clients = state.children(ROOT);
+                    let mut children: Vec<u32> = windows
+                        .iter()
+                        .filter_map(|w| state.listed_id(w))
+                        .filter(|id| !clients.contains(id))
+                        .collect();
+                    children.extend(clients);
                     (0, children)
                 }
                 Some(Target::Native(_)) => (ROOT, Vec::new()),
@@ -3599,6 +3624,9 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                 }
                 return None;
             }
+            if destination == ROOT {
+                iconify(shared, &event);
+            }
             let state = shared.state();
             let mut window = match destination {
                 // PointerWindow, InputFocus: the window under the pointer.
@@ -3854,8 +3882,8 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             let focus = ours.unwrap_or_else(|| {
                 native
                     .focused()
-                    .filter(|id| native.window(*id).is_some())
-                    .map(|id| shared.state().x_id(id))
+                    .and_then(|id| native.window(id))
+                    .and_then(|w| shared.state().listed_id(&w))
                     .unwrap_or(1) // PointerRoot
             });
             let mut b = Out::default();
@@ -4974,6 +5002,42 @@ fn target(shared: &Shared, id: u32) -> Option<Target> {
         .then_some(Target::Client(id))
 }
 
+/// ICCCM's request to minimize a window, sent to the root (XIconifyWindow):
+/// done here, unless a window manager runs on this display.
+fn iconify(shared: &Shared, event: &[u8; 32]) {
+    const CLIENT_MESSAGE: u8 = 33;
+    const ICONIC_STATE: u32 = 3;
+    const SUBSTRUCTURE_REDIRECT: u32 = 1 << 20;
+    let word = |at: usize| u32::from_le_bytes(event[at..at + 4].try_into().expect("4 bytes"));
+    let (id, message, wanted) = (word(4), word(8), word(12));
+    if event[0] & 0x7f != CLIENT_MESSAGE || wanted != ICONIC_STATE {
+        return;
+    }
+    {
+        let state = shared.state();
+        if state.atoms.name(message) != Some("WM_CHANGE_STATE")
+            || state
+                .root_masks
+                .values()
+                .any(|m| m & SUBSTRUCTURE_REDIRECT != 0)
+        {
+            return;
+        }
+    }
+    let handle = match target(shared, id) {
+        Some(Target::Native(w)) => Some(w.id),
+        Some(Target::Client(id)) => {
+            let state = shared.state();
+            let popup = state.windows.get(&id).is_none_or(|w| w.override_redirect);
+            state.handles.get(&id).copied().filter(|_| !popup)
+        }
+        _ => None,
+    };
+    if let Some(handle) = handle {
+        shared.native.act(handle, Action::Minimize);
+    }
+}
+
 /// Where a window's origin is, relative to the root.
 fn origin(shared: &Shared, id: u32) -> Option<(i32, i32)> {
     let screen = shared.native.screen();
@@ -5018,16 +5082,26 @@ fn window_at(shared: &Shared, x: i32, y: i32) -> u32 {
     if let Some(popup) = client(&state, true) {
         return popup;
     }
-    let native = natives
+    let under = natives
         .iter()
         .rev()
-        .find(|w| !w.minimized && w.rect.contains(x, y));
-    if let Some(w) = native {
-        let shown = state.handles.iter().find(|&(_, &h)| h == w.id);
-        return match shown.map(|(&top, _)| top) {
-            Some(top) => top,
-            None => state.x_id(w.id),
+        .filter(|w| !w.minimized && w.rect.contains(x, y));
+    for w in under {
+        let Some(id) = state.listed_id(w) else {
+            continue;
         };
+        // A client's shape has holes.
+        let shaped = [shape::BOUNDING, shape::INPUT]
+            .iter()
+            .any(|&kind| state.regions.contains_key(&(id, kind)));
+        let inside = || {
+            let (ox, oy) = state.root_origin(id)?;
+            let (x, y) = (x - screen.x - ox, y - screen.y - oy);
+            Some(shape::input(&state, id).is_some_and(|r| shape::contains(&r, x, y)))
+        };
+        if !shaped || inside().unwrap_or(true) {
+            return id;
+        }
     }
     client(&state, false).unwrap_or(0)
 }
@@ -5080,6 +5154,7 @@ fn generated_atoms(shared: &Shared, target: &Target) -> Vec<u32> {
             "WM_NAME",
             "_NET_WM_NAME",
             "WM_CLASS",
+            "WM_HINTS",
             "_NET_WM_PID",
             "_NET_WM_STATE",
         ],
@@ -5105,15 +5180,16 @@ fn property_of(shared: &Shared, target: &Target, window: u32, property: u32) -> 
         (Target::Root, "_NET_CLIENT_LIST" | "_NET_CLIENT_LIST_STACKING") => {
             let windows = shared.native.windows();
             let mut state = shared.state();
-            let ids: Vec<u32> = windows.iter().map(|w| state.x_id(w.id)).collect();
+            let ids: Vec<u32> = windows.iter().filter_map(|w| state.listed_id(w)).collect();
             Some((ATOM_WINDOW, 32, atoms(&ids)))
         }
         (Target::Root, "_NET_ACTIVE_WINDOW") => {
             let focused = shared
                 .native
                 .focused()
-                .filter(|id| shared.native.window(*id).is_some());
-            let id = focused.map_or(0, |id| shared.state().x_id(id));
+                .and_then(|id| shared.native.window(id))
+                .and_then(|w| shared.state().listed_id(&w));
+            let id = focused.unwrap_or(0);
             Some((ATOM_WINDOW, 32, atoms(&[id])))
         }
         (Target::Root, "_NET_SUPPORTED") => {
@@ -5177,6 +5253,13 @@ fn property_of(shared: &Shared, target: &Target, window: u32, property: u32) -> 
             class.push(0);
             Some((ATOM_STRING, 8, class))
         }
+        (Target::Native(w), "WM_HINTS") => {
+            // Only InputHint: flags, input, then the seven fields unset.
+            let mut hints = [0; 9];
+            hints[0] = 1;
+            hints[1] = u32::from(w.takes_focus);
+            Some((ATOM_WM_HINTS, 32, atoms(&hints)))
+        }
         (Target::Native(w), "_NET_WM_PID") => Some((ATOM_CARDINAL, 32, atoms(&[w.pid]))),
         (Target::Native(w), "_NET_WM_ICON") => {
             let icon = shared.native.icon(w.id);
@@ -5206,6 +5289,21 @@ fn property_of(shared: &Shared, target: &Target, window: u32, property: u32) -> 
                 }
                 // On every desktop.
                 _ => (ATOM_CARDINAL, 32, atoms(&[u32::MAX])),
+            })
+        }
+        // What the client set, and what a window manager would add.
+        (Target::Client(id), "_NET_WM_STATE") => {
+            let handle = shared.state().handles.get(id).copied();
+            let minimized = handle
+                .and_then(|h| shared.native.window(h))
+                .is_some_and(|w| w.minimized);
+            minimized.then(|| {
+                let mut state = shared.state();
+                let hidden = state.atoms.intern("_NET_WM_STATE_HIDDEN");
+                let set = state.properties.get(&(window, property));
+                let mut list = set.map_or(Vec::new(), |(_, _, data)| data.clone());
+                list.extend(hidden.to_le_bytes());
+                (ATOM_ATOM, 32, list)
             })
         }
         (Target::Native(w), "_NET_WM_STATE") => {
