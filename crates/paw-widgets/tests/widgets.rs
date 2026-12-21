@@ -41,7 +41,8 @@ fn until(what: &str, mut check: impl FnMut() -> bool) {
     }
 }
 
-/// How wide what is drawn is (paths and images).
+/// How wide what is drawn is (paths, images, and where texts begin: on a
+/// Monday the calendar has no shape but the mark in its first column).
 fn extent(server: &Server, icon: u32) -> f32 {
     fn walk(ops: &[Op], hi: &mut f32) {
         for op in ops {
@@ -50,6 +51,7 @@ fn extent(server: &Server, icon: u32) -> f32 {
                     points.iter().for_each(|p| *hi = hi.max(p.0))
                 }
                 Op::Image { x, bitmap, .. } => *hi = hi.max((*x + bitmap.width as i32) as f32),
+                Op::Text { x, .. } => *hi = hi.max(*x as f32),
                 Op::Clipped { ops, .. } => walk(ops, hi),
                 _ => {}
             }

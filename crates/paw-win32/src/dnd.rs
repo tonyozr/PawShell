@@ -198,16 +198,13 @@ pub fn watch(mut changed: impl FnMut(bool) + Send + 'static) {
                 // few seconds in case the stamp is unavailable.
                 let stamp_moved = stamp != last_stamp;
                 last_stamp = stamp;
-                if !stamp_moved && ticks % 4 != 0 {
+                if !stamp_moved && !ticks.is_multiple_of(4) {
                     continue;
                 }
                 let now = read_is_on();
                 if now != last {
                     if let Some(on) = now {
-                        log::info!(
-                            "Windows Do Not Disturb {}",
-                            if on { "on" } else { "off" }
-                        );
+                        log::info!("Windows Do Not Disturb {}", if on { "on" } else { "off" });
                         changed(on);
                     }
                     last = now;
