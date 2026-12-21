@@ -85,16 +85,18 @@ pub(super) fn request(ctx: &mut Ctx, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                 if !state.windows.contains_key(&window) {
                     return ctx.error(BAD_WINDOW, window, PRESENT, minor);
                 }
-                state
-                    .pixmaps
-                    .get(&pixmap)
-                    .map(|p| (p.ops.clone(), p.w as u32, p.h as u32))
+                state.pixmaps.get(&pixmap).map(|p| {
+                    // As CopyArea: without alpha it has every pixel, so the
+                    // frames before it are hidden, and let go.
+                    let background = (!matches!(p.depth, 8 | 32)).then_some(0xff00_0000);
+                    (background, p.ops.clone(), p.w as u32, p.h as u32)
+                })
             };
-            if let Some((ops, w, h)) = source {
+            if let Some((background, ops, w, h)) = source {
                 ctx.draw(
                     window,
                     vec![Op::Copy {
-                        background: None,
+                        background,
                         ops: Arc::clone(&ops),
                         from: (0, 0),
                         to: (x, y),

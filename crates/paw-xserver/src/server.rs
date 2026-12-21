@@ -2709,11 +2709,18 @@ impl Ctx<'_> {
             return false;
         };
         let (ix, iy, iw, _) = image;
-        let fits = |&(x, y, w, h): &(i32, i32, u32, u32)| {
-            x >= 0 && y >= 0 && x as u32 + w <= dw && y as u32 + h <= dh && (w, h) != (dw, dh)
-        };
-        if pieces.is_empty() || !pieces.iter().all(fits) {
-            // Outside, or all of it: an image of its own.
+        // What falls outside is not drawn. Mesa's software GL sends its
+        // frames in strips a little wider than the window: kept as images
+        // of their own, thousands of them piled up.
+        let pieces: Vec<(i32, i32, u32, u32)> = pieces
+            .iter()
+            .filter_map(|&piece| draw::intersect(piece, (0, 0, dw, dh)))
+            .collect();
+        if pieces.is_empty() {
+            return true;
+        }
+        if pieces.iter().any(|&(_, _, w, h)| (w, h) == (dw, dh)) {
+            // All of it: an image of its own.
             return false;
         }
         let canvas = matches!(
@@ -2741,7 +2748,7 @@ impl Ctx<'_> {
         bitmap.id = id;
         let stride = dw as usize * 4;
         let source = iw as usize * 4;
-        for &(x, y, w, h) in pieces {
+        for &(x, y, w, h) in &pieces {
             let row = w as usize * 4;
             for i in 0..h as usize {
                 let from = (y - iy) as usize * source + i * source + (x - ix) as usize * 4;

@@ -371,6 +371,19 @@ fn halvings(bitmap: &Bitmap, at: (f32, f32, f32, f32), scale: f32) -> u32 {
     }
 }
 
+/// Textures no longer shown. `drop_image` walks all of the window's images
+/// for each one it drops: thousands at once would hang the shell. So many
+/// are only let go of: GPUI frees what nobody holds, all in one pass.
+fn let_go(old: HashMap<(u64, u32), Arc<RenderImage>>, window: &mut Window) {
+    const ONE_BY_ONE: usize = 64;
+    if old.len() > ONE_BY_ONE {
+        return;
+    }
+    for (_, image) in old {
+        let _ = window.drop_image(image);
+    }
+}
+
 /// Paints X windows' scenes: keeps the textures of their images from one
 /// frame to the next.
 #[derive(Default)]
@@ -405,13 +418,9 @@ impl Painter {
         for op in layers.iter().flat_map(|l| &l.ops) {
             self.textures(op, factor, &mut now);
         }
-        for (_, old) in std::mem::replace(&mut self.images, now) {
-            let _ = window.drop_image(old);
-        }
+        let_go(std::mem::replace(&mut self.images, now), window);
         if keep >= 1. {
-            for (_, old) in self.muted.drain() {
-                let _ = window.drop_image(old);
-            }
+            let_go(std::mem::take(&mut self.muted), window);
             self.muted_keep = 1.;
             return self
                 .images
@@ -434,9 +443,7 @@ impl Painter {
     /// Pictures at `keep` of their saturation, luminance unchanged, so a
     /// dark pixel stays dark.
     fn rebuild_muted(&mut self, keep: f32, window: &mut Window) {
-        for (_, old) in self.muted.drain() {
-            let _ = window.drop_image(old);
-        }
+        let_go(std::mem::take(&mut self.muted), window);
         self.muted_keep = keep;
         let keys: Vec<_> = self.images.keys().copied().collect();
         for key in keys {
