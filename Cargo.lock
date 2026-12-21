@@ -6704,7 +6704,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 [[package]]
 name = "xstage"
 version = "0.1.0"
-source = "git+https://github.com/tonyozr/XStage?rev=e71479c279ea49b9473057f93fd177765a4ed1bd#e71479c279ea49b9473057f93fd177765a4ed1bd"
+source = "git+https://github.com/tonyozr/XStage?rev=be0f70ab8499ae59eb48cf92a85854b813987f5a#be0f70ab8499ae59eb48cf92a85854b813987f5a"
 dependencies = [
  "ctrlc",
  "windows-sys 0.61.2",
