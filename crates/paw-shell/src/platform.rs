@@ -833,11 +833,9 @@ pub fn next_keyboard_layout() {
 /// Opens the platform's on-screen keyboard.
 pub fn show_virtual_keyboard() {
     #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", "osk.exe"])
-            .spawn();
-    }
+    // Not through `cmd /C start`: its console window came up for a moment,
+    // and stage managers took it for a new app and put the others away.
+    launch("osk.exe", &[]);
     #[cfg(not(windows))]
     {
         const KEYBOARDS: &[&str] = &[
