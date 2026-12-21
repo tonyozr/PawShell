@@ -62,6 +62,10 @@ pub struct SessionConfig {
     /// (on Windows the Startup folder, `Run` keys, Task Manager's switch).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub startup_blocked: Vec<String>,
+    /// Start the programs launched at sign-in with a lowered priority, so
+    /// they do not slow down what the user opens first; they get the normal
+    /// priority back once they stop using the processor.
+    pub startup_low_priority: bool,
 }
 
 impl Default for SessionConfig {
@@ -71,6 +75,7 @@ impl Default for SessionConfig {
             timeout_secs: 3,
             remember_last: true,
             startup_blocked: Vec::new(),
+            startup_low_priority: true,
         }
     }
 }
