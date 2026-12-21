@@ -27,7 +27,7 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
 };
@@ -43,7 +43,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetWindowLongPtrW, SetWindowPos,
     WINDOW_EX_STYLE, WINDOWPLACEMENT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_POPUP, WS_VISIBLE,
+    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, WINDOWPLACEMENT_FLAGS,
+    WPF_RESTORETOMAXIMIZED, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -183,18 +184,57 @@ fn app_name(pid: u32) -> String {
         .to_string()
 }
 
+/// Of each window last seen on the screen: its place to be restored to,
+/// and its visible frame then.
+static SEEN: std::sync::Mutex<std::collections::BTreeMap<isize, (RECT, RECT)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Where a minimized window's visible frame comes back: where it was last
+/// seen if it has not been moved since. Its place to be restored to is the
+/// whole window, with the invisible resize borders, which would be larger
+/// than what then shows.
+fn restored(window: HWND, normal: RECT, flags: WINDOWPLACEMENT_FLAGS) -> RECT {
+    let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(was, visible)) = seen.get(&(window.0 as isize))
+        && (was == normal || flags.contains(WPF_RESTORETOMAXIMIZED))
+    {
+        return visible;
+    }
+    let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32;
+    if style & WS_THICKFRAME.0 == 0 {
+        return normal;
+    }
+    // Windows 10 and later draw no frame left, right and below.
+    let dpi = unsafe { GetDpiForWindow(window) };
+    let metric = |m| unsafe { GetSystemMetricsForDpi(m, dpi) };
+    let border = metric(SM_CXSIZEFRAME) + metric(SM_CXPADDEDBORDER);
+    RECT {
+        left: normal.left + border,
+        right: (normal.right - border).max(normal.left + border),
+        bottom: normal.bottom - border,
+        ..normal
+    }
+}
+
 fn describe(window: HWND) -> Option<NativeWindow> {
     let minimized = unsafe { IsIconic(window) }.as_bool();
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowPlacement(window, &mut placement) }.ok()?;
+    let normal = placement.rcNormalPosition;
     let rect = if minimized {
         // Parked far off screen: the place it comes back to instead.
-        let mut placement = WINDOWPLACEMENT {
-            length: size_of::<WINDOWPLACEMENT>() as u32,
-            ..Default::default()
-        };
-        unsafe { GetWindowPlacement(window, &mut placement) }.ok()?;
-        rect_of(placement.rcNormalPosition)
+        rect_of(restored(window, normal, placement.flags))
     } else {
-        rect_of(bounds(window)?.1)
+        let visible = bounds(window)?.1;
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.insert(window.0 as isize, (normal, visible)).is_none() {
+            // A new one: those closed are forgotten.
+            seen.retain(|&w, _| unsafe { IsWindow(Some(HWND(w as *mut c_void))) }.as_bool());
+        }
+        rect_of(visible)
     };
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
