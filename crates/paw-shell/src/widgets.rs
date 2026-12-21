@@ -1270,10 +1270,15 @@ pub struct WidgetsView {
     windows_shown: bool,
     fade: f32,
     fade_at: Option<Instant>,
+    /// The last window just went: whether it stays gone is seen later.
+    emptied: Option<gpui::Task<()>>,
 }
 
 /// How long widgets take to fade or come back.
 const FADE_TIME: f32 = 0.35;
+/// How long the screen is without windows before widgets come forward. A
+/// stage manager switching scenes minimizes one before it shows the next.
+const EMPTY_GRACE: std::time::Duration = std::time::Duration::from_millis(800);
 
 impl WidgetsView {
     pub fn new(
@@ -1294,9 +1299,22 @@ impl WidgetsView {
         cx.observe(&drags, |_, _, cx| cx.notify()).detach();
         cx.observe(&state, |view, state, cx| {
             let shown = state.read(cx).windows_shown();
-            if shown != view.windows_shown {
-                view.windows_shown = shown;
+            if shown || !view.windows_shown {
+                view.emptied = None;
+            }
+            if shown && !view.windows_shown {
+                view.windows_shown = true;
                 cx.notify();
+            } else if !shown && view.windows_shown && view.emptied.is_none() {
+                view.emptied = Some(cx.spawn(async move |view, cx| {
+                    cx.background_executor().timer(EMPTY_GRACE).await;
+                    let _ = view.update(cx, |view, cx| {
+                        if !view.state.read(cx).windows_shown() {
+                            view.windows_shown = false;
+                            cx.notify();
+                        }
+                    });
+                }));
             }
         })
         .detach();
@@ -1316,6 +1334,7 @@ impl WidgetsView {
             windows_shown,
             fade: if windows_shown { 1. } else { 0. },
             fade_at: None,
+            emptied: None,
         }
     }
 
