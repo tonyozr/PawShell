@@ -714,6 +714,17 @@ impl State {
         }
     }
 
+    /// Whether `name` is among a window's `_NET_WM_WINDOW_TYPE`.
+    fn has_window_type(&self, id: u32, name: &str) -> bool {
+        let find = |name| self.atoms.find(name);
+        let (Some(property), Some(kind)) = (find("_NET_WM_WINDOW_TYPE"), find(name)) else {
+            return false;
+        };
+        self.properties
+            .get(&(id, property))
+            .is_some_and(|(_, _, data)| paw_x11::dockapp::words(data).contains(&kind))
+    }
+
     fn property_text(&self, window: u32, name: &str) -> Option<String> {
         let atom = self.atoms.find(name)?;
         let (_, _, data) = self.properties.get(&(window, atom))?;
@@ -731,18 +742,23 @@ impl State {
         Some((tx + ox, ty + oy))
     }
 
-    /// The topmost mapped override-redirect top-level other than `except`
+    /// The topmost mapped override-redirect top-level accepting input
     /// at a root position, with its origin.
-    fn popup_at(&self, root: (i32, i32), except: u32) -> Option<(u32, i32, i32)> {
+    fn popup_at(&self, root: (i32, i32)) -> Option<(u32, i32, i32)> {
         self.children(ROOT).into_iter().rev().find_map(|id| {
             let w = self.windows.get(&id)?;
-            if id == except || !w.mapped || !w.override_redirect {
+            if !w.mapped || !w.override_redirect || dockapp::is_dockapp_window(self, id) {
                 return None;
             }
             let (x, y) = self.root_origin(id)?;
             let inside =
                 root.0 >= x && root.1 >= y && root.0 < x + w.w as i32 && root.1 < y + w.h as i32;
-            inside.then_some((id, x, y))
+            if !inside {
+                return None;
+            }
+            // A transparent animation overlay can cover every card.
+            let input = shape::input(self, id)?;
+            shape::contains(&input, root.0 - x, root.1 - y).then_some((id, x, y))
         })
     }
 
@@ -1224,12 +1240,15 @@ impl Shared {
                 .windows
                 .get(&top)
                 .filter(|w| w.override_redirect)
-                .map(|w| (w.x as i32, w.y as i32, w.w as u32, w.h as u32))
+                .map(|w| {
+                    let dock = state.has_window_type(top, "_NET_WM_WINDOW_TYPE_DOCK");
+                    (w.x as i32, w.y as i32, w.w as u32, w.h as u32, dock)
+                })
         };
         self.apply_icon(top);
         self.apply_class(top);
         self.apply_shape(top);
-        if let Some((x, y, w, h)) = popup {
+        if let Some((x, y, w, h, dock)) = popup {
             let screen = self.native.screen();
             self.native.own_popup(
                 handle,
@@ -1239,6 +1258,7 @@ impl Shared {
                     w,
                     h,
                 },
+                dock,
             );
         }
     }
@@ -1465,7 +1485,7 @@ impl Shared {
             // release, which X gives the menu that opened meanwhile.
             let path = match input {
                 Pointer::Leave => Vec::new(),
-                _ => match state.popup_at(root, top) {
+                _ => match state.popup_at(root).filter(|&(id, _, _)| id != top) {
                     Some((popup, px, py)) => state.path_at(popup, root.0 - px, root.1 - py),
                     None => state.path_at(top, x, y),
                 },
@@ -3819,7 +3839,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             } else {
                 0
             };
-            let buttons = shared.state().buttons;
+            let buttons = shared.state().buttons | native.buttons();
             let mut b = Out::default();
             b.u32(ROOT)
                 .u32(child)
@@ -5066,12 +5086,12 @@ fn window_at(shared: &Shared, x: i32, y: i32) -> u32 {
     let screen = shared.native.screen();
     let natives = shared.native.windows();
     let mut state = shared.state();
-    let client = |state: &State, popup: bool| {
+    let client = |state: &State| {
         state.children(ROOT).into_iter().rev().find(|&id| {
             let w = &state.windows[&id];
             // Dockapps are shown in the dock, not where they say.
             w.mapped
-                && w.override_redirect == popup
+                && !w.override_redirect
                 && !dockapp::is_dockapp_window(state, id)
                 && state.root_origin(id).is_some_and(|(ox, oy)| {
                     let (x, y) = (x - screen.x - ox, y - screen.y - oy);
@@ -5079,7 +5099,7 @@ fn window_at(shared: &Shared, x: i32, y: i32) -> u32 {
                 })
         })
     };
-    if let Some(popup) = client(&state, true) {
+    if let Some((popup, _, _)) = state.popup_at((x - screen.x, y - screen.y)) {
         return popup;
     }
     let under = natives
@@ -5103,7 +5123,7 @@ fn window_at(shared: &Shared, x: i32, y: i32) -> u32 {
             return id;
         }
     }
-    client(&state, false).unwrap_or(0)
+    client(&state).unwrap_or(0)
 }
 
 /// The native window `window` is, if `property` is its

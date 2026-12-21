@@ -20,6 +20,7 @@ const HOST: u64 = 2;
 /// A platform whose screen does not start at 0, 0, with its windows.
 struct Desktop {
     pointer: Mutex<(i32, i32)>,
+    buttons: Mutex<u16>,
     windows: Mutex<Vec<NativeWindow>>,
 }
 
@@ -40,6 +41,9 @@ impl Native for Desktop {
     }
     fn pointer(&self) -> (i32, i32) {
         *self.pointer.lock().unwrap()
+    }
+    fn buttons(&self) -> u16 {
+        *self.buttons.lock().unwrap()
     }
     fn capture(&self, _window: Option<u64>, _rect: Rect) -> Option<Vec<u8>> {
         None
@@ -95,6 +99,7 @@ fn a_window_that_takes_no_focus_says_so() {
     };
     let desktop = Arc::new(Desktop {
         pointer: Mutex::new((0, 0)),
+        buttons: Mutex::new(0),
         windows: Mutex::new(vec![native(1, 200, 200, 300, 300), keyboard]),
     });
     let server = paw_xserver::start(desktop).expect("server");
@@ -119,6 +124,7 @@ fn a_window_that_takes_no_focus_says_so() {
 fn the_child_under_a_point_may_be_a_clients_window() {
     let desktop = Arc::new(Desktop {
         pointer: Mutex::new((0, 0)),
+        buttons: Mutex::new(0),
         windows: Mutex::new(vec![native(1, 200, 200, 300, 300)]),
     });
     let server = paw_xserver::start(desktop.clone()).expect("server");
@@ -188,4 +194,61 @@ fn the_child_under_a_point_may_be_a_clients_window() {
     conn.destroy_window(plain).unwrap();
     desktop.windows.lock().unwrap().retain(|w| w.id != HOST);
     assert_eq!(at(160, 300), 0, "gone");
+}
+
+#[test]
+fn a_button_held_over_a_platforms_window_is_told() {
+    let desktop = Arc::new(Desktop {
+        pointer: Mutex::new((0, 0)),
+        buttons: Mutex::new(0),
+        windows: Mutex::new(vec![native(1, 200, 200, 300, 300)]),
+    });
+    let server = paw_xserver::start(desktop.clone()).expect("server");
+    let (conn, screen) = RustConnection::connect(Some(&server.env)).expect("connect");
+    let root = conn.setup().roots[screen].root;
+    let held = || u16::from(conn.query_pointer(root).unwrap().reply().unwrap().mask);
+    assert_eq!(held(), 0);
+    *desktop.buttons.lock().unwrap() = 0x100;
+    assert_eq!(held(), 0x100);
+    *desktop.buttons.lock().unwrap() = 0;
+    assert_eq!(held(), 0);
+}
+
+#[test]
+fn a_click_reaches_the_card_through_a_stage_animation() {
+    use paw_xserver::Pointer;
+    use x11rb::protocol::{
+        Event,
+        xproto::{ChangeWindowAttributesAux, EventMask},
+    };
+
+    let server = paw_xserver::start(paw_xserver::native::none()).unwrap();
+    let (conn, screen) = RustConnection::connect(Some(&server.env)).unwrap();
+    let root = conn.setup().roots[screen].root;
+    let card = window(&conn, root, 10, 20, true);
+    let buttons = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE;
+    conn.change_window_attributes(card, &ChangeWindowAttributesAux::new().event_mask(buttons))
+        .unwrap();
+    let overlay = window(&conn, root, 0, 0, true);
+    conn.shape_rectangles(
+        shape::SO::SET,
+        shape::SK::INPUT,
+        ClipOrdering::UNSORTED,
+        overlay,
+        0,
+        0,
+        &[],
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    server.pointer(card, Pointer::Press(1), 30, 40, 0);
+    server.pointer(card, Pointer::Release(1), 30, 40, 0);
+    conn.get_input_focus().unwrap().reply().unwrap();
+    assert!(
+        matches!(conn.poll_for_event().unwrap(), Some(Event::ButtonPress(e)) if e.event == card)
+    );
+    assert!(
+        matches!(conn.poll_for_event().unwrap(), Some(Event::ButtonRelease(e)) if e.event == card)
+    );
 }

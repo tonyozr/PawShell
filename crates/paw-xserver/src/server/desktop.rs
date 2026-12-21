@@ -8,8 +8,6 @@
 //! under the menu bar, in their stacking order. They are drawn whole, as
 //! any window is; nothing is read from what they draw.
 
-use paw_x11::dockapp::words;
-
 use super::{ROOT, State};
 
 /// A mapped or unmapped top-level is of the desktop type.
@@ -24,16 +22,7 @@ pub(super) fn is_desktop(state: &State, id: u32) -> bool {
     {
         return false;
     }
-    let (Some(kind), Some(desktop)) = (
-        state.atoms.find("_NET_WM_WINDOW_TYPE"),
-        state.atoms.find("_NET_WM_WINDOW_TYPE_DESKTOP"),
-    ) else {
-        return false;
-    };
-    state
-        .properties
-        .get(&(id, kind))
-        .is_some_and(|(_, _, data)| words(data).contains(&desktop))
+    state.has_window_type(id, "_NET_WM_WINDOW_TYPE_DESKTOP")
 }
 
 /// The mapped desktop windows, bottom to top.

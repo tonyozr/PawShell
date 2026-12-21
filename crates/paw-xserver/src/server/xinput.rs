@@ -46,6 +46,7 @@ pub(super) fn request(ctx: &mut Ctx, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             let screen = shared.native.screen();
             let (rx, ry) = (px - screen.x, py - screen.y);
             let (ox, oy) = super::origin(shared, window).unwrap_or((0, 0));
+            let held = shared.native.buttons();
             let state = shared.state();
             let reply = wire::XIQueryPointerReply {
                 sequence: 0,
@@ -59,7 +60,7 @@ pub(super) fn request(ctx: &mut Ctx, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                 same_screen: true,
                 mods: mods(state.mods),
                 group: group(state.group),
-                buttons: vec![buttons(state.buttons)],
+                buttons: vec![buttons(state.buttons | held)],
             };
             Some(sized(seq, reply.serialize()))
         }

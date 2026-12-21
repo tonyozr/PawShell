@@ -28,6 +28,9 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyIcon, HICON, ICON_BIG, ICON_SMALL, ICONINFO, SM_CXICON, SM_CXSMICON,
     SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETICON,
@@ -36,10 +39,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetCursorPos,
     GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP,
-    IsIconic, IsWindow, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE,
-    WINDOWPLACEMENT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    IsIconic, IsWindow, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetWindowLongPtrW, SetWindowPos,
+    WINDOW_EX_STYLE, WINDOWPLACEMENT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -356,6 +360,20 @@ impl Native for Win32Windows {
         (p.x, p.y)
     }
 
+    fn buttons(&self) -> u16 {
+        // These tell the physical buttons, X the logical ones.
+        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+        let (first, third) = if swapped {
+            (VK_RBUTTON, VK_LBUTTON)
+        } else {
+            (VK_LBUTTON, VK_RBUTTON)
+        };
+        [(first, 0x100), (VK_MBUTTON, 0x200), (third, 0x400)]
+            .into_iter()
+            .filter(|(key, _)| unsafe { GetAsyncKeyState(key.0.into()) } < 0)
+            .fold(0, |held, (_, mask)| held | mask)
+    }
+
     fn warp_pointer(&self, x: i32, y: i32) {
         let _ = unsafe { SetCursorPos(x, y) };
     }
@@ -440,7 +458,7 @@ impl Native for Win32Windows {
         };
     }
 
-    fn own_popup(&self, handle: u64, rect: Rect) {
+    fn own_popup(&self, handle: u64, rect: Rect, _dock: bool) {
         let window = hwnd(handle);
         unsafe {
             // A plain popup: no frame, so no smallest size either.

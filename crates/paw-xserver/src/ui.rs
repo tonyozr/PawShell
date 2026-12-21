@@ -839,8 +839,19 @@ fn paint_op(
                 // A dot.
                 path.line_to(p(x0 + 0.01, y0));
             }
-            for &(x, y) in rest {
+            // PolyRectangle and closed PolyLine repeat the first point.
+            // Two butt caps would leave a gap at the first corner.
+            let closed = rest.len() >= 2 && rest.last() == points.first();
+            let vertices = if closed {
+                &rest[..rest.len() - 1]
+            } else {
+                rest
+            };
+            for &(x, y) in vertices {
                 path.line_to(p(x, y));
+            }
+            if closed {
+                path.close();
             }
             if let Ok(path) = path.build() {
                 window.paint_path(path, color(*c));

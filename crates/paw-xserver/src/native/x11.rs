@@ -30,7 +30,7 @@ x11rb::atom_manager! {
         _NET_CURRENT_DESKTOP, _NET_MOVERESIZE_WINDOW, _NET_RESTACK_WINDOW,
         _NET_WM_DESKTOP, _NET_WM_ICON, _NET_WM_ICON_GEOMETRY, _NET_WM_NAME, _NET_WM_PID, _NET_WM_STATE,
         _NET_WM_STATE_HIDDEN, _NET_WM_STATE_SKIP_TASKBAR, _NET_WM_WINDOW_TYPE,
-        _NET_WM_WINDOW_TYPE_DIALOG, _NET_WM_WINDOW_TYPE_NORMAL,
+        _NET_WM_WINDOW_TYPE_DIALOG, _NET_WM_WINDOW_TYPE_DOCK, _NET_WM_WINDOW_TYPE_NORMAL,
         WM_CHANGE_STATE, WM_PROTOCOLS, WM_STATE, WM_TAKE_FOCUS,
     }
 }
@@ -442,6 +442,13 @@ impl Native for X11Display {
             .and_then(|c| c.reply().ok())
             .map_or((0, 0), |p| (p.root_x as i32, p.root_y as i32))
     }
+    fn buttons(&self) -> u16 {
+        self.conn
+            .query_pointer(self.root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map_or(0, |p| u16::from(p.mask) & 0x1f00)
+    }
     fn warp_pointer(&self, x: i32, y: i32) {
         let _ = self.conn.warp_pointer(
             x11rb::NONE,
@@ -623,9 +630,20 @@ impl Native for X11Display {
         let _ = self.conn.flush();
     }
 
-    fn own_popup(&self, handle: u64, rect: Rect) {
+    fn own_popup(&self, handle: u64, rect: Rect, dock: bool) {
         // GPUI made it override-redirect (a pop-up): placed by us.
         let window = handle as Window;
+        // GPUI labels popups as notifications. A dock draws its own
+        // shadow, so the compositor must see the client's dock type.
+        if dock {
+            let _ = self.conn.change_property32(
+                PropMode::REPLACE,
+                window,
+                self.atoms._NET_WM_WINDOW_TYPE,
+                AtomEnum::ATOM,
+                &[self.atoms._NET_WM_WINDOW_TYPE_DOCK],
+            );
+        }
         let _ = self.conn.configure_window(
             window,
             &ConfigureWindowAux::new()

@@ -91,6 +91,13 @@ pub trait Native: Send + Sync {
     fn focused(&self) -> Option<u64>;
     /// The pointer, in screen coordinates.
     fn pointer(&self) -> (i32, i32);
+    /// The pointer's buttons held down, as X has them in a state mask
+    /// (0x100 the first), over whichever window they were pressed: a
+    /// window dragged by its title is the window manager's business, and
+    /// this is how clients see it go on and end.
+    fn buttons(&self) -> u16 {
+        0
+    }
     /// Moves the pointer (WarpPointer), in screen coordinates.
     fn warp_pointer(&self, _x: i32, _y: i32) {}
     /// Pixels as BGRX rows (4 bytes a pixel, top to bottom), `rect` of the
@@ -128,7 +135,7 @@ pub trait Native: Send + Sync {
     fn place_own(&self, _handle: u64, _x: i32, _y: i32) {}
     /// Makes one of our windows frameless at exactly this place and size
     /// (thin ones too: menus' edges, highlight frames).
-    fn own_popup(&self, _handle: u64, _rect: Rect) {}
+    fn own_popup(&self, _handle: u64, _rect: Rect, _dock: bool) {}
 
     /// Where one of our windows takes the pointer, from the X client's
     /// SHAPE regions: rectangles of its client area, in X (logical)

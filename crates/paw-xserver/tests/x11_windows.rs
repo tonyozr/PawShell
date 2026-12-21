@@ -252,6 +252,37 @@ fn a_displays_windows_are_listed_and_managed() {
     }
     conn.destroy_window(top).unwrap().check().unwrap();
 
+    // A stage card draws its own shadow. Preserve its dock type on the
+    // host without changing the type of ordinary override-redirect menus.
+    let kind = "_NET_WM_WINDOW_TYPE";
+    let notification = atom(&wm, "_NET_WM_WINDOW_TYPE_NOTIFICATION");
+    for is_dock in [false, true] {
+        let popup = conn.generate_id().unwrap();
+        let aux = CreateWindowAux::new().override_redirect(1);
+        let class = WindowClass::INPUT_OUTPUT;
+        conn.create_window(0, popup, root, 0, 0, 60, 60, 0, class, 0, &aux)
+            .unwrap();
+        if is_dock {
+            let client_dock = atom(&conn, "_NET_WM_WINDOW_TYPE_DOCK");
+            conn.change_property32(
+                PropMode::REPLACE,
+                popup,
+                atom(&conn, kind),
+                AtomEnum::ATOM,
+                &[client_dock],
+            )
+            .unwrap();
+        }
+        conn.map_window(popup).unwrap().check().unwrap();
+        set(on_host[2], kind, AtomEnum::ATOM, notification);
+        server.set_handle(popup, on_host[2] as u64);
+        // Round trip on the backend connection before reading on the WM's.
+        property(&conn, root, "_NET_CLIENT_LIST");
+        let expected = if is_dock { dock } else { notification };
+        assert_eq!(property(&wm, on_host[2], kind).0, [expected]);
+        conn.destroy_window(popup).unwrap().check().unwrap();
+    }
+
     // Managed by the display's window manager, asked as a pager asks.
     let message = |name: &str, data| (theirs, name.to_string(), data);
     conn.unmap_window(notes).unwrap().check().unwrap();
