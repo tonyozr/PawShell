@@ -33,7 +33,7 @@ pub mod win_key;
 mod window_bands;
 
 pub use icon::{file_icon, set_window_icon};
-pub use tracker::{Win32Backend, start};
+pub use tracker::{Win32Backend, present_window, set_minimized, start};
 
 use windows::Win32::Foundation::HWND;
 

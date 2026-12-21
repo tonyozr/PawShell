@@ -37,10 +37,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP,
     IsIconic, IsWindow, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOWPLACEMENT, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE,
+    WINDOWPLACEMENT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -720,16 +719,10 @@ impl Native for Win32Windows {
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                     );
                 }
-                Action::Show => {
-                    if IsIconic(window).as_bool() {
-                        let _ = ShowWindow(window, SW_RESTORE);
-                    }
-                }
-                Action::Minimize => {
-                    let _ = ShowWindow(window, SW_MINIMIZE);
-                }
+                Action::Show => paw_win32::set_minimized(id, false),
+                Action::Minimize => paw_win32::set_minimized(id, true),
                 Action::Focus => {
-                    let _ = SetForegroundWindow(window);
+                    paw_win32::present_window(id);
                 }
             }
         }

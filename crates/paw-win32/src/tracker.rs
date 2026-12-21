@@ -656,14 +656,58 @@ impl WindowBackend for Win32Backend {
     }
 }
 
+/// Apply an X11 map/iconify request. ShowWindow returns the previous
+/// visibility, so check the actual state before trying the system menu.
+pub fn set_minimized(raw: u64, minimized: bool) {
+    let window = hwnd(raw);
+    unsafe {
+        if !IsWindow(Some(window)).as_bool() || IsIconic(window).as_bool() == minimized {
+            return;
+        }
+        let (show, command) = if minimized {
+            (SW_MINIMIZE, SC_MINIMIZE)
+        } else {
+            (SW_RESTORE, SC_RESTORE)
+        };
+        let _ = ShowWindow(window, show);
+        if IsWindow(Some(window)).as_bool() && IsIconic(window).as_bool() != minimized {
+            let _ = PostMessageW(
+                Some(window),
+                WM_SYSCOMMAND,
+                WPARAM(command as usize),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+/// A window may still be mapped behind another stage. Raise it without
+/// changing its geometry or maximized state, even if focus is refused.
+pub fn present_window(raw: u64) -> bool {
+    let window = hwnd(raw);
+    set_minimized(raw, false);
+    unsafe {
+        if !IsWindow(Some(window)).as_bool() {
+            return false;
+        }
+        let _ = SetWindowPos(
+            window,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        );
+        SetForegroundWindow(window).as_bool()
+    }
+}
+
 /// Brings a window to the foreground, working around the foreground lock
 /// that applies while we are not the shell.
 pub(crate) fn activate(window: HWND) {
     unsafe {
-        if IsIconic(window).as_bool() {
-            let _ = ShowWindow(window, SW_RESTORE);
-        }
-        if SetForegroundWindow(window).as_bool() {
+        if present_window(window.0 as u64) || !IsWindow(Some(window)).as_bool() {
             return;
         }
         let foreground = GetForegroundWindow();
