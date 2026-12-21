@@ -252,6 +252,7 @@ pub struct DockView {
     widgets_seen: Option<gpui::Subscription>,
     /// A full-screen app is in front on the dock's screen: it slides away.
     fullscreen: bool,
+    edge_revealed: bool,
     _fullscreen_poll: gpui::Task<()>,
     /// Folders' icons (`None`: loading, or none to be had).
     folder_icons: HashMap<std::path::PathBuf, Option<Arc<RenderImage>>>,
@@ -303,6 +304,7 @@ impl DockView {
             widget_press: None,
             widgets_seen: None,
             fullscreen: false,
+            edge_revealed: false,
             folder_icons: HashMap::new(),
             trash: None,
             _trash_poll: cx.spawn(async move |this, cx| {
@@ -332,10 +334,20 @@ impl DockView {
                 }
             }),
             _fullscreen_poll: cx.spawn(async move |this, cx| {
+                let mut screen = None;
+                let mut checked = Instant::now();
                 loop {
-                    cx.background_executor().timer(FULLSCREEN_POLL).await;
-                    // A few cheap system calls: fine on this thread.
-                    let screen = platform::fullscreen_screen();
+                    let interval = if screen.is_some() {
+                        Duration::from_millis(50)
+                    } else {
+                        FULLSCREEN_POLL
+                    };
+                    cx.background_executor().timer(interval).await;
+                    if screen.is_none() || checked.elapsed() >= FULLSCREEN_POLL {
+                        screen = platform::fullscreen_screen();
+                        checked = Instant::now();
+                    }
+                    let cursor = platform::cursor_position();
                     let alive = this.update(cx, |this, cx| {
                         let covered = match (screen, this.frame) {
                             (Some((x, y, w, h)), Some((fx, fy, fw, fh))) => {
@@ -344,15 +356,22 @@ impl DockView {
                             }
                             _ => false,
                         };
-                        if covered != this.fullscreen {
+                        // Keep the dock open across the bottom margin and
+                        // the space used by magnified icons.
+                        let revealed = covered
+                            && matches!((screen, this.frame, cursor),
+                                (Some((_, sy, _, sh)), Some((fx, fy, fw, _)), Some((x, y)))
+                                if x >= fx && x < fx + fw && y < sy + sh
+                                    && (y >= sy + sh - 3 || (this.edge_revealed && y >= fy)));
+                        if covered != this.fullscreen || revealed != this.edge_revealed {
                             this.fullscreen = covered;
+                            this.edge_revealed = revealed;
                             cx.notify();
                         }
                         // A file dragged over from another program and taken
                         // away again leaves no "mouse left" behind: check.
                         if this.pointer.is_some()
-                            && let (Some((x, y)), Some((fx, fy, fw, fh))) =
-                                (platform::cursor_position(), this.frame)
+                            && let (Some((x, y)), Some((fx, fy, fw, fh))) = (cursor, this.frame)
                             && !(x >= fx && x < fx + fw && y >= fy && y < fy + fh)
                         {
                             this.pointer_left(cx);
@@ -1851,7 +1870,7 @@ impl Render for DockView {
             0.
         };
         self.ui.go("magnify", magnify_target, MAGNIFY);
-        let hide_target = if self.fullscreen && !self.dragged {
+        let hide_target = if self.fullscreen && !self.edge_revealed && !self.dragged {
             1.
         } else {
             0.
