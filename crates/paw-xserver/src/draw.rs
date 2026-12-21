@@ -8,6 +8,8 @@
 
 use std::sync::Arc;
 
+use crate::pixels::{self, Filter, Kind, Paint, Repeat};
+
 /// A colour, 0xAARRGGBB, not premultiplied. Pixels of 24-bit windows are
 /// opaque; 32-bit (ARGB) windows carry their alpha, and what is drawn
 /// blends over what is under it (we composite, as GPUI does, rather than
@@ -205,6 +207,13 @@ pub enum Op {
         y: i32,
         bitmap: Arc<Bitmap>,
     },
+    /// RENDER: a picture laid over what is there at any size (x, y, width,
+    /// height), faded by `opacity`. The host's GPU scales and blends it.
+    Picture {
+        at: (f32, f32, f32, f32),
+        bitmap: Arc<Bitmap>,
+        opacity: f32,
+    },
     /// Drawn through the GC's clip rectangle.
     Clipped {
         clip: (i32, i32, u32, u32),
@@ -223,13 +232,56 @@ pub enum Op {
     Xor(Box<Op>),
 }
 
-/// Ids of images cut from others (apart from the server's own).
+/// Ids of images made from others (apart from the server's own).
 static CROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 62);
+
+/// An id for a bitmap made here.
+pub fn new_id() -> u64 {
+    CROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// An area: x, y, width, height.
 pub type Area = (i32, i32, u32, u32);
 
-fn intersect(a: Area, b: Area) -> Option<Area> {
+/// A picture half as wide and high, each pixel the average of four.
+pub fn halved(bitmap: &Bitmap) -> Bitmap {
+    let (w, h) = (bitmap.width as usize, bitmap.height as usize);
+    let (nw, nh) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
+    let mut bgra = Vec::with_capacity(nw * nh * 4);
+    let row = |y: usize| &bitmap.bgra[y * w * 4..][..w * 4];
+    for y in 0..nh {
+        let (top, low) = (row(y * 2), row((y * 2 + 1).min(h - 1)));
+        for x in 0..nw {
+            let (a, b) = (x * 8, (x * 2 + 1).min(w - 1) * 4);
+            let four = [
+                &top[a..a + 4],
+                &top[b..b + 4],
+                &low[a..a + 4],
+                &low[b..b + 4],
+            ];
+            let alpha: u32 = four.iter().map(|p| p[3] as u32).sum();
+            for i in 0..3 {
+                bgra.push(match alpha {
+                    0 => 0,
+                    1020 => (four.iter().map(|p| p[i] as u32).sum::<u32>().div_ceil(4)) as u8,
+                    _ => {
+                        let sum: u32 = four.iter().map(|p| p[i] as u32 * p[3] as u32).sum();
+                        (sum / alpha) as u8
+                    }
+                });
+            }
+            bgra.push((alpha / 4) as u8);
+        }
+    }
+    Bitmap {
+        id: new_id(),
+        width: nw as u32,
+        height: nh as u32,
+        bgra,
+    }
+}
+
+pub(crate) fn intersect(a: Area, b: Area) -> Option<Area> {
     let (x0, y0) = (a.0.max(b.0), a.1.max(b.1));
     let x1 = (a.0 + a.2 as i32).min(b.0 + b.2 as i32);
     let y1 = (a.1 + a.3 as i32).min(b.1 + b.3 as i32);
@@ -247,6 +299,47 @@ pub fn flatten(ops: &[Op], area: Area) -> Vec<Op> {
     }
     hide_covered(&mut out);
     out
+}
+
+/// Takes away what `ops` show inside `area`: what lies in it is dropped,
+/// what reaches out of it is kept around it.
+pub fn erase(ops: &mut Vec<Op>, area: Area) {
+    if area.2 == 0 || area.3 == 0 {
+        return;
+    }
+    let (ax1, ay1) = ends(area);
+    let mut left = Vec::with_capacity(ops.len());
+    for op in ops.drain(..) {
+        let Some((x0, y0, x1, y1)) = op.bounds() else {
+            left.push(op);
+            continue;
+        };
+        let (top, bottom) = (y0.max(area.1), y1.min(ay1));
+        if x0.max(area.0) >= x1.min(ax1) || top >= bottom {
+            left.push(op);
+            continue;
+        }
+        // Above, below, and beside it.
+        let around = [
+            (x0, y0, x1, top),
+            (x0, bottom, x1, y1),
+            (x0, top, area.0.min(x1), bottom),
+            (ax1.max(x0), top, x1, bottom),
+        ];
+        let inner = match op {
+            Op::Clipped { ops, .. } => ops,
+            op => vec![op],
+        };
+        for (x0, y0, x1, y1) in around {
+            if x1 > x0 && y1 > y0 {
+                left.push(Op::Clipped {
+                    clip: (x0, y0, (x1 - x0) as u32, (y1 - y0) as u32),
+                    ops: inner.clone(),
+                });
+            }
+        }
+    }
+    *ops = left;
 }
 
 /// Drops what something drawn later hides entirely.
@@ -352,7 +445,7 @@ impl Op {
                     x: part.0,
                     y: part.1,
                     bitmap: Arc::new(Bitmap {
-                        id: CROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                        id: new_id(),
                         width: part.2,
                         height: part.3,
                         bgra,
@@ -423,6 +516,15 @@ impl Op {
                 y: y + dy,
                 bitmap: bitmap.clone(),
             },
+            Op::Picture {
+                at,
+                bitmap,
+                opacity,
+            } => Op::Picture {
+                at: (at.0 + dx as f32, at.1 + dy as f32, at.2, at.3),
+                bitmap: bitmap.clone(),
+                opacity: *opacity,
+            },
             Op::Clipped { clip, ops } => Op::Clipped {
                 clip: (clip.0 + dx, clip.1 + dy, clip.2, clip.3),
                 ops: ops.iter().map(|o| o.shifted(dx, dy)).collect(),
@@ -452,6 +554,18 @@ impl Op {
                 ops[0].opaque_area().and_then(|a| intersect(a, *clip))
             }
             op => op.opaque_area(),
+        }
+    }
+
+    /// Where a copy puts its source's pixels in place of what was there,
+    /// see-through ones as well.
+    pub fn replaced_area(&self) -> Option<Area> {
+        match self {
+            Op::Copy { to, size, .. } => Some((to.0, to.1, size.0, size.1)),
+            Op::Clipped { clip, ops } if ops.len() == 1 => {
+                ops[0].replaced_area().and_then(|a| intersect(a, *clip))
+            }
+            _ => None,
         }
     }
 
@@ -508,6 +622,7 @@ impl Op {
                 Some((*x - size, *y - size * 2, *x + (len + 2) * size, *y + size))
             }
             Op::Image { x, y, bitmap } => rect(*x, *y, bitmap.width, bitmap.height),
+            Op::Picture { at, .. } => of_points(&[(at.0, at.1), (at.0 + at.2, at.1 + at.3)], 0.),
             Op::Clipped { clip, .. } => rect(clip.0, clip.1, clip.2, clip.3),
             Op::Copy { to, size, .. } => rect(to.0, to.1, size.0, size.1),
             Op::Xor(op) => op.bounds(),
@@ -643,8 +758,8 @@ pub(crate) fn arc_points(
         .collect()
 }
 
-/// What `ops` shows, as straight BGRA. Fills, polygons and images; text
-/// and strokes are left out (a tray icon is shapes).
+/// What `ops` shows, as straight BGRA. Text is left out: only the host
+/// draws it.
 pub fn raster(width: u32, height: u32, background: Option<Pixel>, ops: &[Op]) -> Vec<u8> {
     let mut buf = vec![0u8; width as usize * height as usize * 4];
     raster_into(
@@ -661,8 +776,7 @@ pub fn raster(width: u32, height: u32, background: Option<Pixel>, ops: &[Op]) ->
 
 /// Lays a window's drawing over `buf` (`width` x `height`, straight
 /// BGRA): the window `size` big, its corner at `offset` in the buffer, and
-/// only what falls inside the buffer. Fills, polygons and images, as
-/// [`raster`].
+/// only what falls inside the buffer. No text, as [`raster`].
 pub fn raster_into(
     buf: &mut [u8],
     width: u32,
@@ -691,6 +805,12 @@ fn paint_flat(buf: &mut [u8], width: u32, clip: Area, ops: &[Op]) {
             Op::Fill { x, y, w, h, color } => fill_rect(buf, width, clip, *x, *y, *w, *h, *color),
             Op::Polygon { points, color } => fill_polygon(buf, width, clip, points, *color),
             Op::Image { x, y, bitmap } => blit(buf, width, clip, *x, *y, bitmap),
+            Op::Stroke { points, pen } => stroke(buf, width, clip, points, pen),
+            Op::Picture {
+                at,
+                bitmap,
+                opacity,
+            } => scaled(buf, width, clip, *at, bitmap, *opacity),
             Op::Clipped { clip: own, ops } => {
                 if let Some(inner) = intersect(clip, *own) {
                     paint_flat(buf, width, inner, ops);
@@ -782,6 +902,109 @@ fn fill_polygon(buf: &mut [u8], width: u32, clip: Area, points: &[(f32, f32)], c
     }
 }
 
+/// A picture at any size, smoothly.
+fn scaled(
+    buf: &mut [u8],
+    width: u32,
+    clip: Area,
+    at: (f32, f32, f32, f32),
+    bitmap: &Arc<Bitmap>,
+    opacity: f32,
+) {
+    let (x, y, w, h) = at;
+    let (bw, bh) = (bitmap.width as f32, bitmap.height as f32);
+    if w <= 0. || h <= 0. {
+        return;
+    }
+    if opacity >= 1. && (w, h) == (bw, bh) && x.fract() == 0. && y.fract() == 0. {
+        return blit(buf, width, clip, x as i32, y as i32, bitmap);
+    }
+    let (kx, ky) = (bw / w, bh / h);
+    let paint = Paint::Picture {
+        bitmap: bitmap.clone(),
+        kind: Kind::Argb,
+        repeat: Repeat::Pad,
+        filter: Filter::Smooth,
+        matrix: [kx, 0., -x * kx, 0., ky, -y * ky, 0., 0., 1.],
+    }
+    .prepared();
+    let (x0, y0) = (x.round() as i32, y.round() as i32);
+    let (x1, y1) = ((x + w).round() as i32, (y + h).round() as i32);
+    let whole = (x0, y0, (x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32);
+    let Some(area) = intersect(clip, whole) else {
+        return;
+    };
+    let (ex, ey) = ends(area);
+    for row in area.1..ey {
+        for col in area.0..ex {
+            let c = paint.at(col as f32 + 0.5, row as f32 + 0.5);
+            let px = pixels::store(c.map(|v| v * opacity), Kind::Argb);
+            let i = (row as usize * width as usize + col as usize) * 4;
+            blend(&mut buf[i..i + 4], u32::from_le_bytes(px));
+        }
+    }
+}
+
+/// A line drawn with a pen (its dashes and mitres left out).
+fn stroke(buf: &mut [u8], width: u32, clip: Area, points: &[(f32, f32)], pen: &Pen) {
+    let half = pen.width / 2.;
+    let line = Op::Stroke {
+        points: points.to_vec(),
+        pen: pen.clone(),
+    };
+    let Some(area) = line
+        .bounds()
+        .and_then(|(x0, y0, x1, y1)| intersect(clip, (x0, y0, (x1 - x0) as u32, (y1 - y0) as u32)))
+    else {
+        return;
+    };
+    // Where its parts meet it is no darker.
+    let mut mask = vec![0f32; area.2 as usize * area.3 as usize];
+    let mut add = |shape: &[(f32, f32)]| {
+        pixels::cover(shape, area, |i, c| mask[i] = mask[i].max(c));
+    };
+    for pair in points.windows(2) {
+        let ((x0, y0), (x1, y1)) = (pair[0], pair[1]);
+        let len = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+        if len == 0. {
+            continue;
+        }
+        let (dx, dy) = ((x1 - x0) / len * half, (y1 - y0) / len * half);
+        // Square ends, and square corners unless they are round.
+        let grow = if pen.cap == 2 || pen.join != 1 {
+            1.
+        } else {
+            0.
+        };
+        let (gx, gy) = (dx * grow, dy * grow);
+        add(&[
+            (x0 - gx - dy, y0 - gy + dx),
+            (x1 + gx - dy, y1 + gy + dx),
+            (x1 + gx + dy, y1 + gy - dx),
+            (x0 - gx + dy, y0 - gy - dx),
+        ]);
+    }
+    if pen.join == 1 && pen.width > 1. {
+        for &(x, y) in points {
+            add(&arc_points(
+                x - half,
+                y - half,
+                pen.width,
+                pen.width,
+                0,
+                360 * 64,
+            ));
+        }
+    }
+    let alpha = (pen.color >> 24) as f32;
+    for (i, c) in mask.iter().enumerate().filter(|(_, c)| **c > 0.) {
+        let (col, row) = (i % area.2 as usize, i / area.2 as usize);
+        let at = ((area.1 as usize + row) * width as usize + area.0 as usize + col) * 4;
+        let color = ((alpha * c).round() as u32) << 24 | (pen.color & 0x00ff_ffff);
+        blend(&mut buf[at..at + 4], color);
+    }
+}
+
 fn blit(buf: &mut [u8], width: u32, clip: Area, x: i32, y: i32, bitmap: &Bitmap) {
     let (cx1, cy1) = ends(clip);
     for row in 0..bitmap.height {
@@ -852,6 +1075,30 @@ mod tests {
         };
         raster_into(&mut buf, 4, 2, (-2, -3), (10, 10), None, &[fill]);
         assert!(buf.chunks(4).all(|px| px == [255, 0, 0, 128]));
+    }
+
+    #[test]
+    fn erasing_keeps_what_is_around() {
+        let fill = |x, y, w, h| Op::Fill {
+            x,
+            y,
+            w,
+            h,
+            color: 0xffff_ffff,
+        };
+        let mut ops = vec![fill(0, 0, 6, 6), fill(3, 3, 1, 1), fill(5, 5, 1, 1)];
+        erase(&mut ops, (2, 2, 3, 3));
+        let buf = raster(6, 6, None, &ops);
+        for (i, px) in buf.chunks(4).enumerate() {
+            let inside = (2..5).contains(&(i % 6)) && (2..5).contains(&(i / 6));
+            assert_eq!(px[3], if inside { 0 } else { 255 }, "pixel {i}");
+        }
+        // The one inside is gone, the one outside whole.
+        assert_eq!(ops.len(), 5);
+        assert_eq!(ops[4], fill(5, 5, 1, 1));
+        let before = ops.clone();
+        erase(&mut ops, (2, 2, 3, 3));
+        assert_eq!(ops, before);
     }
 
     #[test]

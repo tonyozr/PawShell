@@ -15,15 +15,15 @@ use std::sync::Arc;
 
 use gpui::{
     App, AppContext as _, Bounds, ContentMask, Context, Corners, CursorStyle, FocusHandle, Font,
-    FontStyle, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent,
-    LineCap, LineJoin, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement as _, PathBuilder, PathStyle, Pixels, Point, Render, RenderImage, ScrollEvent,
-    StatefulInteractiveElement as _, StrokeOptions, Styled as _, TextAlign, TextRun, TextSystem,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions, canvas, div, point, px, rgba, size,
+    FontStyle, FontWeight, Hsla, InteractiveElement as _, Interactivity, IntoElement, KeyDownEvent,
+    KeyUpEvent, LineCap, LineJoin, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, PathBuilder, PathStyle, Pixels, Point, Render, RenderImage,
+    ScrollEvent, StatefulInteractiveElement as _, StrokeOptions, Styled as _, TextAlign, TextRun,
+    TextSystem, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, canvas, div, point, px, rgba, size,
 };
 
-use crate::draw::{Family, FontMetrics, FontSpec, Fonts, Op, Pen};
+use crate::draw::{Bitmap, Family, FontMetrics, FontSpec, Fonts, Op, Pen, halved};
 use crate::{CursorShape, HostEvent, Layer, ModState, Pointer, Server};
 
 /// What happens to the dockapps the server shows: the host shows them as
@@ -149,6 +149,7 @@ fn dockapp_event(
             Some(DockAppEvent::Gone(icon))
         }
         HostEvent::Mapped(_) | HostEvent::Title(_) | HostEvent::Focus(_) => None,
+        HostEvent::Frame(_) => None,
         HostEvent::Tray(_) | HostEvent::Desktop(_) => None,
     }
 }
@@ -182,6 +183,22 @@ fn handle(
                 view.size = (top.width, top.height);
                 window.resize(size(px(top.width as f32), px(top.height as f32)));
             });
+        }
+        HostEvent::Frame(id) => {
+            let server = server.clone();
+            if let Some(handle) = windows.borrow().get(&id) {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.on_next_frame(move |_, _| server.frame(id));
+                });
+                return;
+            }
+            // Shown within another window (a widget): about as often.
+            cx.spawn(async move |cx| {
+                let wait = std::time::Duration::from_millis(16);
+                cx.background_executor().timer(wait).await;
+                server.frame(id);
+            })
+            .detach();
         }
         HostEvent::Focus(id) => {
             if let Some(handle) = windows.borrow().get(&id) {
@@ -241,6 +258,9 @@ fn open(
         } else {
             WindowBackgroundAppearance::Opaque
         },
+        // The client says how often it draws. Popups never are active, and
+        // an animation in one would run at 30 frames a second.
+        inactive_frame_interval: None,
         ..Default::default()
     };
     let server = server.clone();
@@ -326,14 +346,36 @@ fn at(position: Point<Pixels>) -> (i32, i32) {
     )
 }
 
-/// Textures of the images an X window shows, by bitmap id.
-pub type Images = HashMap<u64, Arc<RenderImage>>;
+/// Textures of the images an X window shows, by bitmap id and how many
+/// times the picture was halved.
+pub type Images = HashMap<(u64, u32), Arc<RenderImage>>;
+
+/// In a texture's key: a picture halved, not enlarged (0 to 8 times).
+const HALVED: u32 = 0x100;
+
+/// The key in `Images` of a texture's.
+fn shown_as((id, size): (u64, u32)) -> (u64, u32) {
+    (id, size.saturating_sub(HALVED))
+}
+
+/// How many times to halve a picture before the GPU scales it to `at`: it
+/// reads four of its pixels for each one, so a picture shrunk to less than
+/// half would show only some of them.
+fn halvings(bitmap: &Bitmap, at: (f32, f32, f32, f32), scale: f32) -> u32 {
+    let shrunk = (bitmap.width as f32 / (at.2 * scale)).min(bitmap.height as f32 / (at.3 * scale));
+    // A little less than half is not worth a blurred picture.
+    if shrunk.is_finite() {
+        (shrunk * 1.05).log2().floor().clamp(0., 12.) as u32
+    } else {
+        0
+    }
+}
 
 /// Paints X windows' scenes: keeps the textures of their images from one
 /// frame to the next.
 #[derive(Default)]
 pub struct Painter {
-    /// By bitmap id, at a whole enlargement.
+    /// By bitmap id, at a whole enlargement, or `HALVED` some times.
     images: HashMap<(u64, u32), Arc<RenderImage>>,
     /// The same pictures with less saturation, at `muted_keep`.
     muted: HashMap<(u64, u32), Arc<RenderImage>>,
@@ -374,7 +416,7 @@ impl Painter {
             return self
                 .images
                 .iter()
-                .map(|(&(id, _), t)| (id, t.clone()))
+                .map(|(&key, t)| (shown_as(key), t.clone()))
                 .collect();
         }
         let ready = self.muted_keep == keep
@@ -385,7 +427,7 @@ impl Painter {
         }
         self.muted
             .iter()
-            .map(|(&(id, _), t)| (id, t.clone()))
+            .map(|(&key, t)| (shown_as(key), t.clone()))
             .collect()
     }
 
@@ -427,6 +469,25 @@ impl Painter {
                     };
                     // GPUI takes BGRA in an RgbaImage.
                     image::RgbaImage::from_raw(w, h, bgra)
+                        .map(|b| Arc::new(RenderImage::new(vec![image::Frame::new(b)])))
+                });
+                if let Some(texture) = texture {
+                    now.insert(key, texture);
+                }
+            }
+            Op::Picture { at, bitmap, .. } => {
+                let level = halvings(bitmap, *at, factor as f32);
+                let key = (bitmap.id, HALVED + level);
+                if now.contains_key(&key) {
+                    return;
+                }
+                let texture = self.images.remove(&key).or_else(|| {
+                    let mut halves = bitmap.clone();
+                    for _ in 0..level {
+                        halves = Arc::new(halved(&halves));
+                    }
+                    let (w, h) = (halves.width, halves.height);
+                    image::RgbaImage::from_raw(w, h, halves.bgra.clone())
                         .map(|b| Arc::new(RenderImage::new(vec![image::Frame::new(b)])))
                 });
                 if let Some(texture) = texture {
@@ -828,20 +889,30 @@ fn paint_op(
             let _ = line.paint(top, ascent + descent, TextAlign::Left, None, window, cx);
         }
         Op::Image { x, y, bitmap } => {
-            if let Some(texture) = images.get(&bitmap.id) {
+            if let Some(texture) = images.get(&(bitmap.id, 0)) {
                 let b = rect(*x, *y, bitmap.width, bitmap.height);
                 let _ = window.paint_image(b, b, Corners::default(), texture.clone(), 0, false);
-                // Pictures are pixels, so a veil does what `color` does for
-                // the rest: black darkens, grey washes out.
-                let fade = FADE.get();
-                if fade > 0. {
-                    let veil = if DARKEN.get() {
-                        gpui::hsla(0., 0., 0., FADE_AMOUNT * fade)
-                    } else {
-                        gpui::hsla(0., 0., 0.5, 0.55 * fade)
-                    };
-                    window.paint_quad(gpui::fill(b, veil));
-                }
+                veil(b, window);
+            }
+        }
+        Op::Picture {
+            at,
+            bitmap,
+            opacity,
+        } => {
+            // Prepared for a whole enlargement, painted at any scale: the
+            // nearest halving there is.
+            let wanted = halvings(bitmap, *at, s);
+            let texture = (0..=12u32)
+                .flat_map(|off| [wanted.checked_sub(off), Some(wanted + off)])
+                .flatten()
+                .find_map(|level| images.get(&(bitmap.id, level)));
+            if let Some(texture) = texture {
+                let b = Bounds::new(p(at.0, at.1), size(px(at.2 * s), px(at.3 * s)));
+                with_opacity(*opacity, b, window, cx, |window| {
+                    let _ = window.paint_image(b, b, Corners::default(), texture.clone(), 0, false);
+                });
+                veil(b, window);
             }
         }
         Op::Clipped { clip, ops } => {
@@ -873,6 +944,39 @@ fn paint_op(
             });
         }
         Op::Xor(op) => paint_op(op, origin, s, images, window, cx),
+    }
+}
+
+/// Paints faded: GPUI takes an image's opacity from the element painting
+/// it, so this paints as a container with that opacity would.
+fn with_opacity(
+    opacity: f32,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+    paint: impl FnOnce(&mut Window),
+) {
+    if opacity >= 1. {
+        return paint(window);
+    }
+    let mut container = Interactivity::default();
+    container.base_style.opacity = Some(opacity);
+    container.paint(None, None, bounds, None, window, cx, |_, window, _| {
+        paint(window)
+    });
+}
+
+/// Pictures are pixels, so while painting faded a veil does what `color`
+/// does for the rest: black darkens, grey washes out.
+fn veil(bounds: Bounds<Pixels>, window: &mut Window) {
+    let fade = FADE.get();
+    if fade > 0. {
+        let veil = if DARKEN.get() {
+            gpui::hsla(0., 0., 0., FADE_AMOUNT * fade)
+        } else {
+            gpui::hsla(0., 0., 0.5, 0.55 * fade)
+        };
+        window.paint_quad(gpui::fill(bounds, veil));
     }
 }
 

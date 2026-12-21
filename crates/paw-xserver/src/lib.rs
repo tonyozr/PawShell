@@ -17,6 +17,7 @@ mod auth;
 pub mod draw;
 mod keymap;
 pub mod native;
+mod pixels;
 mod server;
 pub mod ui;
 /// The look told to clients: `paw-x11`'s, shared with PawShell's session.
@@ -66,6 +67,10 @@ impl Server {
     /// What to paint for a top-level, bottom to top.
     pub fn scene(&self, id: u32) -> Vec<Layer> {
         self.shared.scene(id)
+    }
+    /// The host draws the next frame of a top-level (`HostEvent::Frame`).
+    pub fn frame(&self, id: u32) {
+        self.shared.frame(id);
     }
     pub fn moved(&self, id: u32, x: i32, y: i32) {
         self.shared.moved(id, x, y)

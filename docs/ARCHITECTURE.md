@@ -421,7 +421,21 @@ through `DISPLAY`. What sets it apart: its windows are the platform's own.
 - **Pixmaps and CopyArea**: a pixmap is a draw list too (shared with the
   copies taken of it); CopyArea copies the source's list, moved and
   clipped, keeping only what can show (scrolling a window into itself
-  stays short). From the root or a native window it copies their pixels.
+  stays short). Into a 32-bit drawable it replaces what was there,
+  see-through pixels too: the old list is cut away under the copy. From
+  the root or a native window it copies their pixels.
+- **RENDER** (0.11; `PAWX_RENDER=0` leaves it out): plain colours, and pictures only moved, scaled
+  or faded, become GPU primitives, so a client animates a window's picture
+  by sending places, not pixels. Pictures shrunk to less than half are
+  halved first (kept per picture), as the GPU reads four pixels for each.
+  Gradients, masks, glyphs, trapezoids and operators that read what is
+  there are computed (`pixels`) and laid on as a picture. Cursors made with
+  it show as an arrow.
+- **Present**: a pixmap is copied at once; it and NotifyMSC are reported
+  complete with the next frame the host draws of the window, so a client
+  that waits for that draws at the display's rate. A window's MSC counts
+  the frames waited for. Hidden windows are answered every 100 ms.
+  Windows without the focus are not slowed down.
 - **GC**: line width, dashes, caps, joins, arc mode, clip rectangles
   (their bounding box), fonts; function Xor toggles: what is drawn twice
   with it goes away (rubber bands). Tiles, stipples and other functions
@@ -635,7 +649,9 @@ Own X server (started: proof of concept in `paw-xserver`)
       16-bit text, GetImage of X clients' windows, BIG-REQUESTS.
 - [ ] Keymaps of the host's layout; clip masks and stipples; HiDPI (root
       coordinates are screen pixels, X windows are drawn 1 X pixel = 1
-      logical pixel: they agree at 100 %); then MIT-SHM and RENDER.
+      logical pixel: they agree at 100 %); then MIT-SHM.
+- [x] RENDER and Present (tried with GTK 3, Qt 6, Tk and Emacs from WSL 1).
+- [ ] ReparentWindow (Tk shows a second, empty window without it).
 - [ ] Extensions clients expect: BIG-REQUESTS, XC-MISC, RANDR, XFIXES,
       XInput 2, XKB, Composite (to read windows as pixmaps).
 - [ ] Authorization (MIT-MAGIC-COOKIE-1 and `XAUTHORITY`); WSL clients

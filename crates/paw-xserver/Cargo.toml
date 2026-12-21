@@ -21,7 +21,7 @@ paw-core.workspace = true
 paw-x11.workspace = true
 # Wire formats of the extensions modern clients need (XKB, XInput 2, SYNC,
 # Present): replies and events built from these match what clients parse.
-x11rb-protocol = { workspace = true, features = ["xkb", "xinput", "sync", "present", "randr"] }
+x11rb-protocol = { workspace = true, features = ["xkb", "xinput", "sync", "present", "randr", "render"] }
 
 [target.'cfg(windows)'.dependencies]
 paw-win32.workspace = true
@@ -59,4 +59,4 @@ libc.workspace = true
 x11rb = { workspace = true, features = ["shape", "composite"] }
 
 [dev-dependencies]
-x11rb = { workspace = true, features = ["xkb", "xinput", "sync", "present", "dri3", "randr", "cursor", "resource_manager", "glx", "shape"] }
+x11rb = { workspace = true, features = ["xkb", "xinput", "sync", "present", "dri3", "randr", "cursor", "resource_manager", "glx", "shape", "render"] }

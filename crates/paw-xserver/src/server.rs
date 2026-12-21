@@ -13,6 +13,7 @@ mod glx;
 mod grabs;
 mod present;
 mod randr;
+mod render;
 mod shape;
 mod sync;
 mod tray;
@@ -55,6 +56,7 @@ const XGE: u8 = 133;
 const RANDR: u8 = 134;
 const GLX: u8 = 135;
 const SHAPE: u8 = 136;
+const RENDER: u8 = 137;
 /// Their first event codes (XInput 1 has 17 events, SYNC 2, XKB 1,
 /// RandR 2)...
 const XINPUT_EVENT: u8 = 66;
@@ -72,6 +74,8 @@ const XKB_ERROR: u8 = 137;
 const RANDR_ERROR: u8 = 138;
 /// GLX has 14.
 const GLX_ERROR: u8 = 142;
+/// RENDER has 5.
+const RENDER_ERROR: u8 = 156;
 /// Extensions by name: major opcode, first event, first error.
 const EXTENSIONS: &[(&[u8], u8, u8, u8)] = &[
     (b"BIG-REQUESTS", BIG_REQUESTS, 0, 0),
@@ -83,7 +87,16 @@ const EXTENSIONS: &[(&[u8], u8, u8, u8)] = &[
     (b"RANDR", RANDR, RANDR_EVENT, RANDR_ERROR),
     (b"GLX", GLX, GLX_EVENT, GLX_ERROR),
     (b"SHAPE", SHAPE, SHAPE_EVENT, 0),
+    (b"RENDER", RENDER, 0, RENDER_ERROR),
 ];
+
+/// The extensions clients are told of. `PAWX_RENDER=0` leaves
+/// RENDER out.
+fn extensions() -> impl Iterator<Item = &'static (&'static [u8], u8, u8, u8)> {
+    static RENDERS: OnceLock<bool> = OnceLock::new();
+    let renders = *RENDERS.get_or_init(|| std::env::var("PAWX_RENDER").map_or(true, |v| v != "0"));
+    EXTENSIONS.iter().filter(move |e| e.1 != RENDER || renders)
+}
 /// Requests up to 16 MiB with BIG-REQUESTS.
 const BIG_REQUEST_UNITS: u32 = 4 << 20;
 /// Native windows get ids from here on.
@@ -186,6 +199,8 @@ pub enum HostEvent {
     /// menu bar (`Server::desktop_windows`), not as a window of its own.
     /// It goes with `Unmapped` or `Destroyed`.
     Desktop(u32),
+    /// A client waits for its next frame: `Server::frame` when it is drawn.
+    Frame(u32),
 }
 
 /// Pointer shapes: what X cursors (cursor-font glyphs) become.
@@ -289,6 +304,18 @@ struct ClientWindow {
     ops: Vec<Op>,
 }
 
+impl ClientWindow {
+    fn depth(&self) -> u8 {
+        if self.argb { 32 } else { 24 }
+    }
+
+    /// Its background as the host paints it: white when it has none,
+    /// unless it is see-through.
+    fn shown_background(&self) -> Option<Pixel> {
+        self.background.or((!self.argb).then_some(0xffff_ffff))
+    }
+}
+
 /// Off-screen pictures: drawn into like windows, shown by CopyArea. The
 /// list is shared with the copies made of it (and copied when drawn into
 /// after that).
@@ -298,6 +325,47 @@ struct Pixmap {
     h: u16,
     depth: u8,
     ops: Arc<Vec<Op>>,
+    /// All of it as one picture, once something read it so, until it is
+    /// drawn into.
+    flat: Option<Arc<Bitmap>>,
+}
+
+impl Pixmap {
+    /// Its draw list, to draw into.
+    fn list(&mut self) -> &mut Vec<Op> {
+        self.flat = None;
+        Arc::make_mut(&mut self.ops)
+    }
+
+    /// What it shows as one picture: what a PutImage left, if that is all
+    /// there is, so the host keeps its texture.
+    fn flat(&mut self) -> Arc<Bitmap> {
+        if let Some(flat) = &self.flat {
+            return flat.clone();
+        }
+        let (w, h) = (self.w as u32, self.h as u32);
+        let flat = match &self.ops[..] {
+            [Op::Image { x: 0, y: 0, bitmap }]
+                if (bitmap.width, bitmap.height) == (w, h)
+                    && (self.depth != 24
+                        || bitmap.bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 255)) =>
+            {
+                bitmap.clone()
+            }
+            ops => {
+                // Black where nothing was drawn, if it has no alpha.
+                let background = (self.depth == 24).then_some(0xff00_0000);
+                Arc::new(Bitmap {
+                    id: draw::new_id(),
+                    width: w,
+                    height: h,
+                    bgra: draw::raster(w, h, background, ops),
+                })
+            }
+        };
+        self.flat = Some(flat.clone());
+        flat
+    }
 }
 
 /// A graphics context: what primitives take from it.
@@ -410,10 +478,13 @@ fn expand_bits(
 }
 
 /// An X pixel as a colour: opaque for 24-bit drawables; for 32-bit ones
-/// the alpha is the top byte (premultiplied, as compositors read it).
-fn x_color(pixel: u32, argb: bool) -> Pixel {
-    if !argb {
-        return 0xff00_0000 | (pixel & 0x00ff_ffff);
+/// the alpha is the top byte (premultiplied, as compositors read it), and
+/// 8-bit ones have nothing else.
+fn x_color(pixel: u32, depth: u8) -> Pixel {
+    match depth {
+        32 => {}
+        8 => return pixel << 24,
+        _ => return 0xff00_0000 | (pixel & 0x00ff_ffff),
     }
     let a = pixel >> 24;
     if a == 0 {
@@ -423,22 +494,22 @@ fn x_color(pixel: u32, argb: bool) -> Pixel {
     (a << 24) | straight(16) | straight(8) | straight(0)
 }
 
-/// The colours of what is drawn, for a drawable with or without alpha.
-fn set_colors(op: &mut Op, argb: bool) {
+/// The colours of what is drawn, for a drawable of some depth.
+fn set_colors(op: &mut Op, depth: u8) {
     match op {
-        Op::Fill { color, .. } | Op::Polygon { color, .. } => *color = x_color(*color, argb),
-        Op::Stroke { pen, .. } => pen.color = x_color(pen.color, argb),
+        Op::Fill { color, .. } | Op::Polygon { color, .. } => *color = x_color(*color, depth),
+        Op::Stroke { pen, .. } => pen.color = x_color(pen.color, depth),
         Op::Text {
             color, background, ..
         } => {
-            *color = x_color(*color, argb);
+            *color = x_color(*color, depth);
             if let Some((bg, ..)) = background {
-                *bg = x_color(*bg, argb);
+                *bg = x_color(*bg, depth);
             }
         }
-        Op::Clipped { ops, .. } => ops.iter_mut().for_each(|o| set_colors(o, argb)),
-        Op::Xor(op) => set_colors(op, argb),
-        Op::Image { .. } | Op::Copy { .. } => {}
+        Op::Clipped { ops, .. } => ops.iter_mut().for_each(|o| set_colors(o, depth)),
+        Op::Xor(op) => set_colors(op, depth),
+        Op::Image { .. } | Op::Picture { .. } | Op::Copy { .. } => {}
     }
 }
 
@@ -533,6 +604,10 @@ struct State {
     /// SHAPE regions set by clients: by window and kind (bounding, clip,
     /// input). A window without one has the whole of itself.
     regions: HashMap<(u32, u8), Vec<ShapeRect>>,
+    /// Present: the frames waited for.
+    frames: present::Frames,
+    /// RENDER: pictures and glyph sets.
+    render: render::Render,
 }
 
 impl State {
@@ -836,6 +911,7 @@ impl Shared {
     /// clients that follow it from the root with XInput 2 raw motion
     /// (xeyes). Called a few dozen times a second.
     pub(crate) fn poll_pointer(&self) {
+        present::hidden(self);
         let (px, py) = self.native.pointer();
         let mut out = Outbox::new();
         {
@@ -855,6 +931,10 @@ impl Shared {
             }
         }
         self.send(out);
+    }
+
+    pub(crate) fn frame(&self, top: u32) {
+        present::frame(self, top);
     }
 
     fn send(&self, events: Outbox) {
@@ -2266,6 +2346,7 @@ fn disconnect(shared: &Shared, client: u32) {
         state.root_masks.remove(&client);
         state.gcs.retain(|_, gc| gc.owner != client);
         state.pixmaps.retain(|_, p| p.owner != client);
+        render::forget(&mut state, client);
         state.fonts.retain(|_, (owner, ..)| *owner != client);
         let fonts = std::mem::take(&mut state.glyph_cursors);
         state.glyph_cursors = fonts
@@ -2288,6 +2369,7 @@ fn disconnect(shared: &Shared, client: u32) {
             .retain(|icon, leader| tops.contains(icon) && tops.contains(leader));
         gone.extend(tray::take_dead(&mut state));
         shape::forget_dead(&mut state);
+        present::forget_dead(&mut state);
         grabs::forget(&mut state, Some(client));
         state.shapes.retain(|top, _| tops.contains(top));
         state.handles.retain(|top, _| tops.contains(top));
@@ -2361,7 +2443,7 @@ fn setup(
         .u16(vendor.len() as u16)
         .u16(u16::MAX) // maximum request length (units)
         .u8(1) // screens
-        .u8(3) // pixmap formats
+        .u8(4) // pixmap formats
         .u8(0) // image byte order: LSB first
         .u8(0) // bitmap bit order
         .u8(32) // scanline unit
@@ -2371,7 +2453,7 @@ fn setup(
         .zeros(4)
         .bytes(vendor)
         .pad();
-    for (depth, bpp) in [(1u8, 1u8), (24, 32), (32, 32)] {
+    for (depth, bpp) in [(1u8, 1u8), (8, 8), (24, 32), (32, 32)] {
         s.u8(depth).u8(bpp).u8(32).zeros(5);
     }
     // The screen: true colour, 24 bits in 32-bit pixels (BGRX in memory).
@@ -2390,7 +2472,7 @@ fn setup(
         .u8(0) // backing stores: never
         .u8(0) // save unders
         .u8(24)
-        .u8(3); // depths
+        .u8(4); // depths
     let true_color = |s: &mut Out, visual: u32| {
         s.u32(visual)
             .u8(4) // TrueColor
@@ -2404,6 +2486,7 @@ fn setup(
     s.u8(24).u8(0).u16(1).zeros(4);
     true_color(&mut s, VISUAL);
     s.u8(1).u8(0).u16(0).zeros(4);
+    s.u8(8).u8(0).u16(0).zeros(4);
     // ARGB (premultiplied): see-through windows, as with a compositor.
     s.u8(32).u8(0).u16(1).zeros(4);
     true_color(&mut s, VISUAL32);
@@ -2504,32 +2587,47 @@ impl Ctx<'_> {
     /// list afresh.
     /// (Colours already converted.)
     fn draw(&mut self, drawable: u32, ops: Vec<Op>) {
-        self.draw_with(drawable, ops, false, false);
+        self.draw_with(drawable, &[], ops, false, false);
+    }
+
+    /// The same, `areas` of the drawable made see-through first.
+    fn draw_over(&mut self, drawable: u32, areas: &[draw::Area], ops: Vec<Op>) {
+        self.draw_with(drawable, areas, ops, false, false);
     }
 
     /// Primitives drawn with a GC: through its clip, with its function.
     fn draw_gc(&mut self, drawable: u32, gc: &Gc, ops: Vec<Op>) {
-        self.draw_with(drawable, gc.clipped(ops), gc.function == 6, true);
+        self.draw_with(drawable, &[], gc.clipped(ops), gc.function == 6, true);
     }
 
-    fn draw_with(&mut self, drawable: u32, ops: Vec<Op>, xor: bool, convert: bool) {
-        if ops.is_empty() {
+    fn draw_with(
+        &mut self,
+        drawable: u32,
+        erase: &[draw::Area],
+        ops: Vec<Op>,
+        xor: bool,
+        convert: bool,
+    ) {
+        if ops.is_empty() && erase.is_empty() {
             return;
         }
         let mut state = self.shared.state();
-        let (list, w, h, argb): (&mut Vec<Op>, i32, i32, bool) =
+        let (list, w, h, depth): (&mut Vec<Op>, i32, i32, u8) =
             if let Some(win) = state.windows.get_mut(&drawable) {
-                let (w, h, argb) = (win.w as i32, win.h as i32, win.argb);
-                (&mut win.ops, w, h, argb)
+                let (w, h, depth) = (win.w as i32, win.h as i32, win.depth());
+                (&mut win.ops, w, h, depth)
             } else if let Some(pixmap) = state.pixmaps.get_mut(&drawable) {
-                let (w, h, argb) = (pixmap.w as i32, pixmap.h as i32, pixmap.depth == 32);
-                (Arc::make_mut(&mut pixmap.ops), w, h, argb)
+                let (w, h, depth) = (pixmap.w as i32, pixmap.h as i32, pixmap.depth);
+                (pixmap.list(), w, h, depth)
             } else {
                 return;
             };
+        for &area in erase {
+            draw::erase(list, area);
+        }
         for mut op in ops {
             if convert {
-                set_colors(&mut op, argb);
+                set_colors(&mut op, depth);
             }
             if xor {
                 // Drawn again: taken away.
@@ -2556,6 +2654,16 @@ impl Ctx<'_> {
                         !(a >= area.0 && b >= area.1 && c <= x1 && d <= y1)
                     })
                 });
+            } else if matches!(depth, 8 | 32)
+                && let Some(area) = op.replaced_area()
+            {
+                draw::erase(list, area);
+            } else if depth == 8
+                && matches!(op, Op::Fill { .. } | Op::Image { .. })
+                && let Some((x0, y0, x1, y1)) = op.bounds()
+            {
+                // Alpha alone cannot be laid over what is there.
+                draw::erase(list, (x0, y0, (x1 - x0) as u32, (y1 - y0) as u32));
             }
             list.push(op);
         }
@@ -2596,7 +2704,7 @@ impl Ctx<'_> {
             (&mut win.ops, dw, dh)
         } else if let Some(pixmap) = state.pixmaps.get_mut(&drawable) {
             let (dw, dh) = (pixmap.w as u32, pixmap.h as u32);
-            (Arc::make_mut(&mut pixmap.ops), dw, dh)
+            (pixmap.list(), dw, dh)
         } else {
             return false;
         };
@@ -2737,7 +2845,9 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                     border,
                     mapped: false,
                     override_redirect: values.override_redirect.unwrap_or(false),
-                    background: values.background.map(|p| x_color(p, argb)),
+                    background: values
+                        .background
+                        .map(|p| x_color(p, if argb { 32 } else { 24 })),
                     argb,
                     cursor: values.cursor.filter(|&c| c != 0),
                     masks,
@@ -2763,7 +2873,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             // Native windows: nothing to change.
             let w = state.windows.get_mut(&id)?;
             if let Some(bg) = values.background {
-                w.background = Some(x_color(bg, w.argb));
+                w.background = Some(x_color(bg, w.depth()));
             }
             if let Some(o) = values.override_redirect {
                 w.override_redirect = o;
@@ -3840,6 +3950,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                     h,
                     depth,
                     ops: Arc::new(Vec::new()),
+                    flat: None,
                 },
             );
             None
@@ -3847,7 +3958,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
         // FreePixmap
         54 => {
             let id = r.u32();
-            shared.state().pixmaps.remove(&id);
+            render::free_pixmap(&mut shared.state(), id);
             None
         }
         // CreateGC
@@ -4091,6 +4202,25 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             let Some(gc) = ctx.gc(gc_id) else {
                 return ctx.error(BAD_GC, gc_id, major, minor);
             };
+            // A source with alpha takes away what it is copied over, so it
+            // must not reach past its own edges.
+            let (sx, sy, dx, dy, w, h) = {
+                let state = shared.state();
+                let size = match (state.pixmaps.get(&src), state.windows.get(&src)) {
+                    (Some(p), _) if matches!(p.depth, 8 | 32) => Some((p.w as i32, p.h as i32)),
+                    (_, Some(win)) if win.argb => Some((win.w as i32, win.h as i32)),
+                    _ => None,
+                };
+                match size {
+                    Some((sw, sh)) => {
+                        let (x0, y0) = (sx.max(0), sy.max(0));
+                        let w = (sx + w as i32).min(sw).saturating_sub(x0).max(0) as u32;
+                        let h = (sy + h as i32).min(sh).saturating_sub(y0).max(0) as u32;
+                        (x0, y0, dx + x0 - sx, dy + y0 - sy, w, h)
+                    }
+                    None => (sx, sy, dx, dy, w, h),
+                }
+            };
             let source = {
                 let state = shared.state();
                 // Only what can show in the copied area (through the GC's
@@ -4120,7 +4250,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                 if let Some(p) = state.pixmaps.get(&src) {
                     // A pixmap without alpha has every pixel (black where
                     // nothing was drawn): what it copies over is hidden.
-                    let background = (p.depth != 32).then_some(0xff00_0000);
+                    let background = (!matches!(p.depth, 8 | 32)).then_some(0xff00_0000);
                     Some((background, Arc::new(visible(&p.ops))))
                 } else {
                     state
@@ -4197,7 +4327,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                 return ctx.error(BAD_GC, gc_id, major, minor);
             };
             let bits = depth == 1 || format == 0;
-            if !bits && (format != 2 || depth < 24) {
+            if !bits && (format != 2 || !matches!(depth, 8 | 24 | 32)) {
                 log::debug!("PutImage format {format} depth {depth}: not drawn");
                 return None;
             }
@@ -4215,10 +4345,11 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                     let state = ctx.shared.state();
                     let to = |pixel: u32| match state.pixmaps.get(&drawable) {
                         Some(p) if p.depth == 1 => 0xff00_0000 | (pixel & 1),
-                        Some(p) => x_color(pixel, p.depth == 32),
-                        None => {
-                            x_color(pixel, state.windows.get(&drawable).is_some_and(|w| w.argb))
-                        }
+                        Some(p) => x_color(pixel, p.depth),
+                        None => x_color(
+                            pixel,
+                            state.windows.get(&drawable).map_or(24, |w| w.depth()),
+                        ),
                     };
                     (to(one), to(zero))
                 };
@@ -4226,12 +4357,19 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                 let stride = (w as usize + left).div_ceil(32) * 4;
                 let data = r.bytes(stride * h as usize);
                 expand_bits(data, w as usize, h as usize, left, stride, one, zero)
+            } else if depth == 8 {
+                let stride = pad4(w as usize);
+                let mut out = Vec::with_capacity(size);
+                for row in r.bytes(stride * h as usize).chunks(stride) {
+                    out.extend(row.iter().take(w as usize).flat_map(|&a| [0, 0, 0, a]));
+                }
+                out
             } else {
                 r.bytes(size).to_vec()
             };
             bgra.resize(size, 0);
             for px in bgra.as_chunks_mut::<4>().0 {
-                if bits {
+                if bits || depth == 8 {
                     break;
                 }
                 if depth == 32 {
@@ -4294,9 +4432,12 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             }
             let rect = Rect { x, y, w, h };
             let mut depth = 24;
-            let pixels = if shared.state().pixmaps.contains_key(&drawable) {
-                // Pixmaps are only drawn by the host: not read back.
-                None
+            let pixmap = shared.state().pixmaps.get_mut(&drawable).map(|p| {
+                depth = p.depth;
+                (p.flat(), p.depth)
+            });
+            let pixels = if let Some((flat, depth)) = pixmap {
+                Some(render::image_bytes(&flat, depth, (x, y, w, h)))
             } else {
                 match ctx.target(drawable) {
                     None => return ctx.error(BAD_DRAWABLE, drawable, major, minor),
@@ -4335,9 +4476,13 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             }
             .unwrap_or_else(|| vec![0; w as usize * h as usize * 4]);
             let mut b = Out::default();
-            b.u32(if depth == 32 { VISUAL32 } else { VISUAL })
-                .zeros(20)
-                .bytes(&pixels);
+            b.u32(match depth {
+                32 => VISUAL32,
+                24 => VISUAL,
+                _ => 0,
+            })
+            .zeros(20)
+            .bytes(&pixels);
             Some(reply(seq, depth, b.0))
         }
         // PolyText8 / PolyText16: items of (length, delta, text); length
@@ -4511,7 +4656,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             let len = r.u16() as usize;
             r.skip(2);
             let name = r.bytes(len);
-            let found = EXTENSIONS.iter().find(|e| e.0 == name);
+            let found = extensions().find(|e| e.0 == name);
             let (major, event, error) = found.map_or((0, 0, 0), |e| (e.1, e.2, e.3));
             let mut b = Out::default();
             b.u8(found.is_some() as u8).u8(major).u8(event).u8(error);
@@ -4521,10 +4666,10 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
         99 => {
             let mut b = Out::default();
             b.zeros(24);
-            for (name, ..) in EXTENSIONS {
+            for (name, ..) in extensions() {
                 b.u8(name.len() as u8).bytes(name);
             }
-            Some(reply(seq, EXTENSIONS.len() as u8, b.0))
+            Some(reply(seq, extensions().count() as u8, b.0))
         }
         XKB => xkb::request(ctx, minor, body),
         XINPUT => xinput::request(ctx, minor, body),
@@ -4532,6 +4677,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
         PRESENT => present::request(ctx, minor, body),
         RANDR => randr::request(ctx, minor, body),
         SHAPE => shape::request(ctx, minor, body),
+        RENDER => render::request(ctx, minor, body),
         GLX => glx::request(ctx, minor, body),
         // XGE QueryVersion: 1.0.
         XGE => {
