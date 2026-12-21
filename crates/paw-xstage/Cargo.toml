@@ -14,4 +14,4 @@ path = "src/main.rs"
 [dependencies]
 # A project of its own. The commit is pinned; to ship a newer one, change
 # `rev` (and run `cargo update -p xstage`).
-xstage = { git = "https://github.com/tonyozr/XStage", rev = "0d000c460e5edf561c3537bfb9659d96d2efbd48" }
+xstage = { git = "https://github.com/tonyozr/XStage", rev = "62014faf5fad7acf53a45e0da17b99071579f5c8" }
