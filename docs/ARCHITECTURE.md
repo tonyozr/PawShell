@@ -438,7 +438,8 @@ through `DISPLAY`. What sets it apart: its windows are the platform's own.
 - **Input**: pointer (with the implicit grab of a press, enter/leave of
   the deepest window), wheel as buttons 4/5, keys through a fixed US
   keymap (`keymap`); events go to the first window up the tree that
-  selected them. Resizing by the user sends ConfigureNotify and Expose;
+  selected them, in the core protocol or in XInput 2 (GTK takes its keys
+  and the focus only there). Resizing by the user sends ConfigureNotify and Expose;
   the close button sends WM_DELETE_WINDOW (or cuts the client off).
   `SendEvent` delivers client-made events.
 - **Grabs, focus, cursors**: GrabPointer and GrabKeyboard (the grabbing
@@ -607,9 +608,17 @@ Own X server (started: proof of concept in `paw-xserver`)
       `XAUTHORITY` (`paw_core::launch`), and their windows are GPUI's, drawn
       on that display (`native::x11_display`: its size, pointer, icons,
       pop-ups' places). What it is for: X apps and dockapps drawn by GPUI,
-      smoothed, wherever GPUI runs. Not shown to the clients: the display's
-      own windows; not shared: its clipboard. Programs the shell runs for
-      itself (screen lock, on-screen keyboard, restart) stay on the display.
+      smoothed, wherever GPUI runs. The display's application windows are
+      the root's children, as native windows are on Windows: listed, read
+      and managed through the display's window manager (EWMH), so a window
+      manager's helper (XStage) runs on our server alike on both. Their
+      icons (`_NET_WM_ICON`) and the place they are restored from
+      (`_NET_WM_ICON_GEOMETRY`, set by clients too) are the display's
+      own properties, read each time; no others go through. Every
+      client of ours can thus see and manage them. Not shared: the
+      display's clipboard, nor pictures of its whole screen. Programs the
+      shell runs for itself (screen lock, on-screen keyboard, restart) stay
+      on the display.
       `x11.server = "widgets"` (the default on Unix): the server runs
       (also with a display there, on Windows too) for the widgets the
       shell starts and the tray apps Control Center keeps running

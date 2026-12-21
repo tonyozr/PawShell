@@ -380,8 +380,7 @@ fn extents(rects: &[Rect]) -> Rect {
 }
 
 /// Whether `(x, y)` (relative to the window) is in `rects`.
-#[cfg(test)]
-fn contains(rects: &[Rect], x: i32, y: i32) -> bool {
+pub(super) fn contains(rects: &[Rect], x: i32, y: i32) -> bool {
     rects.iter().any(|&r| {
         let (x0, y0, x1, y1) = edges(r);
         x >= x0 && x < x1 && y >= y0 && y < y1

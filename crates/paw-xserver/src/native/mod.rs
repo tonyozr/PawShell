@@ -64,6 +64,14 @@ pub enum Action {
 
 /// Access to the platform's windows. One per platform; `none()` where
 /// there is none yet (the server still runs, with an empty screen).
+///
+/// X clients that list and manage windows (pagers, XStage) are to work the
+/// same on every platform, knowing nothing of it: each implementation gives
+/// the application windows a taskbar would show, minimized ones too, and
+/// does with them what `act` asks. Win32 asks the system
+/// (`EnumWindows`), an X display its window manager (EWMH); Wayland would
+/// ask its compositor (foreign-toplevel protocols), where a compositor
+/// that does not tell places or pixels leaves those out, not the windows.
 pub trait Native: Send + Sync {
     /// The whole screen area (all monitors); the X root window covers it.
     fn screen(&self) -> Rect;
@@ -83,6 +91,23 @@ pub trait Native: Send + Sync {
     /// frame (relative to it). Areas outside come back black.
     fn capture(&self, window: Option<u64>, rect: Rect) -> Option<Vec<u8>>;
     fn act(&self, id: u64, action: Action);
+    /// The window's icon as `_NET_WM_ICON` has it: width, height, then ARGB
+    /// rows, for each size there is. None where it has none, or the
+    /// platform does not tell.
+    fn icon(&self, _id: u64) -> Option<Vec<u32>> {
+        None
+    }
+    /// Where the window minimizes to and is restored from
+    /// (`_NET_WM_ICON_GEOMETRY`: x, y, width, height), as the platform has
+    /// it now: a dock may set it as well.
+    fn icon_geometry(&self, _id: u64) -> Option<[u32; 4]> {
+        None
+    }
+    /// Sets that, or removes it. False where the platform has no such
+    /// thing: the server keeps what clients say, for clients.
+    fn set_icon_geometry(&self, _id: u64, _geometry: Option<[u32; 4]>) -> bool {
+        false
+    }
 
     // Our own windows (those showing X clients' windows), by the handle
     // the host gives (a window handle; HWND on Windows).

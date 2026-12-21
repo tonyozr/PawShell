@@ -1,20 +1,27 @@
-//! XInput 2: pointer events as GPUI (and GTK 3, Qt 5+) take them. One
-//! master pointer and one master keyboard; events go to the first window
-//! up from the pointer's where a client selected them, like core events.
+//! XInput 2: pointer events as GPUI (and GTK 3, Qt 5+) take them, keys and
+//! the focus as GTK does. One master pointer and one master keyboard;
+//! events go to the first window up from the pointer's (the focus, for
+//! keys) where a client selected them, like core events.
 
 use x11rb_protocol::protocol::xinput as wire;
 use x11rb_protocol::x11_utils::Serialize;
 
-use super::{BAD_IMPLEMENTATION, Ctx, In, ModState, Out, ROOT, State, XINPUT, reply, sized};
+use super::{
+    BAD_IMPLEMENTATION, ClientWindow, Ctx, In, ModState, Out, ROOT, State, XINPUT, reply, sized,
+};
 
 pub(super) const MASTER_POINTER: u16 = 2;
 pub(super) const MASTER_KEYBOARD: u16 = 3;
 
+pub(super) const KEY_PRESS: u16 = 2;
+pub(super) const KEY_RELEASE: u16 = 3;
 pub(super) const BUTTON_PRESS: u16 = 4;
 pub(super) const BUTTON_RELEASE: u16 = 5;
 pub(super) const MOTION: u16 = 6;
 pub(super) const ENTER: u16 = 7;
 pub(super) const LEAVE: u16 = 8;
+pub(super) const FOCUS_IN: u16 = 9;
+pub(super) const FOCUS_OUT: u16 = 10;
 
 /// XI 1 requests with replies: not offered.
 const XI1_WITH_REPLY: &[u8] = &[
@@ -210,6 +217,7 @@ pub(super) fn request(ctx: &mut Ctx, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             }
             if device == MASTER_KEYBOARD || device <= 1 {
                 state.keyboard_grab = Some((window, ctx.client));
+                state.xi_key_grab = Some((mask, owner_events));
             }
             let mut b = Out::default();
             b.u8(0);
@@ -406,6 +414,77 @@ pub(super) fn device_event(event: u16, detail: u32, window: u32, child: u32, at:
                 frac: 0,
             },
         ],
+    };
+    sized(0, e.serialize())
+}
+
+/// The clients that selected `event`, one of the keyboard's, on a window
+/// (for all devices, the master ones, or the master keyboard).
+pub(super) fn keyboard_clients(w: &ClientWindow, event: u16) -> impl Iterator<Item = u32> {
+    w.xi_masks
+        .iter()
+        .filter(move |(_, masks)| {
+            [0, 1, MASTER_KEYBOARD]
+                .iter()
+                .any(|d| masks.get(d).is_some_and(|m| m & (1 << event) != 0))
+        })
+        .map(|(&client, _)| client)
+}
+
+/// KeyPress or KeyRelease.
+pub(super) fn key_event(event: u16, keycode: u8, window: u32, child: u32, at: &At) -> Vec<u8> {
+    let e = wire::KeyPressEvent {
+        response_type: super::GENERIC_EVENT,
+        extension: XINPUT,
+        sequence: 0,
+        length: 0,
+        event_type: event,
+        deviceid: MASTER_KEYBOARD,
+        time: at.time,
+        detail: keycode as u32,
+        root: ROOT,
+        event: window,
+        child,
+        root_x: at.root.0 << 16,
+        root_y: at.root.1 << 16,
+        event_x: at.local.0 << 16,
+        event_y: at.local.1 << 16,
+        sourceid: MASTER_KEYBOARD,
+        flags: 0u32.into(),
+        mods: mods(at.mods),
+        group: group(at.group),
+        button_mask: vec![buttons(at.buttons)],
+        valuator_mask: Vec::new(),
+        axisvalues: Vec::new(),
+    };
+    sized(0, e.serialize())
+}
+
+/// FocusIn or FocusOut.
+pub(super) fn focus_event(event: u16, window: u32, at: &At) -> Vec<u8> {
+    let e = wire::FocusInEvent {
+        response_type: super::GENERIC_EVENT,
+        extension: XINPUT,
+        sequence: 0,
+        length: 0,
+        event_type: event,
+        deviceid: MASTER_KEYBOARD,
+        time: at.time,
+        sourceid: MASTER_KEYBOARD,
+        mode: wire::NotifyMode::NORMAL,
+        detail: wire::NotifyDetail::NONLINEAR,
+        root: ROOT,
+        event: window,
+        child: 0,
+        root_x: at.root.0 << 16,
+        root_y: at.root.1 << 16,
+        event_x: at.local.0 << 16,
+        event_y: at.local.1 << 16,
+        same_screen: true,
+        focus: true,
+        mods: mods(at.mods),
+        group: group(at.group),
+        buttons: vec![buttons(at.buttons)],
     };
     sized(0, e.serialize())
 }

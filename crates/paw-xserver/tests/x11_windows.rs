@@ -1,0 +1,286 @@
+//! In front of another X display, that display's application windows are
+//! the platform's: X clients list, read and manage them as they do native
+//! windows elsewhere. The display here is a server of ours too, with
+//! windows made up, and a client in the window manager's place.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use paw_xserver::native::{Action, Native, NativeWindow, Rect, x11_display};
+use x11rb::connection::Connection;
+use x11rb::protocol::Event;
+use x11rb::protocol::xproto::{
+    AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
+    EventMask, ImageFormat, InputFocus, MapState, PropMode, StackMode, WindowClass,
+};
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
+
+struct Display {
+    windows: Mutex<Vec<NativeWindow>>,
+    shown: Mutex<Vec<u64>>,
+}
+
+impl Native for Display {
+    fn screen(&self) -> Rect {
+        let (w, h) = (800, 600);
+        Rect { x: 0, y: 0, w, h }
+    }
+    fn windows(&self) -> Vec<NativeWindow> {
+        self.windows.lock().unwrap().clone()
+    }
+    fn focused(&self) -> Option<u64> {
+        Some(2)
+    }
+    fn pointer(&self) -> (i32, i32) {
+        (0, 0)
+    }
+    /// Each pixel says its window and where in it it is.
+    fn capture(&self, window: Option<u64>, r: Rect) -> Option<Vec<u8>> {
+        let id = window? as u8;
+        let rows = r.y..r.y + r.h as i32;
+        let pixel = |y| (r.x..r.x + r.w as i32).flat_map(move |x| [x as u8, y as u8, id, 0]);
+        Some(rows.flat_map(pixel).collect())
+    }
+    fn act(&self, id: u64, action: Action) {
+        if let Action::Show = action {
+            self.shown.lock().unwrap().push(id);
+        }
+    }
+}
+
+fn atom(conn: &RustConnection, name: &str) -> u32 {
+    let cookie = conn.intern_atom(false, name.as_bytes()).unwrap();
+    cookie.reply().unwrap().atom
+}
+
+fn property(conn: &RustConnection, window: u32, name: &str) -> (Vec<u32>, String) {
+    let name = atom(conn, name);
+    let reply = conn
+        .get_property(false, window, name, AtomEnum::ANY, 0, 1024)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let text = String::from_utf8_lossy(&reply.value).into_owned();
+    (
+        reply.value32().map(|v| v.collect()).unwrap_or_default(),
+        text,
+    )
+}
+
+/// The next message to the display's window manager: window, name, data.
+fn asked(wm: &RustConnection) -> (u32, String, [u32; 5]) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        if let Some(Event::ClientMessage(e)) = wm.poll_for_event().unwrap() {
+            let name = wm.get_atom_name(e.type_).unwrap().reply().unwrap().name;
+            return (
+                e.window,
+                String::from_utf8(name).unwrap(),
+                e.data.as_data32(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the window manager was asked nothing");
+}
+
+#[test]
+fn a_displays_windows_are_listed_and_managed() {
+    let window = |id: u64, title: &str, x, minimized| NativeWindow {
+        id,
+        title: title.into(),
+        app: "editor".into(),
+        pid: 40 + id as u32,
+        rect: Rect {
+            x,
+            y: 50,
+            w: 200,
+            h: 100,
+        },
+        minimized,
+    };
+    let display = Arc::new(Display {
+        windows: Mutex::new(vec![
+            window(1, "Заметки", 30, true),
+            window(2, "Notes", 700, false),
+            window(3, "Panel", 0, false),
+            window(4, "Elsewhere", 0, false),
+        ]),
+        shown: Mutex::default(),
+    });
+    let host = paw_xserver::start(display.clone()).expect("the display");
+    let (wm, screen) = RustConnection::connect(Some(&host.env)).expect("window manager");
+    let host_root = wm.setup().roots[screen].root;
+    let redirect = ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_REDIRECT);
+    wm.change_window_attributes(host_root, &redirect)
+        .unwrap()
+        .check()
+        .unwrap();
+    let (on_host, _) = property(&wm, host_root, "_NET_CLIENT_LIST");
+    // A panel, and a window on another desktop: a taskbar has neither.
+    let set = |window, name: &str, kind: AtomEnum, value: u32| {
+        wm.change_property32(PropMode::REPLACE, window, atom(&wm, name), kind, &[value])
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    let dock = atom(&wm, "_NET_WM_WINDOW_TYPE_DOCK");
+    set(on_host[2], "_NET_WM_WINDOW_TYPE", AtomEnum::ATOM, dock);
+    set(host_root, "_NET_CURRENT_DESKTOP", AtomEnum::CARDINAL, 0);
+    set(on_host[3], "_NET_WM_DESKTOP", AtomEnum::CARDINAL, 1);
+    set(on_host[1], "_NET_WM_DESKTOP", AtomEnum::CARDINAL, u32::MAX);
+
+    let native = x11_display(Some(&host.env)).expect("connect to the display");
+    let server = paw_xserver::start(native).expect("server");
+    let (conn, screen) = RustConnection::connect(Some(&server.env)).expect("connect");
+    let root = conn.setup().roots[screen].root;
+
+    let (list, _) = property(&conn, root, "_NET_CLIENT_LIST");
+    let &[hidden, notes] = &list[..] else {
+        panic!("{list:x?}: the two application windows");
+    };
+    assert_eq!(property(&conn, root, "_NET_ACTIVE_WINDOW").0, [notes]);
+    assert_eq!(property(&conn, hidden, "_NET_WM_NAME").1, "Заметки");
+    assert_eq!(property(&conn, notes, "WM_CLASS").1, "Editor\0Editor\0");
+    assert_eq!(property(&conn, notes, "_NET_WM_PID").0, [42]);
+    let is_hidden = atom(&conn, "_NET_WM_STATE_HIDDEN");
+    assert_eq!(property(&conn, hidden, "_NET_WM_STATE").0, [is_hidden]);
+    assert!(property(&conn, notes, "_NET_WM_STATE").0.is_empty());
+    let shown = |w| {
+        let cookie = conn.get_window_attributes(w).unwrap();
+        cookie.reply().unwrap().map_state
+    };
+    assert_eq!(shown(hidden), MapState::UNMAPPED);
+    assert_eq!(shown(notes), MapState::VIEWABLE);
+    let g = conn.get_geometry(notes).unwrap().reply().unwrap();
+    assert_eq!((g.width, g.height), (200, 100));
+    let at = conn.translate_coordinates(notes, root, 0, 0).unwrap();
+    let at = at.reply().unwrap();
+    assert_eq!((at.dst_x, at.dst_y), (700, 50));
+
+    // Its pixels; what is off the display (x from 100 on) is black.
+    let image = conn
+        .get_image(ImageFormat::Z_PIXMAP, notes, 98, 7, 4, 2, !0)
+        .unwrap();
+    let pixels = image.reply().unwrap().data;
+    let colours: Vec<_> = pixels.chunks(4).map(|p| (p[0], p[1], p[2])).collect();
+    let off = (0, 0, 0);
+    let expected = [
+        (98, 7, 2),
+        (99, 7, 2),
+        off,
+        off,
+        (98, 8, 2),
+        (99, 8, 2),
+        off,
+        off,
+    ];
+    assert_eq!(colours, expected);
+
+    // Its icon: every size, as the display has it now, also in parts.
+    let theirs = on_host[1];
+    let card = |conn: &RustConnection, window, name: &str, value: &[u32]| {
+        let name = atom(conn, name);
+        conn.change_property32(PropMode::REPLACE, window, name, AtomEnum::CARDINAL, value)
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    let listed = |window, name: &str| {
+        let list = conn.list_properties(window).unwrap().reply().unwrap().atoms;
+        list.contains(&atom(&conn, name))
+    };
+    let icon = "_NET_WM_ICON";
+    assert!(property(&conn, notes, icon).0.is_empty(), "no icon");
+    assert!(!listed(notes, icon));
+    let sizes = [1, 2, 0xff112233, 0x80445566, 2, 1, 7, 8];
+    card(&wm, theirs, icon, &sizes);
+    assert_eq!(property(&conn, notes, icon).0, sizes);
+    assert!(listed(notes, icon));
+    assert!(
+        property(&conn, hidden, icon).0.is_empty(),
+        "another window's"
+    );
+    let part = conn
+        .get_property(false, notes, atom(&conn, icon), AtomEnum::CARDINAL, 3, 2)
+        .unwrap()
+        .reply()
+        .unwrap();
+    assert_eq!(part.value32().unwrap().collect::<Vec<_>>(), sizes[3..5]);
+    assert_eq!(part.bytes_after, 3 * 4);
+    card(&wm, theirs, icon, &[1, 1, 9]);
+    assert_eq!(property(&conn, notes, icon).0, [1, 1, 9], "changed");
+
+    // Where it is restored from: the display's property, whoever sets it.
+    let geometry = "_NET_WM_ICON_GEOMETRY";
+    card(&conn, notes, geometry, &[10, 20, 30, 40]);
+    assert_eq!(property(&wm, theirs, geometry).0, [10, 20, 30, 40]);
+    assert!(listed(notes, geometry));
+    card(&wm, theirs, geometry, &[1, 2, 3, 4]);
+    assert_eq!(property(&conn, notes, geometry).0, [1, 2, 3, 4], "a dock's");
+    let named = atom(&conn, geometry);
+    conn.delete_property(notes, named).unwrap().check().unwrap();
+    assert!(property(&wm, theirs, geometry).0.is_empty(), "deleted");
+    assert!(property(&conn, notes, geometry).0.is_empty());
+    assert!(!listed(notes, geometry));
+    // No other property goes through.
+    card(&conn, notes, "_MY_NOTE", &[5]);
+    assert_eq!(property(&conn, notes, "_MY_NOTE").0, [5]);
+    assert!(property(&wm, theirs, "_MY_NOTE").0.is_empty());
+
+    // A client's own window is read from the host's window showing it.
+    let create = |parent, x, y| {
+        let id = conn.generate_id().unwrap();
+        let (class, aux) = (WindowClass::INPUT_OUTPUT, CreateWindowAux::new());
+        conn.create_window(0, id, parent, x, y, 60, 60, 0, class, 0, &aux)
+            .unwrap();
+        conn.map_window(id).unwrap().check().unwrap();
+        id
+    };
+    let top = create(root, 0, 0);
+    let inner = create(top, 5, 9);
+    server.set_handle(top, theirs as u64);
+    for (window, x, y) in [(top, 3, 4), (inner, 8, 13)] {
+        let image = conn
+            .get_image(ImageFormat::Z_PIXMAP, window, 3, 4, 2, 1, !0)
+            .unwrap();
+        let expected = [x, y, 2, 0, x + 1, y, 2, 0];
+        assert_eq!(image.reply().unwrap().data, expected);
+    }
+    conn.destroy_window(top).unwrap().check().unwrap();
+
+    // Managed by the display's window manager, asked as a pager asks.
+    let message = |name: &str, data| (theirs, name.to_string(), data);
+    conn.unmap_window(notes).unwrap().check().unwrap();
+    assert_eq!(asked(&wm), message("WM_CHANGE_STATE", [3, 0, 0, 0, 0]));
+    conn.set_input_focus(InputFocus::PARENT, notes, 0u32)
+        .unwrap()
+        .check()
+        .unwrap();
+    assert_eq!(asked(&wm), message("_NET_ACTIVE_WINDOW", [2, 0, 0, 0, 0]));
+    let place = ConfigureWindowAux::new().x(-5).width(300);
+    conn.configure_window(notes, &place).unwrap();
+    conn.flush().unwrap();
+    // Static gravity, x and width given, from a pager.
+    let flags = 10 | 1 << 8 | 1 << 10 | 2 << 12;
+    let x = -5i32 as u32;
+    let moved = message("_NET_MOVERESIZE_WINDOW", [flags, x, 0, 300, 1]);
+    assert_eq!(asked(&wm), moved);
+    let above = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+    conn.configure_window(notes, &above).unwrap();
+    conn.flush().unwrap();
+    assert_eq!(asked(&wm), message("_NET_RESTACK_WINDOW", [2, 0, 0, 0, 0]));
+    card(&conn, hidden, geometry, &[6, 7, 8, 9]);
+    conn.map_window(hidden).unwrap().check().unwrap();
+    assert_eq!(property(&wm, on_host[0], geometry).0, [6, 7, 8, 9]);
+    let until = Instant::now() + Duration::from_secs(5);
+    while display.shown.lock().unwrap().is_empty() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(*display.shown.lock().unwrap(), [1], "restored");
+
+    // A closed window is no longer there.
+    display.windows.lock().unwrap().remove(1);
+    assert_eq!(property(&conn, root, "_NET_CLIENT_LIST").0, [hidden]);
+}

@@ -482,6 +482,9 @@ struct State {
     pointer_grab: Option<(u32, u32, u32, Option<CursorShape>)>,
     /// GrabKeyboard: window, client.
     keyboard_grab: Option<(u32, u32)>,
+    /// That grab is XIGrabDevice's: event mask, owner events. None: a core
+    /// one.
+    xi_key_grab: Option<(u32, bool)>,
     /// Passive grabs (GrabKey, GrabButton), and the key or buttons whose
     /// press made one active: the grab ends when they are let go.
     key_grabs: Vec<grabs::KeyGrab>,
@@ -657,8 +660,9 @@ impl State {
         })
     }
 
-    /// The largest mapped window inside `id` that a client takes `mask` on.
-    fn key_window(&self, id: u32, mask: u32) -> Option<u32> {
+    /// The largest mapped window inside `id` that a client takes keys on:
+    /// `mask` in the core protocol, `event` in XInput 2.
+    fn key_window(&self, id: u32, mask: u32, event: u16) -> Option<u32> {
         let mut best: Option<(u32, u32)> = None;
         let mut stack = self.children(id);
         while let Some(child) = stack.pop() {
@@ -668,7 +672,9 @@ impl State {
             if !w.mapped {
                 continue;
             }
-            if w.masks.values().any(|m| m & mask != 0) {
+            if w.masks.values().any(|m| m & mask != 0)
+                || xinput::keyboard_clients(w, event).next().is_some()
+            {
                 let area = w.w as u32 * w.h as u32;
                 if best.is_none_or(|(a, _)| area > a) {
                     best = Some((area, child));
@@ -1211,13 +1217,7 @@ impl Shared {
                     && let Some(f) = state.focus
                 {
                     // Told FocusOut when its window went inactive: now in.
-                    listeners(
-                        &state,
-                        f,
-                        FOCUS_CHANGE_MASK,
-                        focus_event(FOCUS_IN, f),
-                        &mut out,
-                    );
+                    tell_focus(&state, f, true, &mut out);
                 }
             } else if state.active == Some(top) {
                 state.active = None;
@@ -1228,13 +1228,7 @@ impl Shared {
                     && !state.focus_suspended
                 {
                     state.focus_suspended = true;
-                    listeners(
-                        &state,
-                        f,
-                        FOCUS_CHANGE_MASK,
-                        focus_event(FOCUS_OUT, f),
-                        &mut out,
-                    );
+                    tell_focus(&state, f, false, &mut out);
                 }
             }
         }
@@ -1641,30 +1635,31 @@ impl Shared {
                 && let Some((window, client)) = grabs::key_grab_for(&state, start, keycode, mods)
             {
                 state.keyboard_grab = Some((window, client));
+                state.xi_key_grab = None;
                 state.passive_key = Some((keycode, window, client));
             }
-            if let Some((window, client)) = state.keyboard_grab {
-                let root = state.root_origin(top).unwrap_or((0, 0));
-                let e = event_bytes(
-                    if press { KEY_PRESS } else { KEY_RELEASE },
-                    keycode,
-                    window,
-                    0,
+            let (code, mask, event) = if press {
+                (KEY_PRESS, KEY_PRESS_MASK, xinput::KEY_PRESS)
+            } else {
+                (KEY_RELEASE, KEY_RELEASE_MASK, xinput::KEY_RELEASE)
+            };
+            let root = state.root_origin(top).unwrap_or((0, 0));
+            let core = |state: &State, window: u32, client: u32| {
+                let mods = state_for(state, client);
+                event_bytes(code, keycode, window, 0, time, root, (0, 0), mods).into()
+            };
+            let xi2 = |state: &State, window: u32, child: u32| {
+                let at = xinput::At {
                     time,
                     root,
-                    (0, 0),
-                    state_for(&state, client),
-                );
-                out.push((client, e.into()));
-                // The grab the press made ends with its release.
-                if !press && state.passive_key == Some((keycode, window, client)) {
-                    state.keyboard_grab = None;
-                    state.passive_key = None;
-                }
-                drop(state);
-                self.send(out);
-                return;
-            }
+                    local: (0, 0),
+                    mods,
+                    buttons: state.buttons,
+                    group: state.group,
+                };
+                xinput::key_event(event, keycode, window, child, &at)
+            };
+            // From the window the keys start at, up to its top-level.
             let mut path = Vec::new();
             let mut id = start;
             for _ in 0..64 {
@@ -1674,35 +1669,66 @@ impl Shared {
                     _ => break,
                 }
             }
-            let mask = if press {
-                KEY_PRESS_MASK
-            } else {
-                KEY_RELEASE_MASK
+            if let Some((window, client)) = state.keyboard_grab {
+                match state.xi_key_grab {
+                    None => out.push((client, core(&state, window, client))),
+                    // To the grab window, as the grab's mask says; with
+                    // owner events, the client's own windows first.
+                    Some((mask, owner_events)) => {
+                        let own = path.iter().rev().copied().find(|id| {
+                            owner_events
+                                && state.windows.get(id).is_some_and(|w| {
+                                    xinput::keyboard_clients(w, event).any(|c| c == client)
+                                })
+                        });
+                        let to = own.or_else(|| (mask & (1 << event) != 0).then_some(window));
+                        if let Some(to) = to {
+                            out.push((client, xi2(&state, to, child_below(&path, to))));
+                        }
+                    }
+                }
+                // The grab the press made ends with its release.
+                if !press && state.passive_key == Some((keycode, window, client)) {
+                    state.keyboard_grab = None;
+                    state.passive_key = None;
+                }
+                drop(state);
+                self.send(out);
+                return;
+            }
+            // Up the path to the first window with someone to tell. A client
+            // that takes keys there through XInput 2 does not get them in
+            // the core protocol as well.
+            let deliver = |state: &State, path: &[u32], out: &mut Outbox| {
+                path.iter().rev().any(|&id| {
+                    let Some(w) = state.windows.get(&id) else {
+                        return false;
+                    };
+                    let xi: Vec<u32> = xinput::keyboard_clients(w, event).collect();
+                    let plain = w
+                        .masks
+                        .iter()
+                        .find(|&(c, m)| m & mask != 0 && !xi.contains(c))
+                        .map(|(&c, _)| c);
+                    for &client in &xi {
+                        out.push((client, xi2(state, id, child_below(path, id))));
+                    }
+                    if let Some(client) = plain {
+                        out.push((client, core(state, id, client)));
+                    }
+                    !xi.is_empty() || plain.is_some()
+                })
             };
             // Nobody takes keys there (xterm's shell window, with the
             // pointer outside the window): its largest window that does
             // (xterm's terminal). Under X the window manager's focus would
             // have brought them there; here the host window has the keys
             // whatever the pointer does.
-            let to = propagate(&state, &path, mask).or_else(|| {
-                let inner = state.key_window(start, mask)?;
-                let mut path = path.clone();
+            if !deliver(&state, &path, &mut out)
+                && let Some(inner) = state.key_window(start, mask, event)
+            {
                 path.extend(state.path_between(start, inner));
-                propagate(&state, &path, mask)
-            });
-            if let Some((window, client)) = to {
-                let root = state.root_origin(top).unwrap_or((0, 0));
-                let e = event_bytes(
-                    if press { KEY_PRESS } else { KEY_RELEASE },
-                    keycode,
-                    window,
-                    0,
-                    time,
-                    root,
-                    (0, 0),
-                    state_for(&state, client),
-                );
-                out.push((client, e.into()));
+                deliver(&state, &path, &mut out);
             }
         }
         self.send(out);
@@ -1723,6 +1749,32 @@ fn focus_event(code: u8, window: u32) -> [u8; 32] {
     e
 }
 
+/// FocusIn or FocusOut of a window, in the core protocol and in XInput 2:
+/// a client that selected both gets both, as from Xorg.
+fn tell_focus(state: &State, window: u32, focused: bool, out: &mut Outbox) {
+    let (core, xi) = if focused {
+        (FOCUS_IN, xinput::FOCUS_IN)
+    } else {
+        (FOCUS_OUT, xinput::FOCUS_OUT)
+    };
+    let event = focus_event(core, window);
+    listeners(state, window, FOCUS_CHANGE_MASK, event, out);
+    let Some(w) = state.windows.get(&window) else {
+        return;
+    };
+    let at = xinput::At {
+        time: 0, // CurrentTime
+        root: state.root_origin(window).unwrap_or((0, 0)),
+        local: (0, 0),
+        mods: state.mods,
+        buttons: state.buttons,
+        group: state.group,
+    };
+    for client in xinput::keyboard_clients(w, xi) {
+        out.push((client, xinput::focus_event(xi, window, &at)));
+    }
+}
+
 /// Moves the input focus, with FocusOut and FocusIn.
 fn set_focus(state: &mut State, focus: Option<u32>, out: &mut Outbox) {
     if state.focus == focus {
@@ -1730,23 +1782,11 @@ fn set_focus(state: &mut State, focus: Option<u32>, out: &mut Outbox) {
     }
     let suspended = std::mem::take(&mut state.focus_suspended);
     if let Some(old) = state.focus.filter(|_| !suspended) {
-        listeners(
-            state,
-            old,
-            FOCUS_CHANGE_MASK,
-            focus_event(FOCUS_OUT, old),
-            out,
-        );
+        tell_focus(state, old, false, out);
     }
     state.focus = focus;
     if let Some(new) = focus {
-        listeners(
-            state,
-            new,
-            FOCUS_CHANGE_MASK,
-            focus_event(FOCUS_IN, new),
-            out,
-        );
+        tell_focus(state, new, true, out);
     }
 }
 
@@ -3169,6 +3209,20 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             r.skip(3);
             let count = r.u32() as usize;
             let data = r.bytes(count * (format as usize / 8)).to_vec();
+            // Where a native window is restored from is for the platform.
+            if (mode, kind, format, count) == (0, ATOM_CARDINAL, 32, 4)
+                && let Some(id) = icon_geometry_of(shared, window, property)
+                && let [Some(x), Some(y), Some(w), Some(h)] = [0, 4, 8, 12].map(|at| {
+                    let word = data.get(at..at + 4)?;
+                    Some(u32::from_le_bytes(word.try_into().ok()?))
+                })
+                && native.set_icon_geometry(id, Some([x, y, w, h]))
+            {
+                let mut state = shared.state();
+                state.properties.remove(&(window, property));
+                property_notify(&state, window, property, 0, shared.time(), &mut ctx.out);
+                return None;
+            }
             let (title, retyped) = {
                 let mut state = shared.state();
                 let was_desktop = desktop::is_desktop(&state, window);
@@ -3257,10 +3311,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
         // DeleteProperty
         19 => {
             let (window, property) = (r.u32(), r.u32());
-            let mut state = shared.state();
-            if state.properties.remove(&(window, property)).is_some() {
-                property_notify(&state, window, property, 1, shared.time(), &mut ctx.out);
-            }
+            delete_property(ctx, window, property);
             None
         }
         // GetProperty
@@ -3276,10 +3327,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             });
             // Delete: once all of it is read.
             if minor != 0 && whole {
-                let mut state = shared.state();
-                if state.properties.remove(&(window, property)).is_some() {
-                    property_notify(&state, window, property, 1, shared.time(), &mut ctx.out);
-                }
+                delete_property(ctx, window, property);
             }
             Some(get_property(seq, value, kind, offset, length, major, minor))
         }
@@ -3291,13 +3339,12 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             };
             let mut atoms = generated_atoms(shared, &target);
             let state = shared.state();
-            atoms.extend(
-                state
-                    .properties
-                    .keys()
-                    .filter(|(w, _)| *w == window)
-                    .map(|&(_, atom)| atom),
-            );
+            let stored = state.properties.keys().filter(|(w, _)| *w == window);
+            for &(_, atom) in stored {
+                if !atoms.contains(&atom) {
+                    atoms.push(atom);
+                }
+            }
             let mut b = Out::default();
             b.u16(atoms.len() as u16).zeros(22);
             for atom in atoms {
@@ -3503,6 +3550,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                 let mut state = shared.state();
                 state.windows.contains_key(&window).then(|| {
                     state.keyboard_grab = Some((window, ctx.client));
+                    state.xi_key_grab = None;
                     state.toplevel(window)
                 })
             };
@@ -4792,19 +4840,80 @@ fn origin(shared: &Shared, id: u32) -> Option<(i32, i32)> {
     }
 }
 
-/// The topmost native window under a screen point, as an X id (0: none).
+/// The root's topmost child under a screen point, as an X id (0: none).
+/// Clients' popups are over everything; then the platform's stacking,
+/// where a window of ours that shows a client's is that client's; then
+/// clients' windows the platform does not list. Windows are passed through
+/// where SHAPE says they do not take the pointer.
 fn window_at(shared: &Shared, x: i32, y: i32) -> u32 {
-    let top = shared
-        .native
-        .windows()
-        .into_iter()
+    let screen = shared.native.screen();
+    let natives = shared.native.windows();
+    let mut state = shared.state();
+    let client = |state: &State, popup: bool| {
+        state.children(ROOT).into_iter().rev().find(|&id| {
+            let w = &state.windows[&id];
+            // Dockapps are shown in the dock, not where they say.
+            w.mapped
+                && w.override_redirect == popup
+                && !dockapp::is_dockapp_window(state, id)
+                && state.root_origin(id).is_some_and(|(ox, oy)| {
+                    let (x, y) = (x - screen.x - ox, y - screen.y - oy);
+                    shape::input(state, id).is_some_and(|r| shape::contains(&r, x, y))
+                })
+        })
+    };
+    if let Some(popup) = client(&state, true) {
+        return popup;
+    }
+    let native = natives
+        .iter()
         .rev()
         .find(|w| !w.minimized && w.rect.contains(x, y));
-    top.map_or(0, |w| shared.state().x_id(w.id))
+    if let Some(w) = native {
+        let shown = state.handles.iter().find(|&(_, &h)| h == w.id);
+        return match shown.map(|(&top, _)| top) {
+            Some(top) => top,
+            None => state.x_id(w.id),
+        };
+    }
+    client(&state, false).unwrap_or(0)
+}
+
+/// The native window `window` is, if `property` is its
+/// `_NET_WM_ICON_GEOMETRY`.
+fn icon_geometry_of(shared: &Shared, window: u32, property: u32) -> Option<u64> {
+    let state = shared.state();
+    (state.atoms.name(property) == Some("_NET_WM_ICON_GEOMETRY"))
+        .then(|| state.x_to_native.get(&window).copied())
+        .flatten()
+}
+
+/// Removes a property clients set, with its PropertyNotify.
+fn delete_property(ctx: &mut Ctx, window: u32, property: u32) {
+    let shared = ctx.shared;
+    let there = icon_geometry_of(shared, window, property).is_some_and(|id| {
+        shared.native.icon_geometry(id).is_some() && shared.native.set_icon_geometry(id, None)
+    });
+    let mut state = shared.state();
+    if state.properties.remove(&(window, property)).is_some() || there {
+        property_notify(&state, window, property, 1, shared.time(), &mut ctx.out);
+    }
 }
 
 /// The atoms of properties a window has without anyone setting them.
 fn generated_atoms(shared: &Shared, target: &Target) -> Vec<u32> {
+    // Those a native window may have or not: asked before the state is
+    // locked.
+    let told = match target {
+        Target::Native(w) => [
+            shared.native.icon(w.id).map(|_| "_NET_WM_ICON"),
+            shared
+                .native
+                .icon_geometry(w.id)
+                .map(|_| "_NET_WM_ICON_GEOMETRY"),
+        ],
+        _ => [None, None],
+    };
     let mut state = shared.state();
     let names: &[&str] = match target {
         Target::Root => &[
@@ -4826,7 +4935,8 @@ fn generated_atoms(shared: &Shared, target: &Target) -> Vec<u32> {
         }
         Target::Client(_) => &[],
     };
-    names.iter().map(|n| state.atoms.intern(n)).collect()
+    let names = names.iter().copied().chain(told.into_iter().flatten());
+    names.map(|n| state.atoms.intern(n)).collect()
 }
 
 /// The value of a property: made from the native window (or the list of
@@ -4915,6 +5025,14 @@ fn property_of(shared: &Shared, target: &Target, window: u32, property: u32) -> 
             Some((ATOM_STRING, 8, class))
         }
         (Target::Native(w), "_NET_WM_PID") => Some((ATOM_CARDINAL, 32, atoms(&[w.pid]))),
+        (Target::Native(w), "_NET_WM_ICON") => {
+            let icon = shared.native.icon(w.id);
+            icon.map(|icon| (ATOM_CARDINAL, 32, atoms(&icon)))
+        }
+        (Target::Native(w), "_NET_WM_ICON_GEOMETRY") => {
+            let geometry = shared.native.icon_geometry(w.id);
+            geometry.map(|g| (ATOM_CARDINAL, 32, atoms(&g)))
+        }
         // A dockapp's windows are part of the desktop (a widget), whatever
         // the client says: tools that manage windows leave them alone.
         (Target::Client(id), "_NET_WM_WINDOW_TYPE" | "_NET_WM_STATE" | "_NET_WM_DESKTOP")
