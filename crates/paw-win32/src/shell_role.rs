@@ -174,6 +174,21 @@ pub fn ensure_shown(raw_hwnd: isize) {
     }
 }
 
+/// Windows can stack a fullscreen app above an already topmost dock.
+pub fn raise_dock(raw_hwnd: isize) {
+    unsafe {
+        let _ = SetWindowPos(
+            HWND(raw_hwnd as *mut _),
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
 /// Moves and sizes the window so that its client area covers exactly the
 /// given screen rectangle (physical pixels), and limits mouse input to a
 /// rounded rectangle over it.

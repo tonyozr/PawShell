@@ -74,7 +74,7 @@ const DOT_FEEL: Feel = Feel::new(0.36, 0.55);
 const MAGNIFY: Feel = Feel::new(0.22, 1.);
 const TIP: Feel = Feel::new(0.16, 1.);
 /// Sliding away for a full-screen app, and back.
-const HIDE: Feel = Feel::new(0.38, 1.);
+const SLIDE: Duration = Duration::from_millis(260);
 /// How often to look for a full-screen app in front.
 const FULLSCREEN_POLL: Duration = Duration::from_millis(250);
 
@@ -253,6 +253,8 @@ pub struct DockView {
     /// A full-screen app is in front on the dock's screen: it slides away.
     fullscreen: bool,
     edge_revealed: bool,
+    slide_phase: f32,
+    slide_frame: Option<Instant>,
     _fullscreen_poll: gpui::Task<()>,
     /// Folders' icons (`None`: loading, or none to be had).
     folder_icons: HashMap<std::path::PathBuf, Option<Arc<RenderImage>>>,
@@ -262,6 +264,11 @@ pub struct DockView {
 }
 
 impl DockView {
+    fn slide_offset(&self) -> f32 {
+        let t = self.slide_phase;
+        t * t * (3. - 2. * t)
+    }
+
     pub fn new(state: Entity<ShellState>, handle: NativeHandle, cx: &mut Context<Self>) -> Self {
         let reference = DockReference(cx.weak_entity());
         cx.set_global(reference);
@@ -305,6 +312,8 @@ impl DockView {
             widgets_seen: None,
             fullscreen: false,
             edge_revealed: false,
+            slide_phase: 0.,
+            slide_frame: None,
             folder_icons: HashMap::new(),
             trash: None,
             _trash_poll: cx.spawn(async move |this, cx| {
@@ -364,6 +373,10 @@ impl DockView {
                                 if x >= fx && x < fx + fw && y < sy + sh
                                     && (y >= sy + sh - 3 || (this.edge_revealed && y >= fy)));
                         if covered != this.fullscreen || revealed != this.edge_revealed {
+                            #[cfg(windows)]
+                            if revealed && let platform::NativeHandle::Win32(hwnd) = this.handle {
+                                paw_win32::shell_role::raise_dock(hwnd);
+                            }
                             this.fullscreen = covered;
                             this.edge_revealed = revealed;
                             cx.notify();
@@ -1875,7 +1888,13 @@ impl Render for DockView {
         } else {
             0.
         };
-        self.ui.go("hide", hide_target, HIDE);
+        // Reverse along the same curve if the pointer leaves mid-slide.
+        if let Some(last) = self.slide_frame {
+            let step = now.saturating_duration_since(last).as_secs_f32() / SLIDE.as_secs_f32();
+            self.slide_phase += (hide_target - self.slide_phase).clamp(-step, step);
+        }
+        self.slide_frame = (self.slide_phase != hide_target).then_some(now);
+        let hide = self.slide_offset();
         let busy =
             self.tip_hidden || self.pressed.is_some() || self.dragged || self.drop_at.is_some();
         let tip_key = match (&self.hovered, busy) {
@@ -1895,7 +1914,8 @@ impl Render for DockView {
         let moving = self.presence.step(now)
             | self.dots.step(now)
             | self.press.step(now)
-            | self.ui.step(now);
+            | self.ui.step(now)
+            | self.slide_frame.is_some();
 
         // Layout, window coordinates. Magnification measures the pointer
         // against the resting places, so icons growing never feed back.
@@ -1988,7 +2008,7 @@ impl Render for DockView {
             || !self.launching.is_empty()
             || self.ui.get(&"tip") > 0.01;
         // Away for a full-screen app: nothing left to draw or click.
-        let hidden = self.fullscreen && self.ui.get(&"hide") > 0.995;
+        let hidden = self.fullscreen && hide > 0.995;
         let pill_shape = if hidden {
             (0, 0, 1, 1, 0)
         } else {
@@ -2007,7 +2027,6 @@ impl Render for DockView {
         let visible = (!cfg!(windows)).then_some(pill_shape);
         self.place(win_w, win_h, (input, visible), window, cx);
         // Slid down out of the window (and faded a little) when away.
-        let hide = self.ui.get(&"hide").max(0.);
         let drop_by = hide * (pill_h + 4.);
         self.pill = pill;
 
@@ -2165,10 +2184,8 @@ impl Render for DockView {
 
         // The glass.
         let area = gpui::Bounds {
-            origin: point(
-                px(self.origin.0 + pill.x),
-                px(self.origin.1 + pill.y + drop_by),
-            ),
+            // Slide the cached glass with the dock instead of uploading a new crop every frame.
+            origin: point(px(self.origin.0 + pill.x), px(self.origin.1 + pill.y)),
             size: gpui::size(px(pill.w), px(pill.h)),
         };
         let glass = crate::frost::cut(area, window, cx);
@@ -2380,7 +2397,7 @@ impl DockView {
     fn file_target(&self, point: ScreenPoint) -> Option<(SharedString, FileDrop, ScreenPoint)> {
         let at = point - self.screen_origin();
         let x = f32::from(at.x);
-        let y = f32::from(at.y) - self.ui.get(&"hide").max(0.) * (self.pill.h + 4.);
+        let y = f32::from(at.y) - self.slide_offset() * (self.pill.h + 4.);
         let (key, action, rect) = hit_file_target(self.pill, &self.placed, &self.slots, x, y)?;
         let center = self.to_screen(rect.x + rect.w / 2., rect.y + rect.h / 2.);
         Some((key, action, center))
