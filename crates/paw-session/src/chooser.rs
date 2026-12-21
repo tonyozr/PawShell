@@ -184,8 +184,8 @@ fn start_pawshell(cx: &mut App) {
 }
 
 fn session_startup() -> Option<usize> {
-    let blocked = Config::load_or_create().session.startup_blocked;
-    paw_win32::startup::run_once_per_session(&blocked)
+    let session = Config::load_or_create().session;
+    paw_win32::startup::run_once_per_session(&session.startup_blocked, session.startup_low_priority)
 }
 
 /// What the chooser is doing.

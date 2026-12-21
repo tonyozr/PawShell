@@ -3,13 +3,16 @@
 //! the Startup folders, honouring entries disabled in Task Manager's
 //! Startup page (`Explorer\StartupApproved`).
 
+mod priority;
+
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::{
-    CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
+    BELOW_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED, CreateProcessW, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, ResumeThread, STARTUPINFOW,
 };
 use windows::core::{HSTRING, PWSTR};
 
@@ -117,7 +120,17 @@ pub fn items() -> Vec<StartupItem> {
 /// Starts everything enabled, but for the programs `blocked` (their file
 /// names, as `steam.exe`: the shell's own "never at login"). Returns how
 /// many programs were started.
-pub fn run_all(blocked: &[String]) -> usize {
+///
+/// With `low_priority`, programs started from a command line (the `Run`
+/// keys) get a lowered priority, and the normal one back once they stop
+/// using the processor. Programs opened through the shell (Startup folder
+/// shortcuts, Store apps) keep the normal priority.
+pub fn run_all(blocked: &[String], low_priority: bool) -> usize {
+    let mut group = if low_priority {
+        priority::Group::new()
+    } else {
+        None
+    };
     let mut started = 0;
     for item in items() {
         if item.disabled {
@@ -135,7 +148,7 @@ pub fn run_all(blocked: &[String]) -> usize {
             continue;
         }
         started += match item.action {
-            Action::Command(command) => start_command(&item.name, &command),
+            Action::Command(command) => start_command(&item.name, &command, group.as_mut()),
             Action::Once {
                 machine,
                 value,
@@ -150,7 +163,7 @@ pub fn run_all(blocked: &[String]) -> usize {
                 // the same limit, so skip what we cannot remove rather than
                 // running it every sign-in.
                 if delete_value(root, RUN_ONCE, &value) {
-                    start_command(&item.name, &command)
+                    start_command(&item.name, &command, group.as_mut())
                 } else {
                     false
                 }
@@ -179,6 +192,11 @@ pub fn run_all(blocked: &[String]) -> usize {
                 }
             },
         } as usize;
+    }
+    if let Some(group) = group
+        && started > 0
+    {
+        group.restore_when_quiet();
     }
     started
 }
@@ -384,13 +402,19 @@ fn expand(text: &str) -> String {
 
 /// Runs a registry command line as-is (they are full command lines, often
 /// with quoted paths and arguments).
-fn start_command(name: &str, command: &str) -> bool {
+fn start_command(name: &str, command: &str, group: Option<&mut priority::Group>) -> bool {
     let mut line: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
     let startup = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
     };
     let mut info = PROCESS_INFORMATION::default();
+    // Suspended, so it joins the group before it can start anything itself.
+    let flags = if group.is_some() {
+        BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED
+    } else {
+        PROCESS_CREATION_FLAGS(0)
+    };
     let result = unsafe {
         CreateProcessW(
             None,
@@ -398,7 +422,7 @@ fn start_command(name: &str, command: &str) -> bool {
             None,
             None,
             false,
-            PROCESS_CREATION_FLAGS(0),
+            flags,
             None,
             None,
             &startup,
@@ -408,6 +432,12 @@ fn start_command(name: &str, command: &str) -> bool {
     match result {
         Ok(()) => {
             log::info!("startup: {name}: {command}");
+            if let Some(group) = group {
+                group.adopt(info.hProcess, info.dwProcessId);
+                unsafe {
+                    ResumeThread(info.hThread);
+                }
+            }
             unsafe {
                 let _ = windows::Win32::Foundation::CloseHandle(info.hProcess);
                 let _ = windows::Win32::Foundation::CloseHandle(info.hThread);
@@ -436,7 +466,7 @@ fn start_command(name: &str, command: &str) -> bool {
 /// `Explorer\SessionInfo\<session>\StartupHasBeenRun`. We read and set the
 /// same key, so Explorer started later (the dock's Files) does not run them
 /// a second time either.
-pub fn run_once_per_session(blocked: &[String]) -> Option<usize> {
+pub fn run_once_per_session(blocked: &[String], low_priority: bool) -> Option<usize> {
     let key = format!(
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\{}\StartupHasBeenRun",
         session_id()
@@ -468,7 +498,7 @@ pub fn run_once_per_session(blocked: &[String]) -> Option<usize> {
     } else {
         log::warn!("cannot mark startup as run: {status:?}");
     }
-    Some(run_all(blocked))
+    Some(run_all(blocked, low_priority))
 }
 
 fn session_id() -> u32 {
