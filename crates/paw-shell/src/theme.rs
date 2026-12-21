@@ -62,14 +62,9 @@ pub fn glass(color: Hsla) -> Hsla {
 
 #[derive(Clone, Copy)]
 pub struct Theme {
-    /// Dock: a glass pane (over the blurred wallpaper), lighter at the top.
-    pub dock_tint_top: Hsla,
-    pub dock_tint_bottom: Hsla,
+    /// Neutral translucent glass.
+    pub dock_tint: Hsla,
     pub dock_border: Rgba,
-    /// Light on the upper half of the glass, fading downwards.
-    pub dock_sheen: Hsla,
-    /// The bright line along the top rim.
-    pub dock_rim: Hsla,
     /// Icons' shadows (opacity), and the name above a hovered icon.
     pub dock_shadow: f32,
     pub dock_tip: Hsla,
@@ -116,11 +111,8 @@ impl Theme {
         );
         if dark {
             Theme {
-                dock_tint_top: hsla(240. / 360., 0.06, 0.24, 0.40),
-                dock_tint_bottom: hsla(240. / 360., 0.06, 0.12, 0.52),
-                dock_border: rgba(0xffff_ff2a),
-                dock_sheen: hsla(0., 0., 1., 0.10),
-                dock_rim: hsla(0., 0., 1., 0.22),
+                dock_tint: hsla(0., 0., 0.16, 0.25),
+                dock_border: rgba(0xffff_ff25),
                 dock_shadow: 0.5,
                 dock_tip: hsla(240. / 360., 0.05, 0.17, 0.94),
                 dock_tip_border: hsla(0., 0., 1., 0.12),
@@ -135,11 +127,8 @@ impl Theme {
             }
         } else {
             Theme {
-                dock_tint_top: hsla(0., 0., 1., 0.42),
-                dock_tint_bottom: hsla(0., 0., 0.97, 0.28),
-                dock_border: rgba(0xffff_ff90),
-                dock_sheen: hsla(0., 0., 1., 0.22),
-                dock_rim: hsla(0., 0., 1., 0.7),
+                dock_tint: hsla(0., 0., 1., 0.21),
+                dock_border: rgba(0xffff_ff40),
                 dock_shadow: 0.32,
                 dock_tip: hsla(0., 0., 0.99, 0.95),
                 dock_tip_border: hsla(0., 0., 0., 0.08),

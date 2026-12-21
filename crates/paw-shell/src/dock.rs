@@ -1,8 +1,7 @@
 //! The dock: pinned and running apps, floating above all windows.
 //!
-//! Made after the macOS dock. The pill is glass: the blurred wallpaper
-//! beneath (see `frost`), a tint, a sheen and a fine inner rim, with
-//! antialiased rounded corners. Icons carry a soft shadow; under the
+//! A translucent pane with one fine rim and rounded corners.
+//! Icons carry a soft shadow; under the
 //! pointer an app's name floats above it; pressed, an icon darkens and
 //! sinks a little; a starting app hops until its window shows; icons of
 //! apps that come and go grow in and shrink out, and the dock widens and
@@ -38,14 +37,15 @@ use crate::state::{DockItem, ShellState};
 use crate::theme::{Theme, ui_font};
 
 /// Inside the pill, left and right of the icons.
-const PAD_X: f32 = 8.;
+const PAD_X: f32 = 14.;
 /// Inside the pill, above the icons.
-const PAD_TOP: f32 = 8.;
+const PAD_TOP: f32 = 10.;
 /// Below the icons: the running dot's room.
 const DOT_SPACE: f32 = 10.;
 const DOT: f32 = 4.;
 const GAP: f32 = 6.;
 const BORDER: f32 = 1.;
+const SHADOW_PAD: f32 = 4.;
 /// The separator between pinned and other apps, and its margins.
 const SEPARATOR: f32 = 1.;
 const SEPARATOR_PAD: f32 = 5.;
@@ -95,7 +95,7 @@ pub fn pill_height(icon: f32) -> f32 {
 }
 
 fn radius(icon: f32) -> f32 {
-    (pill_height(icon) * 0.36).round()
+    (pill_height(icon) * 0.29).round()
 }
 
 /// Room above the pill, for names, hops and magnified icons.
@@ -360,7 +360,8 @@ impl DockView {
                     let alive = this.update(cx, |this, cx| {
                         let covered = match (screen, this.frame) {
                             (Some((x, y, w, h)), Some((fx, fy, fw, fh))) => {
-                                let (px_, py) = (fx + fw / 2, fy + fh - 1);
+                                // The bottom shadow can extend past the display at zero margin.
+                                let (px_, py) = (fx + fw / 2, fy + fh / 2);
                                 px_ >= x && px_ < x + w && py >= y && py < y + h
                             }
                             _ => false,
@@ -407,7 +408,7 @@ impl DockView {
         };
         let screen = display.bounds();
         let scale = window.scale_factor();
-        let margin = self.state.read(cx).config.dock.bottom_margin;
+        let margin = self.state.read(cx).config.dock.bottom_margin - SHADOW_PAD;
         let x = (f32::from(screen.origin.x) + (f32::from(screen.size.width) - w) / 2.).round();
         let y = f32::from(screen.origin.y) + f32::from(screen.size.height) - margin - h;
         self.origin = (x, y);
@@ -501,7 +502,7 @@ impl DockView {
     }
 
     /// The pointer moved over the window (window coordinates).
-    fn pointer_moved(&mut self, x: f32, y: f32, magnify: bool, cx: &mut Context<Self>) {
+    fn pointer_moved(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
         let inside = self.pill.contains(x, y) || self.placed.iter().any(|(_, r)| r.contains(x, y));
         let hovered = if inside {
             self.placed
@@ -520,7 +521,7 @@ impl DockView {
             self.hovered = hovered;
             self.tip_hidden = false;
             cx.notify();
-        } else if was_inside != inside || (inside && magnify) {
+        } else if was_inside != inside || inside {
             cx.notify();
         }
     }
@@ -1707,6 +1708,77 @@ fn prepare_art(image: &RenderImage, pixels: u32) -> Option<Art> {
     })
 }
 
+fn paint_rim(
+    bounds: gpui::Bounds<gpui::Pixels>,
+    r: f32,
+    (x, y, strength): (f32, f32, f32),
+    window: &mut Window,
+) {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    let mut paint = |left, top, width, height, alpha: f32| {
+        let mask = gpui::ContentMask {
+            bounds: gpui::Bounds {
+                origin: bounds.origin + point(px(left), px(top)),
+                size: gpui::size(px(width), px(height)),
+            },
+        };
+        window.with_content_mask(Some(mask), |window| {
+            window.paint_quad(gpui::quad(
+                bounds,
+                px(r),
+                hsla(0., 0., 1., 0.),
+                px(BORDER),
+                hsla(0., 0., 1., alpha),
+                gpui::BorderStyle::Solid,
+            ));
+        });
+    };
+    // Ambient light from above and the left, even without the pointer.
+    paint(0., 0., w, h * 0.5, 0.12);
+    paint(0., 0., r, h, 0.06);
+    if strength < 0.001 {
+        return;
+    }
+    // Sample only the rim near the cursor. Every piece clips the same
+    // rounded outline, so the highlight stays on the curve at the ends.
+    let intensity = |dx: f32, dy: f32| {
+        let d = (dx / (1.45 * h)).powi(2) + (dy / (0.85 * h)).powi(2);
+        strength * 0.72 * (1. - d).max(0.).powi(3)
+    };
+    let start = (x - 1.45 * h).max(r);
+    let end = (x + 1.45 * h).min(w - r);
+    let step = (end - start) / 40.;
+    if step > 0. {
+        for i in 0..40 {
+            let left = start + i as f32 * step;
+            for top in [0., h - BORDER] {
+                let a = intensity(left + step * 0.5 - x, top - y);
+                if a > 0.003 {
+                    paint(left, top, step, BORDER, a);
+                }
+            }
+        }
+    }
+    for left in [0., w - r] {
+        if x < left - 1.45 * h || x > left + r + 1.45 * h {
+            continue;
+        }
+        let step = h / 32.;
+        for i in 0..32 {
+            let top = i as f32 * step;
+            let cy = top + step * 0.5;
+            let dy = (cy - cy.clamp(r, h - r)).abs();
+            let inset = r - (r * r - dy * dy).max(0.).sqrt();
+            let edge = if left == 0. { inset } else { w - inset };
+            let a = intensity(edge - x, cy - y);
+            if a > 0.003 {
+                paint(left, top, r, step, a);
+            }
+        }
+    }
+}
+
 fn premultiply(image: &mut image::RgbaImage, forward: bool) {
     for p in image.pixels_mut() {
         let a = p.0[3] as u32;
@@ -1883,6 +1955,20 @@ impl Render for DockView {
             0.
         };
         self.ui.go("magnify", magnify_target, MAGNIFY);
+        if let Some((x, y)) = self.pointer {
+            for (key, value) in [("light_x", x), ("light_y", y)] {
+                if self.ui.get(&"light") < 0.001 {
+                    self.ui.set(key, value);
+                } else {
+                    self.ui.go(key, value, Feel::new(0.14, 1.));
+                }
+            }
+        }
+        self.ui.go(
+            "light",
+            if self.pointer.is_some() { 1. } else { 0. },
+            MAGNIFY,
+        );
         let hide_target = if self.fullscreen && !self.edge_revealed && !self.dragged {
             1.
         } else {
@@ -1937,7 +2023,7 @@ impl Render for DockView {
             + icon * (magnification - 1.) * MAGNIFY_REACH
             + 2. * SIDE)
             .ceil();
-        let win_h = head + pill_h;
+        let win_h = head + pill_h + SHADOW_PAD;
         let rest: Vec<(f32, f32)> = self
             .slots
             .iter()
@@ -1989,7 +2075,10 @@ impl Render for DockView {
             .zip(&scales)
             .map(|((w, p), s)| (w * s, *p))
             .collect();
-        let pill_w = content(&grown) + 2. * (PAD_X + BORDER);
+        // Keep enlarged end icons clear of the curved shoulders. The
+        // resting centres above stay fixed as the extra space opens up.
+        let edge_pad = PAD_X + (r - PAD_X).max(0.) * magnify.clamp(0., 1.);
+        let pill_w = content(&grown) + 2. * (edge_pad + BORDER);
         let pill = Rect {
             x: (win_w - pill_w) / 2.,
             y: head,
@@ -2014,10 +2103,10 @@ impl Render for DockView {
         } else {
             let s = scale_factor;
             (
-                (pill.x * s).floor() as i32,
-                (pill.y * s).floor() as i32,
-                (pill.w * s).ceil() as i32,
-                (pill.h * s).ceil() as i32,
+                ((pill.x - SHADOW_PAD) * s).floor() as i32,
+                ((pill.y - SHADOW_PAD) * s).floor() as i32,
+                ((pill.w + 2. * SHADOW_PAD) * s).ceil() as i32,
+                ((pill.h + 2. * SHADOW_PAD) * s).ceil() as i32,
                 ((r - 6.).max(0.) * s).round() as i32,
             )
         };
@@ -2027,14 +2116,14 @@ impl Render for DockView {
         let visible = (!cfg!(windows)).then_some(pill_shape);
         self.place(win_w, win_h, (input, visible), window, cx);
         // Slid down out of the window (and faded a little) when away.
-        let drop_by = hide * (pill_h + 4.);
+        let drop_by = hide * (pill_h + 2. * SHADOW_PAD);
         self.pill = pill;
 
         // The slots.
         let pixels = (icon * magnification * scale_factor).round() as u32;
         let mut children: Vec<AnyElement> = Vec::new();
         let mut placed = Vec::new();
-        let mut cursor = pill.x + BORDER + PAD_X;
+        let mut cursor = pill.x + BORDER + edge_pad;
         let slots = self.slots.clone();
         for (slot, ((w, p), s)) in slots.iter().zip(rest.iter().zip(&scales)) {
             let x = cursor;
@@ -2182,76 +2271,34 @@ impl Render for DockView {
             window.request_animation_frame();
         }
 
-        // The glass.
-        let area = gpui::Bounds {
-            // Slide the cached glass with the dock instead of uploading a new crop every frame.
-            origin: point(px(self.origin.0 + pill.x), px(self.origin.1 + pill.y)),
-            size: gpui::size(px(pill.w), px(pill.h)),
-        };
-        let glass = crate::frost::cut(area, window, cx);
-        let layer = || div().absolute().top_0().left_0().size_full().rounded(px(r));
+        // Draw the fill and edge on the same rounded quad so they share
+        // the exact corner contour at every scale.
+        let light = (
+            self.ui.get(&"light_x") - pill.x,
+            self.ui.get(&"light_y") - pill.y - drop_by,
+            self.ui.get(&"light").clamp(0., 1.),
+        );
         let pill_el = div()
             .absolute()
             .left(px(pill.x))
             .top(px(pill.y))
             .w(px(pill.w))
             .h(px(pill.h))
-            .when_some(glass, |d, glass| {
-                d.child(
-                    img(glass)
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .rounded(px(r))
-                        .opacity(crate::frost::DOCK_GLASS),
-                )
-            })
-            .child(layer().bg(linear_gradient(
-                180.,
-                linear_color_stop(theme.dock_tint_top, 0.),
-                linear_color_stop(theme.dock_tint_bottom, 1.),
-            )))
-            // Light falling on the upper half of the glass.
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .w_full()
-                    .h(px(pill.h * 0.5))
-                    .rounded_t(px(r))
-                    .bg(linear_gradient(
-                        180.,
-                        linear_color_stop(theme.dock_sheen, 0.),
-                        linear_color_stop(hsla(0., 0., 1., 0.), 1.),
-                    )),
-            )
+            .rounded(px(r))
+            .border(px(BORDER))
+            .border_color(theme.dock_border)
+            .bg(theme.dock_tint)
+            .shadow(vec![BoxShadow {
+                color: hsla(0., 0., 0., 0.14),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(3.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
             .when(self.file_hover.as_deref() == Some("desktop-pin"), |d| {
-                d.child(layer().bg(hsla(0., 0., 1., 0.15)))
-            })
-            // The rim: a fine edge, lit along the top, a touch darker below.
-            .child(
-                layer()
-                    .border(px(BORDER))
-                    .border_color(theme.dock_border)
-                    .shadow(vec![
-                        BoxShadow {
-                            color: theme.dock_rim,
-                            offset: point(px(0.), px(1.)),
-                            blur_radius: px(0.5),
-                            spread_radius: px(0.),
-                            inset: true,
-                        },
-                        BoxShadow {
-                            color: hsla(0., 0., 0., 0.08),
-                            offset: point(px(0.), px(-1.)),
-                            blur_radius: px(1.),
-                            spread_radius: px(0.),
-                            inset: true,
-                        },
-                    ]),
-            );
+                d.border_color(hsla(0., 0., 1., 0.85))
+                    .bg(hsla(0., 0., 1., 0.32))
+            });
 
         div()
             .id("dock")
@@ -2266,13 +2313,26 @@ impl Render for DockView {
                     .size_full()
                     .opacity(1. - 0.4 * hide.min(1.))
                     .child(pill_el)
+                    .child(
+                        gpui::canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                paint_rim(bounds, r, light, window);
+                            },
+                        )
+                        .absolute()
+                        .left(px(pill.x))
+                        .top(px(pill.y))
+                        .w(px(pill.w))
+                        .h(px(pill.h)),
+                    )
                     .children(children)
                     .children(tip),
             )
             .children(self.previews.iter().map(|p| p.render(self.screen_origin())))
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                 let p = event.position;
-                this.pointer_moved(f32::from(p.x), f32::from(p.y), magnify_on, cx)
+                this.pointer_moved(f32::from(p.x), f32::from(p.y), cx)
             }))
             // While pressed or dragging the dock holds the pointer: moves
             // outside the window come too, but only to a window-wide
@@ -2397,7 +2457,7 @@ impl DockView {
     fn file_target(&self, point: ScreenPoint) -> Option<(SharedString, FileDrop, ScreenPoint)> {
         let at = point - self.screen_origin();
         let x = f32::from(at.x);
-        let y = f32::from(at.y) - self.slide_offset() * (self.pill.h + 4.);
+        let y = f32::from(at.y) - self.slide_offset() * (self.pill.h + 2. * SHADOW_PAD);
         let (key, action, rect) = hit_file_target(self.pill, &self.placed, &self.slots, x, y)?;
         let center = self.to_screen(rect.x + rect.w / 2., rect.y + rect.h / 2.);
         Some((key, action, center))
