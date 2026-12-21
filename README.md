@@ -24,7 +24,8 @@ cargo run --release
 ```
 
 For Desktop Files, build `cargo build -p paw-desktopfiles` in the same profile
-as the shell. Installers include it. Click **Desktop Files** in Control Center
+as the shell, and for [XStage](https://github.com/tonyozr/XStage), the stage
+manager in Control Center, `cargo build -p paw-xstage`. Installers include both. Click **Desktop Files** in Control Center
 to show or hide icons on the primary display. Right-click the tile to choose
 files, folders, local disks, external disks, optical media and network volumes.
 Enable **Show Hidden Files** to see hidden items at half opacity. Choose
@@ -244,8 +245,9 @@ status_order = ["pawshell:volume", "pawshell:keyboard"]
 # Status items kept in Control Center as tiles (drag them onto its icon),
 # and the order of its small tiles (drag them around in it). A tray icon
 # moved in is also recorded as [[tray]] (how to start it again); the shell
-# starts those that are not already up after sign-in. First run pins the
-# Appearance demo (paw-theme) here.
+# starts those that are not already up after sign-in. Appearance (paw-theme)
+# and XStage (a stage manager, off until its tile is clicked) are put here
+# once; drag them out to remove them.
 control_center = []
 tile_order = []
 
@@ -306,6 +308,7 @@ Not every feature exists on every platform yet: see *Platform support* in
 | `paw-ui`          | shared GPUI bits: embedded assets (paw animation), icon conversion |
 | `paw-shell`       | the GPUI app: desktop + menu bar (GPUI-drawn menus), dock |
 | `paw-desktopfiles` | desktop directory and volume watcher, X11 previews |
+| `paw-xstage`      | `xstage`: the stage manager, from its own repository |
 | `paw-session`     | `pawsession`: session chooser started instead of Explorer, see docs/SESSION.md |
 | `xtask`           | `cargo xtask install` / `uninstall`: the project's tasks |
 

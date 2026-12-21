@@ -74,6 +74,12 @@
         <RegistryValue Root="HKCU" Key="Software\PawShell\Installer" Name="DesktopFiles"
           Type="integer" Value="1" KeyPath="yes" />
       </Component>
+      <Component Id="XStage" Guid="{0F99E8D9-C9E5-44CF-B4C9-7E7F1E832F64}">
+        <File Id="xstage.exe" Source="$(SourceDir)\xstage.exe" />
+        <File Id="xstage.pdb" Source="$(SourceDir)\xstage.pdb" />
+        <RegistryValue Root="HKCU" Key="Software\PawShell\Installer" Name="XStage"
+          Type="integer" Value="1" KeyPath="yes" />
+      </Component>
     </ComponentGroup>
 
     <Feature Id="Main">
@@ -84,7 +90,7 @@
          moved aside, as `cargo xtask install` does: Windows cannot replace
          a running program. pawsession clears them at its next start. -->
     <CustomAction Id="MakeRoom" Directory="INSTALLFOLDER"
-      ExeCommand="[SystemFolder]cmd.exe /d /c &quot;for %f in (pawshell.exe pawsession.exe paw-widgets.exe paw-theme.exe paw-desktopfiles.exe pawshell.pdb pawsession.pdb paw_widgets.pdb paw_theme.pdb paw_desktopfiles.pdb) do if exist %f move /y %f %f.old-%random%&quot;"
+      ExeCommand="[SystemFolder]cmd.exe /d /c &quot;for %f in (paw*.exe paw*.pdb xstage.exe xstage.pdb) do if exist %f move /y %f %f.old-%random%&quot;"
       Execute="immediate" Return="ignore" />
 
     <!-- The session: made this user's shell; Explorer again on removal

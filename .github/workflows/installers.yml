@@ -52,7 +52,7 @@ jobs:
             exit $p.ExitCode
           }
           $dir = Join-Path $env:LOCALAPPDATA 'Programs\PawShell'
-          foreach ($f in 'pawshell.exe', 'pawsession.exe') {
+          foreach ($f in 'pawshell.exe', 'pawsession.exe', 'xstage.exe') {
             if (-not (Test-Path (Join-Path $dir $f))) { throw "$f not installed" }
           }
           $shell = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon').Shell
@@ -61,7 +61,7 @@ jobs:
           foreach ($args in @('/i', '/f')) {
             $p = Start-Process msiexec -ArgumentList $args, $msi.FullName, '/qn' -Wait -PassThru
             if ($p.ExitCode -ne 0) { throw "msiexec $args exited $($p.ExitCode)" }
-            foreach ($f in 'pawshell.exe', 'pawsession.exe') {
+            foreach ($f in 'pawshell.exe', 'pawsession.exe', 'xstage.exe') {
               if (-not (Test-Path (Join-Path $dir $f))) { throw "$f gone after msiexec $args" }
             }
           }
@@ -104,6 +104,7 @@ jobs:
           sh "$run" --no-session
           test -x "$PREFIX/bin/pawshell"
           test -x "$PREFIX/bin/pawshell-session"
+          test -x "$PREFIX/bin/xstage"
           sh "$run" --uninstall
           test ! -e "$PREFIX/bin/pawshell"
       - uses: actions/upload-artifact@v4
@@ -138,6 +139,7 @@ jobs:
             pkg add "$pkg"
             test -x /usr/local/bin/pawshell
             test -x /usr/local/bin/pawshell-session
+            test -x /usr/local/bin/xstage
             test -f /usr/local/share/xsessions/pawshell.desktop
             pkg delete -y pawshell
             test ! -e /usr/local/bin/pawshell

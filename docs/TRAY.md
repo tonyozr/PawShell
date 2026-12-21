@@ -33,7 +33,14 @@ OS login items (Startup folder / `Run` on Windows) still work: the shell
 only starts what did not come up. Dropping a tray icon on the dock Trash
 still blocks that executable from session startup.
 
-## Demo: `paw-theme`
+## Shipped with PawShell
+
+The shell puts these in Control Center by itself, each once: on the first
+run, or on the first start of a version that brings a new one
+(`menubar.tiles_offered` lists those it has put there). Drag a tile out of
+Control Center and it stays out.
+
+### Appearance: `paw-theme`
 
 Shipped next to `pawshell` (MSI, `cargo xtask install`, `install.sh`). A
 status icon titled **Appearance**; a click toggles light and dark
@@ -41,5 +48,14 @@ status icon titled **Appearance**; a click toggles light and dark
 `color-scheme`). Tooltip detail is `Light` or `Dark`, so the Control
 Center tile shows that as its second line.
 
-On first run (no `[[tray]]` yet) the shell pins it in Control Center and
-records its command, then starts it like any other companion.
+It came before `tiles_offered`: only the first run (no `[[tray]]` yet) pins it.
+
+### XStage: `xstage`
+
+[XStage](https://github.com/tonyozr/XStage), a stage manager with a
+repository of its own. `crates/paw-xstage` is its program, built from there
+as a Cargo git dependency; the commit is pinned in its `Cargo.toml`. To ship
+a newer one, change `rev` and run `cargo update -p xstage`.
+
+It is an X client, so it is pinned only when PawShell's X server runs. It
+starts Disabled: a click on its tile turns it on, and XStage remembers that.

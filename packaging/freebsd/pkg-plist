@@ -3,6 +3,7 @@ bin/pawshell-session
 bin/paw-widgets
 bin/paw-theme
 bin/paw-desktopfiles
+bin/xstage
 %%DATADIR%%/openbox/rc.xml
 %%DATADIR%%/picom.conf
 share/xdg-desktop-portal/pawshell-portals.conf

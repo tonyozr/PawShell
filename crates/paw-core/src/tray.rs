@@ -136,6 +136,27 @@ pub const THEME_DEMO: BuiltInTray = BuiltInTray {
     program: "paw-theme",
 };
 
+/// XStage, the stage manager: an X client, so its icon is an XEmbed one of
+/// our X server on every platform.
+pub const XSTAGE: BuiltInTray = BuiltInTray {
+    key: "tray:xembed:XStage#xstage",
+    title: "XStage",
+    program: "xstage",
+};
+
+/// The tray apps shipped next to the shell, each put in Control Center once.
+pub const BUILT_IN: [&BuiltInTray; 2] = [&THEME_DEMO, &XSTAGE];
+
+/// Those to put in Control Center now: not `offered` before. The theme demo
+/// is older than that list: only the `first_run` puts it there.
+pub fn to_offer(offered: &[String], first_run: bool) -> Vec<&'static BuiltInTray> {
+    BUILT_IN
+        .into_iter()
+        .filter(|b| !offered.iter().any(|o| o == b.program))
+        .filter(|b| first_run || b.key != THEME_DEMO.key)
+        .collect()
+}
+
 /// A tray companion that comes with PawShell.
 pub struct BuiltInTray {
     pub key: &'static str,
@@ -143,17 +164,32 @@ pub struct BuiltInTray {
     pub program: &'static str,
 }
 
-/// How the built-in theme demo is started (the program next to the shell).
-pub fn theme_demo_command() -> Option<Vec<String>> {
-    let name = format!("{}{}", THEME_DEMO.program, std::env::consts::EXE_SUFFIX);
-    let path = std::env::current_exe().ok()?.parent()?.join(name);
-    path.exists()
-        .then(|| vec![path.to_string_lossy().into_owned()])
+impl BuiltInTray {
+    /// How it is started: the program next to the shell, when it is there.
+    pub fn command(&self) -> Option<Vec<String>> {
+        let name = format!("{}{}", self.program, std::env::consts::EXE_SUFFIX);
+        let path = std::env::current_exe().ok()?.parent()?.join(name);
+        path.exists()
+            .then(|| vec![path.to_string_lossy().into_owned()])
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn built_in_tiles_are_offered_once() {
+        let programs = |offered: &[&str], first_run| -> Vec<&str> {
+            let offered: Vec<String> = offered.iter().map(|o| o.to_string()).collect();
+            let offer = to_offer(&offered, first_run);
+            offer.iter().map(|b| b.program).collect()
+        };
+        assert_eq!(programs(&[], true), ["paw-theme", "xstage"]);
+        // An update of a PawShell that had only the theme demo.
+        assert_eq!(programs(&[], false), ["xstage"]);
+        assert!(programs(&["xstage"], false).is_empty());
+    }
 
     #[test]
     fn remember_and_forget() {

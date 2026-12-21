@@ -20,7 +20,7 @@ pub struct Config {
     #[serde(rename = "widget", skip_serializing_if = "Option::is_none")]
     pub widgets: Option<Vec<crate::widgets::Widget>>,
     /// Tray apps kept in Control Center (see `tray`): none yet: never
-    /// any (the first run puts the theme demo there).
+    /// any (the first run puts those that come with PawShell there).
     #[serde(rename = "tray", skip_serializing_if = "Option::is_none")]
     pub trays: Option<Vec<crate::tray::TrayCompanion>>,
 }
@@ -108,6 +108,10 @@ pub struct MenuBarConfig {
     /// Order of the small tiles in Control Center (Do Not Disturb,
     /// keyboard, and the app icons moved in), rearranged by dragging them.
     pub tile_order: Vec<String>,
+    /// Programs that come with PawShell whose tile was put in Control
+    /// Center (see `tray::BUILT_IN`): once each, so one taken out stays out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tiles_offered: Vec<String>,
     /// Show notification banners.
     pub notifications: bool,
 }
@@ -121,6 +125,7 @@ impl Default for MenuBarConfig {
             status_order: vec!["pawshell:volume".into(), "pawshell:keyboard".into()],
             control_center: Vec::new(),
             tile_order: Vec::new(),
+            tiles_offered: Vec::new(),
             notifications: true,
         }
     }

@@ -104,12 +104,13 @@ fn install_dir() -> anyhow::Result<PathBuf> {
 
 /// The programs installed, with their debug symbols (crash backtraces).
 #[cfg(windows)]
-const PROGRAMS: [&str; 5] = [
+const PROGRAMS: [&str; 6] = [
     "pawshell",
     "pawsession",
     "paw-widgets",
     "paw-theme",
     "paw-desktopfiles",
+    "xstage",
 ];
 
 #[cfg(windows)]
@@ -131,6 +132,8 @@ fn install(root: &Path, rest: &[String]) -> anyhow::Result<()> {
         "paw-theme",
         "-p",
         "paw-desktopfiles",
+        "-p",
+        "paw-xstage",
     ]))?;
 
     let dir = install_dir()?;
@@ -307,6 +310,8 @@ fn dist(root: &Path) -> anyhow::Result<()> {
         "paw-theme",
         "-p",
         "paw-desktopfiles",
+        "-p",
+        "paw-xstage",
     ]))?;
     let dist = root.join("target").join("dist");
     let stage = dist.join("windows");
@@ -368,13 +373,21 @@ fn dist(root: &Path) -> anyhow::Result<()> {
         "paw-theme",
         "-p",
         "paw-desktopfiles",
+        "-p",
+        "paw-xstage",
     ]))?;
     let dist = root.join("target").join("dist");
     let stage = dist.join("linux");
     fresh_dir(&stage)?;
     // As in the sources: install.sh finds target/release/pawshell.
     std::fs::create_dir_all(stage.join("target/release"))?;
-    for program in ["pawshell", "paw-widgets", "paw-theme", "paw-desktopfiles"] {
+    for program in [
+        "pawshell",
+        "paw-widgets",
+        "paw-theme",
+        "paw-desktopfiles",
+        "xstage",
+    ] {
         std::fs::copy(
             root.join("target/release").join(program),
             stage.join("target/release").join(program),
@@ -431,6 +444,8 @@ fn dist(root: &Path) -> anyhow::Result<()> {
         "paw-theme",
         "-p",
         "paw-desktopfiles",
+        "-p",
+        "paw-xstage",
     ]))?;
     let dist = root.join("target").join("dist");
     let work = dist.join("freebsd");

@@ -1,0 +1,17 @@
+[package]
+name = "paw-xstage"
+description = "XStage, the stage manager, built to ship with PawShell."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "xstage"
+path = "src/main.rs"
+
+[dependencies]
+# A project of its own. The commit is pinned; to ship a newer one, change
+# `rev` (and run `cargo update -p xstage`).
+xstage = { git = "https://github.com/tonyozr/XStage", rev = "00a4257c456e782ea752f9a707f980b3a3f4d555" }

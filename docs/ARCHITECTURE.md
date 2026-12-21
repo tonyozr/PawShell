@@ -156,8 +156,9 @@ dragged out of the panel.
   icon, app name, tooltip; a click is the icon's click), listed in
   `menubar.control_center`; how to start each again is kept as `[[tray]]`
   (like `[[widget]]` for dockapps) and the shell starts them when they are
-  not already up after sign-in (`paw-shell/src/companions.rs`). First run
-  pins the shipped `paw-theme` demo (light/dark appearance). Small tiles
+  not already up after sign-in (`paw-shell/src/companions.rs`). The shipped
+  `paw-theme` (light/dark appearance) and XStage (`paw-xstage`, a stage
+  manager from its own repository) are pinned once. Small tiles
   are reordered by dragging (`menubar.tile_order`) and dropped on the strip
   shown while dragging to go back to the menu bar. WinRT and COM
   reads run on threads of their own (MTA): GPUI's pool threads may be STA.

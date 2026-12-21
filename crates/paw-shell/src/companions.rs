@@ -7,7 +7,7 @@ use std::process::Child;
 use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext as _, Context, Entity, Global, Task};
-use paw_core::tray::{self as model, THEME_DEMO, TrayCompanionsFile};
+use paw_core::tray::{self as model, TrayCompanionsFile, XSTAGE};
 
 use crate::state::{ShellState, TrayItem};
 
@@ -67,9 +67,8 @@ pub fn start(state: Entity<ShellState>, cx: &mut App) {
 impl Companions {
     fn new(state: Entity<ShellState>, cx: &mut Context<Self>) -> Self {
         let (mut file, first_run) = TrayCompanionsFile::load();
-        if first_run {
-            seed_first_run(&mut file, &state, cx);
-        } else if repair_theme_demo(&mut file) {
+        offer_built_in(&mut file, first_run, &state, cx);
+        if repair_built_in(&mut file) {
             // An empty command stays Off and is never learned: the icon
             // only reports its command while it is running.
             if let Err(err) = file.save() {
@@ -288,79 +287,89 @@ pub fn placeholders(cx: &App) -> Vec<(String, String, Status)> {
     }
 }
 
-/// Argv to store. The built-in theme demo is the program next to the
-/// shell when the tray host has not reported a command yet (Linux status
-/// items, until their process is known).
+/// Argv to store. A shipped app is the program next to the shell when the
+/// tray host has not reported a command yet (Linux status items, until
+/// their process is known).
 fn launch_of(key: &str, command: Option<Vec<String>>) -> Vec<String> {
     let command = command.unwrap_or_default();
     if !command.is_empty() {
         return command;
     }
-    if key == THEME_DEMO.key {
-        return model::theme_demo_command().unwrap_or_default();
-    }
-    command
+    let built_in = model::BUILT_IN.into_iter().find(|b| b.key == key);
+    built_in.and_then(|b| b.command()).unwrap_or_default()
 }
 
-/// Fills a saved Appearance entry that has no command, so a restart
-/// starts it instead of leaving the tile Off.
-fn repair_theme_demo(file: &mut TrayCompanionsFile) -> bool {
-    let Some(row) = file.get_mut(THEME_DEMO.key) else {
-        return false;
-    };
-    if !row.command.is_empty() {
-        return false;
+/// Fills the saved entries of shipped apps that have no command, so a
+/// restart starts them instead of leaving the tile Off.
+fn repair_built_in(file: &mut TrayCompanionsFile) -> bool {
+    let mut changed = false;
+    for app in model::BUILT_IN {
+        let Some(row) = file.get_mut(app.key).filter(|r| r.command.is_empty()) else {
+            continue;
+        };
+        let Some(command) = app.command() else {
+            continue;
+        };
+        log::info!(
+            "tray companions: {} had no command; using {}",
+            app.title,
+            command.join(" ")
+        );
+        row.command = command;
+        if row.title.is_empty() {
+            row.title = app.title.into();
+        }
+        row.autostart = true;
+        changed = true;
     }
-    let Some(command) = model::theme_demo_command() else {
-        return false;
-    };
-    log::info!(
-        "tray companions: appearance had no command; using {}",
-        command.join(" ")
-    );
-    row.command = command;
-    if row.title.is_empty() {
-        row.title = THEME_DEMO.title.into();
-    }
-    row.autostart = true;
-    true
+    changed
 }
 
-fn seed_first_run(
+/// Puts the tray apps shipped with the shell in Control Center, each once:
+/// on the first run, and on the first start of a version that has a new one.
+fn offer_built_in(
     file: &mut TrayCompanionsFile,
+    first_run: bool,
     state: &Entity<ShellState>,
     cx: &mut Context<Companions>,
 ) {
-    let Some(command) = model::theme_demo_command() else {
-        // Still record an empty file so first-run does not fire again
-        // every start when the demo binary is missing.
-        if let Err(err) = file.save() {
-            log::warn!("tray companions: {err:#}");
+    let offered = state.read(cx).config.menubar.tiles_offered.clone();
+    let mut added = Vec::new();
+    for app in model::to_offer(&offered, first_run) {
+        // Not without our X server: XStage would have nowhere to run.
+        if app.key == XSTAGE.key && crate::xtray::server().is_none() {
+            continue;
         }
-        return;
-    };
-    file.trays.push(model::TrayCompanion {
-        key: THEME_DEMO.key.into(),
-        command,
-        title: THEME_DEMO.title.into(),
-        autostart: true,
-    });
-    if let Err(err) = file.save() {
+        let Some(command) = app.command() else {
+            continue;
+        };
+        // Kept there already when the user had put it there.
+        file.remember(app.key, command, app.title);
+        added.push(app);
+    }
+    // On the first run also with nothing added, so that it is not the
+    // first any more.
+    if (!added.is_empty() || first_run)
+        && let Err(err) = file.save()
+    {
         log::warn!("tray companions: {err:#}");
     }
+    if added.is_empty() {
+        return;
+    }
     state.update(cx, |state, _| {
-        if !state.in_control_center(THEME_DEMO.key) {
-            state
-                .config
-                .menubar
-                .control_center
-                .push(THEME_DEMO.key.into());
-            let list = state.config.menubar.control_center.clone();
-            let mut on_disk = paw_core::config::Config::load_or_create();
-            on_disk.menubar.control_center = list;
-            if let Err(err) = on_disk.save() {
-                log::warn!("saving Control Center items: {err:#}");
+        let menubar = &mut state.config.menubar;
+        for app in added {
+            if !menubar.control_center.iter().any(|k| k == app.key) {
+                menubar.control_center.push(app.key.into());
             }
+            menubar.tiles_offered.push(app.program.into());
+        }
+        let mut on_disk = paw_core::config::Config::load_or_create();
+        on_disk.menubar.control_center = menubar.control_center.clone();
+        on_disk.menubar.tiles_offered = menubar.tiles_offered.clone();
+        if let Err(err) = on_disk.save() {
+            log::warn!("saving Control Center items: {err:#}");
         }
     });
 }
