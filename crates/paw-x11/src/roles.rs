@@ -8,7 +8,7 @@ use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ConfigureWindowAux, ConnectionExt, Gravity,
-    InputFocus, MapState, PropMode, Rectangle, Window,
+    PropMode, Rectangle, Window,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -124,66 +124,6 @@ impl RoleClient {
         self.conn.map_window(window)?;
         self.conn.flush()?;
         Ok(())
-    }
-
-    /// Gives the keyboard to one of our pop-ups (menus, panels: override-
-    /// redirect, so no window manager focuses them), and gives it back to
-    /// the window that had it once the pop-up is gone.
-    pub fn take_focus(&'static self, window: Window) {
-        let previous = self
-            .conn
-            .get_input_focus()
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map(|r| r.focus)
-            .filter(|&w| w > 1 && w != self.root);
-        let spawned = std::thread::Builder::new()
-            .name("paw-x11-focus".into())
-            .spawn(move || {
-                let viewable = || {
-                    self.conn
-                        .get_window_attributes(window)
-                        .ok()
-                        .and_then(|c| c.reply().ok())
-                        .is_some_and(|a| a.map_state == MapState::VIEWABLE)
-                };
-                // GPUI maps the window on its own connection: wait for it.
-                let mut tries = 0;
-                while !viewable() {
-                    tries += 1;
-                    if tries > 50 {
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                let _ = self
-                    .conn
-                    .set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
-                let _ = self.conn.flush();
-                while viewable() {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                // Gone: the keyboard went to its parent, the root. Give it
-                // back, unless something else took it meanwhile.
-                let focus = self
-                    .conn
-                    .get_input_focus()
-                    .ok()
-                    .and_then(|c| c.reply().ok())
-                    .map(|r| r.focus);
-                let lost = focus.is_none_or(|f| f <= 1 || f == self.root || f == window);
-                if lost && let Some(previous) = previous {
-                    let _ = self.conn.set_input_focus(
-                        InputFocus::PARENT,
-                        previous,
-                        x11rb::CURRENT_TIME,
-                    );
-                    let _ = self.conn.flush();
-                }
-            });
-        if let Err(err) = spawned {
-            log::warn!("focus thread: {err}");
-        }
     }
 
     /// True when a compositing manager runs (`_NET_WM_CM_Sn` is owned):

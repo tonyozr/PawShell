@@ -48,31 +48,33 @@ opt-level = 2
 [profile.release]
 debug = "line-tables-only"
 
-# GPUI 0.3.0 with three fixes of ours, as commits on the `pawshell` branch
+# GPUI 0.3.0 with four fixes of ours, as commits on the `pawshell` branch
 # of our fork (https://github.com/tonyozr/gpui), on top of its v0.3.0 tag:
 # - variable fonts drawn at the requested weight (bold was regular with
 #   Fedora's Adwaita Sans, Cantarell, Noto Sans);
 # - gpui_platform_linux builds on FreeBSD (cfgs GPUI kept for Linux);
 # - an X11 display's size as it is now, not as it was at connection.
+# - X11 pop-ups that ask for focus grab the keyboard, as menus do, so the
+#   window that has the focus keeps it (and stays drawn focused).
 # Every GPUI crate comes from there, so that they are one set. To drop
 # once GPUI has these (they are worth sending upstream). The commit is
 # pinned here; to move to a new one, change `rev` (see docs/GPUI.md).
 [patch.crates-io]
-gpui = { git = "https://github.com/tonyozr/gpui", rev = "4e04a6d7a600d4deb9a12246f19e4e972874be34" }
-gpui-macros = { git = "https://github.com/tonyozr/gpui", rev = "4e04a6d7a600d4deb9a12246f19e4e972874be34" }
-gpui_derive_refineable = { git = "https://github.com/tonyozr/gpui", rev = "4e04a6d7a600d4deb9a12246f19e4e972874be34" }
-gpui_http_client = { git = "https://github.com/tonyozr/gpui", rev = "4e04a6d7a600d4deb9a12246f19e4e972874be34" }
-gpui_platform = { git = "https://github.com/tonyozr/gpui", rev = "4e04a6d7a600d4deb9a12246f19e4e972874be34" }
-gpui_platform_apple = { git = "https://github.com/tonyozr/gpui", rev = "4e04a6d7a600d4deb9a12246f19e4e972874be34" }
-gpui_platform_ios = { git = "https://github.com/tonyozr/gpui", rev = "4e04a6d7a600d4deb9a12246f19e4e972874be34" }
-gpui_platform_linux = { git = "https://github.com/tonyozr/gpui", rev = "4e04a6d7a600d4deb9a12246f19e4e972874be34" }
-gpui_platform_macos = { git = "https://github.com/tonyozr/gpui", rev = "4e04a6d7a600d4deb9a12246f19e4e972874be34" }
-gpui_platform_web = { git = "https://github.com/tonyozr/gpui", rev = "4e04a6d7a600d4deb9a12246f19e4e972874be34" }
-gpui_platform_windows = { git = "https://github.com/tonyozr/gpui", rev = "4e04a6d7a600d4deb9a12246f19e4e972874be34" }
-gpui_refineable = { git = "https://github.com/tonyozr/gpui", rev = "4e04a6d7a600d4deb9a12246f19e4e972874be34" }
-gpui_renderer_d3d11 = { git = "https://github.com/tonyozr/gpui", rev = "4e04a6d7a600d4deb9a12246f19e4e972874be34" }
-gpui_renderer_wgpu = { git = "https://github.com/tonyozr/gpui", rev = "4e04a6d7a600d4deb9a12246f19e4e972874be34" }
-gpui_scheduler = { git = "https://github.com/tonyozr/gpui", rev = "4e04a6d7a600d4deb9a12246f19e4e972874be34" }
-gpui_shared_string = { git = "https://github.com/tonyozr/gpui", rev = "4e04a6d7a600d4deb9a12246f19e4e972874be34" }
-gpui_sum_tree = { git = "https://github.com/tonyozr/gpui", rev = "4e04a6d7a600d4deb9a12246f19e4e972874be34" }
-gpui_util = { git = "https://github.com/tonyozr/gpui", rev = "4e04a6d7a600d4deb9a12246f19e4e972874be34" }
+gpui = { git = "https://github.com/tonyozr/gpui", rev = "4b1b2e7d1340b13017314d771ea4841ecf89baf8" }
+gpui-macros = { git = "https://github.com/tonyozr/gpui", rev = "4b1b2e7d1340b13017314d771ea4841ecf89baf8" }
+gpui_derive_refineable = { git = "https://github.com/tonyozr/gpui", rev = "4b1b2e7d1340b13017314d771ea4841ecf89baf8" }
+gpui_http_client = { git = "https://github.com/tonyozr/gpui", rev = "4b1b2e7d1340b13017314d771ea4841ecf89baf8" }
+gpui_platform = { git = "https://github.com/tonyozr/gpui", rev = "4b1b2e7d1340b13017314d771ea4841ecf89baf8" }
+gpui_platform_apple = { git = "https://github.com/tonyozr/gpui", rev = "4b1b2e7d1340b13017314d771ea4841ecf89baf8" }
+gpui_platform_ios = { git = "https://github.com/tonyozr/gpui", rev = "4b1b2e7d1340b13017314d771ea4841ecf89baf8" }
+gpui_platform_linux = { git = "https://github.com/tonyozr/gpui", rev = "4b1b2e7d1340b13017314d771ea4841ecf89baf8" }
+gpui_platform_macos = { git = "https://github.com/tonyozr/gpui", rev = "4b1b2e7d1340b13017314d771ea4841ecf89baf8" }
+gpui_platform_web = { git = "https://github.com/tonyozr/gpui", rev = "4b1b2e7d1340b13017314d771ea4841ecf89baf8" }
+gpui_platform_windows = { git = "https://github.com/tonyozr/gpui", rev = "4b1b2e7d1340b13017314d771ea4841ecf89baf8" }
+gpui_refineable = { git = "https://github.com/tonyozr/gpui", rev = "4b1b2e7d1340b13017314d771ea4841ecf89baf8" }
+gpui_renderer_d3d11 = { git = "https://github.com/tonyozr/gpui", rev = "4b1b2e7d1340b13017314d771ea4841ecf89baf8" }
+gpui_renderer_wgpu = { git = "https://github.com/tonyozr/gpui", rev = "4b1b2e7d1340b13017314d771ea4841ecf89baf8" }
+gpui_scheduler = { git = "https://github.com/tonyozr/gpui", rev = "4b1b2e7d1340b13017314d771ea4841ecf89baf8" }
+gpui_shared_string = { git = "https://github.com/tonyozr/gpui", rev = "4b1b2e7d1340b13017314d771ea4841ecf89baf8" }
+gpui_sum_tree = { git = "https://github.com/tonyozr/gpui", rev = "4b1b2e7d1340b13017314d771ea4841ecf89baf8" }
+gpui_util = { git = "https://github.com/tonyozr/gpui", rev = "4b1b2e7d1340b13017314d771ea4841ecf89baf8" }

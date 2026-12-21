@@ -100,10 +100,10 @@ pub fn apply_role(handle: NativeHandle, role: ShellRole) {
                 let role = match role {
                     ShellRole::Desktop => paw_x11::roles::ShellRole::Desktop,
                     ShellRole::Dock => paw_x11::roles::ShellRole::Dock,
-                    // GPUI pop-ups are already override-redirect on X11;
-                    // menus and panels take the keyboard, banners never.
-                    ShellRole::Menu => return client.take_focus(xid),
-                    ShellRole::Banner => return,
+                    // GPUI pop-ups are already override-redirect on X11,
+                    // and those that ask for focus (menus, panels) grab the
+                    // keyboard, so the window that has the focus keeps it.
+                    ShellRole::Menu | ShellRole::Banner => return,
                 };
                 if let Err(err) = client.apply(xid, role) {
                     log::warn!("X11: cannot apply {role:?} role: {err:#}");
