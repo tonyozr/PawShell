@@ -43,7 +43,7 @@ const ICON_FETCH: u32 = 128;
 /// Installed apps and their icons, kept between openings.
 pub struct Catalog {
     apps: Vec<AppEntry>,
-    icons: HashMap<PathBuf, Option<Arc<RenderImage>>>,
+    icons: HashMap<PathBuf, Arc<RenderImage>>,
     refreshing: bool,
 }
 
@@ -99,10 +99,11 @@ pub fn refresh(cx: &mut App) {
                         .background_spawn(async move {
                             chunk
                                 .into_iter()
-                                .map(|target| {
+                                // Without an icon: asked again next time.
+                                .filter_map(|target| {
                                     let icon = platform::file_icon(&target, ICON_FETCH)
                                         .and_then(paw_ui::render_image);
-                                    (target, icon)
+                                    Some((target, icon?))
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -271,13 +272,7 @@ impl AppsView {
         }
         self.dragging = true;
         self.press = None;
-        let icon = self
-            .catalog
-            .read(cx)
-            .icons
-            .get(&app.target)
-            .cloned()
-            .flatten();
+        let icon = self.catalog.read(cx).icons.get(&app.target).cloned();
         crate::drag::start(
             crate::drag::Payload::App {
                 name: app.name.clone(),
@@ -599,7 +594,7 @@ impl Render for AppsView {
             let mut line = div().flex().flex_none().h(px(CELL_H));
             for (col, app) in chunk.iter().enumerate() {
                 let index = row * COLUMNS + col;
-                let icon = catalog.icons.get(&app.target).cloned().flatten();
+                let icon = catalog.icons.get(&app.target).cloned();
                 let name: SharedString = app.name.clone().into();
                 let app = app.clone();
                 line = line.child(

@@ -1,6 +1,9 @@
 //! Icon extraction: shell images for files, HICON for windows.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use paw_core::IconData;
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
@@ -22,7 +25,23 @@ use windows::core::HSTRING;
 /// Uses `IShellItemImageFactory`, which returns the large, alpha-blended
 /// variants (up to 256 px) that classic `ExtractIcon` cannot.
 pub fn file_icon(path: &Path, size: u32) -> Option<IconData> {
-    shell_item_icon(&HSTRING::from(path.as_os_str()), size)
+    let name = HSTRING::from(path.as_os_str());
+    let app = path
+        .as_os_str()
+        .to_string_lossy()
+        .get(..17)
+        .is_some_and(|p| p.eq_ignore_ascii_case("shell:AppsFolder\\"))
+        || path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+    if !app {
+        return shell_item_icon(&name, size);
+    }
+    // Without an answer, the icon of the program behind it.
+    app_icon(name, size).or_else(|| {
+        let program = crate::apps::executable_of(path)?;
+        shell_item_icon(&HSTRING::from(program.as_os_str()), size)
+    })
 }
 
 /// Icon of a packaged (MSIX/Store) app, looked up by its AppUserModelID in
@@ -30,12 +49,60 @@ pub fn file_icon(path: &Path, size: u32) -> Option<IconData> {
 /// and their embedded icons are tiny anyway.
 pub fn packaged_app_icon(pid: u32, size: u32) -> Option<IconData> {
     let aumid = crate::process::app_user_model_id(pid)?;
-    shell_item_icon(&HSTRING::from(format!("shell:AppsFolder\\{aumid}")), size)
+    app_icon(HSTRING::from(format!("shell:AppsFolder\\{aumid}")), size)
 }
 
 /// Icon of an app by its AppUserModelID (`shell:AppsFolder\<id>`).
 pub(crate) fn app_id_icon(app_id: &str, size: u32) -> Option<IconData> {
-    shell_item_icon(&HSTRING::from(format!("shell:AppsFolder\\{app_id}")), size)
+    app_icon(HSTRING::from(format!("shell:AppsFolder\\{app_id}")), size)
+}
+
+/// How long the Apps folder may take for one icon (usually 10 to 100 ms).
+const APP_ICON_WAIT: Duration = Duration::from_secs(3);
+
+/// Requests given up on that have not come back yet.
+static STUCK: AtomicUsize = AtomicUsize::new(0);
+
+/// An icon from the Apps folder. Windows' code behind it (appresolver.dll)
+/// sometimes waits for its own background work forever, whatever thread
+/// asks: so each request has a thread of its own and a time limit, and
+/// while one is stuck no more are made.
+fn app_icon(parsing_name: HSTRING, size: u32) -> Option<IconData> {
+    #[derive(Default)]
+    struct Request {
+        answer: Option<Option<IconData>>,
+        given_up: bool,
+    }
+    if STUCK.load(Ordering::Relaxed) > 0 {
+        return None;
+    }
+    let request = Arc::new((Mutex::new(Request::default()), Condvar::new()));
+    let theirs = request.clone();
+    let name = parsing_name.clone();
+    std::thread::Builder::new()
+        .name("paw-app-icon".into())
+        .spawn(move || {
+            let icon = shell_item_icon(&name, size);
+            let mut request = theirs.0.lock().unwrap();
+            if request.given_up {
+                STUCK.fetch_sub(1, Ordering::Relaxed);
+            }
+            request.answer = Some(icon);
+            theirs.1.notify_one();
+        })
+        .ok()?;
+    let (mut request, _) = request
+        .1
+        .wait_timeout_while(request.0.lock().unwrap(), APP_ICON_WAIT, |r| {
+            r.answer.is_none()
+        })
+        .unwrap();
+    if request.answer.is_none() {
+        request.given_up = true;
+        STUCK.fetch_add(1, Ordering::Relaxed);
+        log::warn!("no answer from Windows for the icon of {parsing_name}");
+    }
+    request.answer.take().flatten()
 }
 
 fn shell_item_icon(parsing_name: &HSTRING, size: u32) -> Option<IconData> {

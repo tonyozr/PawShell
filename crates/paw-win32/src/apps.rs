@@ -1,9 +1,17 @@
 //! Installed applications: the Start menu's shortcut folders (per user and
 //! for all users), merged into one tree.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use paw_core::AppEntry;
+use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::UI::Shell::{
+    BHID_EnumItems, IEnumShellItems, IShellItem, IShellItem2, SHCreateItemFromParsingName,
+    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+};
+use windows::core::{GUID, HSTRING, Interface, PWSTR};
 
 fn roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
@@ -19,10 +27,16 @@ fn roots() -> Vec<PathBuf> {
 /// Every launchable app, flat and sorted: the shell's Apps folder (what
 /// Start lists, Store apps included, with their display names). Each
 /// target is `shell:AppsFolder\<id>`, which both `ShellExecute` and the
-/// icon loader understand. Falls back to the Start menu folders.
+/// icon loader understand. Explorer is what keeps that folder up to date,
+/// so without it newly installed apps are missing there: their Start menu
+/// shortcuts are added. Falls back to the Start menu folders.
 pub fn launchable() -> Vec<AppEntry> {
     let mut apps = match apps_folder() {
-        Ok(apps) if !apps.is_empty() => apps,
+        Ok((mut apps, known)) if !apps.is_empty() => {
+            let missing = missing_shortcuts(&apps, known);
+            apps.extend(missing);
+            apps
+        }
         result => {
             if let Err(err) = result {
                 log::warn!("Apps folder: {err:#}; using Start menu folders");
@@ -44,6 +58,98 @@ fn is_web_app(app: &AppEntry) -> bool {
     target.contains("._crx_") || target.contains("MSEdge._")
 }
 
+/// What a shortcut starts: the program and its arguments, in lower case.
+type Started = (String, String);
+
+/// Start menu shortcuts to programs the Apps folder does not list, under
+/// any name (`known`: what its entries start).
+fn missing_shortcuts(listed: &[AppEntry], mut known: HashSet<Started>) -> Vec<AppEntry> {
+    let names: HashSet<String> = listed.iter().map(|a| a.name.to_lowercase()).collect();
+    let mut shortcuts = Vec::new();
+    for root in roots() {
+        flatten(scan(&root, 0), &mut shortcuts);
+    }
+    shortcuts.retain_mut(|app| {
+        if !has_extension(&app.target, &["lnk"]) || names.contains(&app.name.to_lowercase()) {
+            return false;
+        }
+        // The name as shown: Windows' own shortcuts have translated ones.
+        if let Some(name) = shown_name(&app.target) {
+            app.name = name;
+        }
+        !names.contains(&app.name.to_lowercase())
+    });
+    shortcuts.retain(|app| {
+        shell_item(&app.target)
+            .and_then(|item| started(&item))
+            .is_some_and(|what| {
+                let program = Path::new(&what.0);
+                has_extension(program, &["exe", "com", "bat", "cmd", "msc"])
+                    && !is_uninstaller(&what)
+                    && program.is_file()
+                    && known.insert(what)
+            })
+    });
+    shortcuts
+}
+
+fn has_extension(path: &Path, any: &[&str]) -> bool {
+    path.extension()
+        .is_some_and(|e| any.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// Uninstallers by what they run: their shortcuts' names come in every
+/// language.
+fn is_uninstaller((program, arguments): &Started) -> bool {
+    Path::new(program)
+        .file_stem()
+        .is_some_and(|s| s.to_string_lossy().starts_with("unins"))
+        || arguments.contains("uninstall")
+}
+
+fn started(item: &IShellItem2) -> Option<Started> {
+    let program = item_text(item, &LINK_TARGET)?;
+    let arguments = item_text(item, &LINK_ARGUMENTS).unwrap_or_default();
+    Some((program.to_lowercase(), arguments.trim().to_lowercase()))
+}
+
+/// `System.Link.TargetParsingPath`
+const LINK_TARGET: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25),
+    pid: 2,
+};
+/// `System.Link.Arguments`
+const LINK_ARGUMENTS: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x436f2667_14e2_4feb_b30a_146c53b5b674),
+    pid: 100,
+};
+
+fn shell_item(path: &Path) -> Option<IShellItem2> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()
+    }
+}
+
+/// A text property of a shortcut, or of an Apps folder entry made from one.
+fn item_text(item: &IShellItem2, key: &PROPERTYKEY) -> Option<String> {
+    let text = unsafe { take(item.GetString(key).ok()?) };
+    (!text.is_empty()).then_some(text)
+}
+
+fn shown_name(path: &Path) -> Option<String> {
+    let item = shell_item(path)?;
+    let name = unsafe { take(item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?) };
+    (!name.is_empty()).then_some(name)
+}
+
+/// Copies a string the shell allocated, and frees it.
+unsafe fn take(text: PWSTR) -> String {
+    let s = unsafe { text.to_string() }.unwrap_or_default();
+    unsafe { CoTaskMemFree(Some(text.0 as *const _)) };
+    s
+}
+
 fn flatten(entries: Vec<AppEntry>, out: &mut Vec<AppEntry>) {
     for entry in entries {
         if entry.children.is_empty() {
@@ -54,26 +160,15 @@ fn flatten(entries: Vec<AppEntry>, out: &mut Vec<AppEntry>) {
     }
 }
 
-fn apps_folder() -> anyhow::Result<Vec<AppEntry>> {
-    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
-    use windows::Win32::UI::Shell::{
-        BHID_EnumItems, IEnumShellItems, IShellItem, SHCreateItemFromParsingName,
-        SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
-    };
-    use windows::core::{HSTRING, PWSTR};
-
-    unsafe fn take(text: PWSTR) -> String {
-        let s = unsafe { text.to_string() }.unwrap_or_default();
-        unsafe { CoTaskMemFree(Some(text.0 as *const _)) };
-        s
-    }
-
+/// The Apps folder's entries, and what those made from shortcuts start.
+fn apps_folder() -> anyhow::Result<(Vec<AppEntry>, HashSet<Started>)> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let folder: IShellItem =
             SHCreateItemFromParsingName(&HSTRING::from("shell:AppsFolder"), None)?;
         let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
         let mut out = Vec::new();
+        let mut known = HashSet::new();
         loop {
             let mut batch = [None];
             let mut fetched = 0;
@@ -88,6 +183,7 @@ fn apps_folder() -> anyhow::Result<Vec<AppEntry>> {
                 continue;
             };
             let (name, id) = (take(name), take(id));
+            known.extend(item.cast().ok().and_then(|item| started(&item)));
             // Web links and documents pinned to Start are not apps.
             let lower = id.to_lowercase();
             if lower.starts_with("http")
@@ -105,7 +201,7 @@ fn apps_folder() -> anyhow::Result<Vec<AppEntry>> {
                 children: Vec::new(),
             });
         }
-        Ok(out)
+        Ok((out, known))
     }
 }
 
@@ -219,42 +315,24 @@ fn finish(entries: Vec<AppEntry>) -> Vec<AppEntry> {
     out
 }
 
-/// The executable behind an Apps folder entry (`shell:AppsFolder\<id>`),
-/// to match its running windows: a desktop app's shortcut target, a
-/// known-folder path (`{GUID}\dir\app.exe`), or a Store app's executable
-/// read from its package manifest. `None` when there is none to find.
+/// The executable behind an app of the list: a Start menu shortcut, or an
+/// Apps folder entry (`shell:AppsFolder\<id>`). Matches it to its running
+/// windows. It is the shortcut's target, a known-folder path
+/// (`{GUID}\dir\app.exe`), or a Store app's executable read from its
+/// package manifest. `None` when there is none to find.
 pub fn executable_of(target: &Path) -> Option<PathBuf> {
-    use windows::Win32::Foundation::PROPERTYKEY;
-    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
-    use windows::Win32::UI::Shell::{IShellItem2, SHCreateItemFromParsingName};
-    use windows::core::{GUID, HSTRING};
-
     let text = target.to_string_lossy();
+    let exe = |p: PathBuf| (has_extension(&p, &["exe"]) && p.is_file()).then_some(p);
+    // A desktop app's shortcut: where it points.
+    if let Some(found) = shell_item(target)
+        .and_then(|item| item_text(&item, &LINK_TARGET))
+        .and_then(|p| exe(p.into()))
+    {
+        return Some(found);
+    }
     let id = text
         .strip_prefix("shell:AppsFolder\\")
         .or_else(|| text.strip_prefix("shell:appsfolder\\"))?;
-    let exe = |p: PathBuf| {
-        (p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) && p.is_file()).then_some(p)
-    };
-    // A desktop app's shortcut: where it points.
-    const TARGET_PARSING_PATH: PROPERTYKEY = PROPERTYKEY {
-        fmtid: GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25),
-        pid: 2,
-    };
-    let linked = unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        SHCreateItemFromParsingName::<_, _, IShellItem2>(&HSTRING::from(&*text), None)
-            .ok()
-            .and_then(|item| item.GetString(&TARGET_PARSING_PATH).ok())
-            .map(|s| {
-                let path = s.to_string().unwrap_or_default();
-                CoTaskMemFree(Some(s.0 as *const _));
-                PathBuf::from(path)
-            })
-    };
-    if let Some(found) = linked.and_then(exe) {
-        return Some(found);
-    }
     // `{known folder}\rest`.
     if let Some(rest) = id.strip_prefix('{')
         && let Some((guid, path)) = rest.split_once("}\\")
@@ -344,7 +422,36 @@ pub(crate) fn manifest_executable(manifest: &str, app: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod manifest_tests {
+mod tests {
+    #[test]
+    fn knows_uninstallers() {
+        let is = |program: &str, arguments: &str| {
+            super::is_uninstaller(&(program.to_string(), arguments.to_string()))
+        };
+        assert!(is(r"c:\foo\unins000.exe", ""));
+        assert!(is(r"c:\foo\uninstaller.exe", "--from-startmenu"));
+        assert!(is(r"c:\foo\setup.exe", "uninstall"));
+        assert!(!is(r"c:\foo\launcher.exe", "--from-startmenu"));
+    }
+
+    /// Prints what the Apps folder lacks on this computer.
+    #[test]
+    #[ignore = "reads this computer's Start menu"]
+    fn lists_missing_shortcuts() {
+        let start = std::time::Instant::now();
+        let (listed, known) = super::apps_folder().unwrap();
+        let folder = start.elapsed();
+        for app in super::missing_shortcuts(&listed, known) {
+            let exe = super::executable_of(&app.target);
+            println!("{} | {} | {exe:?}", app.name, app.target.display());
+        }
+        println!(
+            "{} apps in {folder:?}, all {:?}",
+            listed.len(),
+            start.elapsed()
+        );
+    }
+
     #[test]
     fn finds_the_executable() {
         let m = r#"<Applications><Application Id="Other" Executable="a.exe"/>

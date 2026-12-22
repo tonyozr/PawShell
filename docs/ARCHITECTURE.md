@@ -168,7 +168,7 @@ the pointer. The dock observes it: room opens where the app would land, and
 it takes the drop. Dock icons reorder by dragging, leave the dock when
 dragged off it ("Remove", then a puff), and running apps are pinned by
 dropping them among the pinned ones; apps from the Apps window are pinned
-by their `shell:AppsFolder` id and matched to their windows by the
+by their `shell:AppsFolder` id (or shortcut) and matched to their windows by the
 executable behind it (a shortcut's target, a known-folder path, or a Store
 package's manifest). Control Center items go back to the menu bar when
 dragged out of the panel.
@@ -596,8 +596,8 @@ differs is where the data comes from and how the shell talks to the system.
 | Task Manager in the paw menu | `taskmgr.exe` | first found: gnome-system-monitor, plasma-systemmonitor, xfce4-taskmanager, mate-system-monitor, lxtask, a terminal with `top` |
 | Ctrl+Shift+Esc opens Task Manager | low-level keyboard hook (shell mode: Explorer is not there to do it) | passive grab (`XGrabKey`) on the root window |
 | The launcher key opens Apps | Windows key, low-level keyboard hook | Super tapped alone, XInput 2 raw key events |
-| Apps window | Start menu's shortcuts and `shell:AppsFolder` | desktop entries |
-| Pins' and apps' icons | `IShellItemImageFactory` | icon theme, from the desktop entry |
+| Apps window | `shell:AppsFolder`, plus the Start menu's shortcuts missing there (Explorer keeps that folder up to date, so new apps are not in it while PawShell is the shell) | desktop entries |
+| Pins' and apps' icons | `IShellItemImageFactory`; for Apps folder entries with a time limit (appresolver.dll sometimes hangs), then the program's own icon | icon theme, from the desktop entry |
 | Menus close on a click into another app | low-level mouse hook while open | XInput 2 raw button events while open |
 | Sound in the menu bar | Core Audio, `IPolicyConfig` | `pactl`; FreeBSD without a PulseAudio server: OSS, `/dev/sndstat` and mixer(8) |
 | Control Center: radios, network, now playing | `Windows.Devices.Radios`, `NetworkInformation`, media transport controls | `nmcli`, `rfkill`, MPRIS; without NetworkManager (FreeBSD): ifconfig(8), wlan(4) interfaces |

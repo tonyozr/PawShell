@@ -318,10 +318,13 @@ pub fn pin_match(pin: &PinnedApp) -> PinMatch {
     }
     #[cfg(windows)]
     {
-        // An app from the Apps folder: started by its shell id, matched by
-        // the executable behind it (found again each time: Store apps move
-        // to a new folder with every update).
-        let resolved = if is_shell_target(&pin.command) {
+        // An app from the Apps window: started by its shell id or shortcut,
+        // matched by the executable behind it (found again each time: Store
+        // apps move to a new folder with every update).
+        let shortcut = Path::new(&pin.command)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+        let resolved = if shortcut || is_shell_target(&pin.command) {
             paw_win32::apps::executable_of(Path::new(&pin.command))
         } else {
             paw_win32::system::resolve_executable(&pin.command)
