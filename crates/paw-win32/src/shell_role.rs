@@ -15,7 +15,10 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_TRANSITIONS_FORCEDISABLED,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{ClientToScreen, CreateRoundRectRgn, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CreateRoundRectRgn, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow, SetWindowRgn,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
@@ -189,11 +192,29 @@ pub fn raise_dock(raw_hwnd: isize) {
     }
 }
 
-/// Moves and sizes the window so that its client area covers exactly the
-/// given screen rectangle (physical pixels), and limits mouse input to a
-/// rounded rectangle over it.
-pub fn set_client_frame(raw_hwnd: isize, x: i32, y: i32, width: i32, height: i32, radius: i32) {
+/// Makes the desktop cover its display exactly. GPUI halves the height of
+/// the invisible borders between top and bottom, while the window has them
+/// only at the bottom: it came out a few pixels high, with a black strip
+/// under the wallpaper.
+pub fn fill_monitor(raw_hwnd: isize) {
     let window = HWND(raw_hwnd as *mut _);
+    unsafe {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let r = info.rcMonitor;
+            place_client(window, r.left, r.top, r.right - r.left, r.bottom - r.top);
+        }
+    }
+}
+
+/// Moves and sizes the window so that its client area covers exactly the
+/// given screen rectangle (physical pixels). Returns how far the client
+/// area is from the window's top left corner.
+fn place_client(window: HWND, x: i32, y: i32, width: i32, height: i32) -> Option<(i32, i32)> {
     unsafe {
         // GPUI windows keep invisible borders around the client area.
         let mut outer = RECT::default();
@@ -203,7 +224,7 @@ pub fn set_client_frame(raw_hwnd: isize, x: i32, y: i32, width: i32, height: i32
             || GetClientRect(window, &mut inner).is_err()
             || !ClientToScreen(window, &mut origin).as_bool()
         {
-            return;
+            return None;
         }
         let left = origin.x - outer.left;
         let top = origin.y - outer.top;
@@ -218,6 +239,19 @@ pub fn set_client_frame(raw_hwnd: isize, x: i32, y: i32, width: i32, height: i32
             height + top + bottom,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
+        Some((left, top))
+    }
+}
+
+/// Moves and sizes the window so that its client area covers exactly the
+/// given screen rectangle (physical pixels), and limits mouse input to a
+/// rounded rectangle over it.
+pub fn set_client_frame(raw_hwnd: isize, x: i32, y: i32, width: i32, height: i32, radius: i32) {
+    let window = HWND(raw_hwnd as *mut _);
+    let Some((left, top)) = place_client(window, x, y, width, height) else {
+        return;
+    };
+    unsafe {
         // Region coordinates are relative to the window, not the client.
         let region = CreateRoundRectRgn(
             left,

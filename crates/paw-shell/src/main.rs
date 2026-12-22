@@ -418,6 +418,9 @@ fn open_surfaces(state: gpui::Entity<ShellState>, cx: &mut App) -> anyhow::Resul
             move |window, cx| {
                 let handle = platform::native_handle(window);
                 platform::apply_role(handle, ShellRole::Desktop);
+                // Not from in here: moving a window sends it messages.
+                cx.spawn(async move |_| platform::fill_monitor(handle))
+                    .detach();
                 if is_primary && !companion {
                     platform::enter_shell_mode(handle, immersive);
                 }

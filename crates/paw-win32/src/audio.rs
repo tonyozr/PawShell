@@ -7,7 +7,7 @@
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE_ACTIVE, ERole, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+    DEVICE_STATE_ACTIVE, ERole, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture,
     eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
@@ -66,6 +66,34 @@ pub fn set_volume(volume: f32) -> Result<()> {
 pub fn set_muted(muted: bool) -> Result<()> {
     let endpoint = default_volume()?;
     unsafe { endpoint.SetMute(muted, std::ptr::null()) }
+}
+
+/// Louder or quieter by `steps` of 2 %, as the volume keys do on Windows.
+pub fn step_volume(steps: i32) -> Result<()> {
+    let now = unsafe { default_volume()?.GetMasterVolumeLevelScalar()? };
+    set_volume(stepped(now, steps))
+}
+
+fn stepped(volume: f32, steps: i32) -> f32 {
+    (((volume * 50.).round() + steps as f32) / 50.).clamp(0., 1.)
+}
+
+pub fn toggle_muted() -> Result<()> {
+    let endpoint = default_volume()?;
+    unsafe {
+        let muted = endpoint.GetMute()?.as_bool();
+        endpoint.SetMute(!muted, std::ptr::null())
+    }
+}
+
+/// Mutes the microphone calls use, or lets it be heard again.
+pub fn toggle_microphone_muted() -> Result<()> {
+    unsafe {
+        let device = enumerator()?.GetDefaultAudioEndpoint(eCapture, eCommunications)?;
+        let endpoint = volume_of(&device)?;
+        let muted = endpoint.GetMute()?.as_bool();
+        endpoint.SetMute(!muted, std::ptr::null())
+    }
 }
 
 /// Makes `id` the default output, for every role (like the sound flyout).
@@ -140,4 +168,15 @@ fn policy_set_default(id: &HSTRING, role: ERole) -> Result<()> {
         result
     };
     result.ok()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn volume_steps() {
+        assert!((super::stepped(0.26, 1) - 0.28).abs() < 1e-4);
+        assert!((super::stepped(0.26, -1) - 0.24).abs() < 1e-4);
+        assert_eq!(super::stepped(0.99, 1), 1.);
+        assert_eq!(super::stepped(0.01, -1), 0.);
+    }
 }

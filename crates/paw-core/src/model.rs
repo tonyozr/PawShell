@@ -82,6 +82,55 @@ pub enum ShellEvent {
     },
     /// Something to tell the user: shown as a banner by the shell.
     Notification(Notification),
+    /// A window asks to be looked at (it flashes in Windows' taskbar).
+    /// Repeated for as long as it does.
+    WindowAttention(WindowId),
+    /// How far along a window's app is with something; `None`: done.
+    WindowProgress(WindowId, Option<Progress>),
+    /// A small picture on the app's icon: a count, a state. `None` takes it
+    /// off.
+    WindowBadge {
+        window: WindowId,
+        place: BadgePlace,
+        icon: Option<crate::IconData>,
+    },
+    /// Buttons an app offers for its window outside of it (players: play,
+    /// next; calls: mute), all of them each time. Pressed with
+    /// [`crate::WindowBackend::press_button`].
+    WindowButtons(WindowId, Vec<WindowButton>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowButton {
+    pub id: u32,
+    pub label: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Progress {
+    pub kind: ProgressKind,
+    /// 0 to 1; means nothing while `Busy`.
+    pub value: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProgressKind {
+    /// Working, no telling how long.
+    Busy,
+    Normal,
+    Paused,
+    Failed,
+}
+
+/// Where a badge goes. An app may have one of each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BadgePlace {
+    /// Small, in the icon's corner.
+    Corner,
+    /// As large as the icon and laid over it, clear but for what the app
+    /// drew onto its own.
+    OverIcon,
 }
 
 /// An icon an application put in the status area (Win32 notification
@@ -179,6 +228,59 @@ pub struct NowPlaying {
     pub playing: bool,
 }
 
+impl NowPlaying {
+    /// Is the app called `name`, or run from `exe`, the one playing? Players
+    /// name themselves as they like: after the app, its program, or the
+    /// package it came in (a folder like `Microsoft.ZuneMusic_11.2_x64__8we`).
+    pub fn is_from(&self, name: &str, exe: Option<&std::path::Path>) -> bool {
+        let app = self.app.to_lowercase();
+        if app.is_empty() {
+            return false;
+        }
+        if name.to_lowercase() == app {
+            return true;
+        }
+        let Some(exe) = exe else {
+            return false;
+        };
+        let stem = exe.file_stem().map(|s| s.to_string_lossy().to_lowercase());
+        stem.is_some_and(|s| s == app)
+            || exe.components().any(|part| {
+                let part = part.as_os_str().to_string_lossy().to_lowercase();
+                part.split_once('_')
+                    .is_some_and(|(package, _)| package.rsplit('.').next() == Some(app.as_str()))
+            })
+    }
+}
+
+#[cfg(test)]
+mod now_playing_tests {
+    use super::NowPlaying;
+    use std::path::Path;
+
+    #[test]
+    fn finds_the_player() {
+        let from = |app: &str, name: &str, exe: &str| {
+            NowPlaying {
+                title: "Song".into(),
+                artist: String::new(),
+                app: app.into(),
+                playing: true,
+            }
+            .is_from(name, Some(Path::new(exe)))
+        };
+        assert!(from("Chrome", "Google Chrome", "C:/Chrome/chrome.exe"));
+        assert!(from("Firefox", "Firefox", "/usr/lib/firefox-bin"));
+        assert!(from(
+            "ZuneMusic",
+            "Media Player",
+            "C:/WindowsApps/Microsoft.ZuneMusic_11.2_x64__8we/Microsoft.Media.Player.exe"
+        ));
+        assert!(!from("Chrome", "Notepad", "C:/Windows/notepad.exe"));
+        assert!(!from("", "", "C:/Windows/notepad.exe"));
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RadioKind {
     WiFi,
@@ -188,6 +290,11 @@ pub enum RadioKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaCommand {
     PlayPause,
+    Play,
+    Pause,
+    Stop,
     Next,
     Previous,
+    FastForward,
+    Rewind,
 }

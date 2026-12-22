@@ -53,14 +53,87 @@ No strut / app-bar registration, by design.
 
 ### Glass
 
-The system's blur cannot be used: without Explorer, accent-policy blur and
-acrylic come out as a black or grey slab (checked on Windows 11 26300 with
-every window style combination), and DWM system backdrops sample the
-wallpaper texture Explorer provides. So the glass is drawn: the blurred
-wallpaper beneath (`frost.rs`), a tint, a sheen and a rim. Windows under the
-dock do not show through it. A live blur would mean capturing the screen
-under the dock (Windows.Graphics.Capture, with the dock excluded from
-capture) and blurring it ourselves: possible, not done.
+The system's ready-made blur cannot be used: without Explorer, accent-policy
+blur and acrylic come out as a black or grey slab (checked on Windows 11
+26300 with every window style combination), and DWM system backdrops sample
+the wallpaper texture Explorer provides. So menus and panels draw theirs: the
+blurred wallpaper beneath (`frost.rs`), a tint, a sheen and a rim.
+
+The dock has live glass on Windows (`paw-win32/src/glass.rs`): a
+click-through window right below the dock's, over the same place, in which
+Windows.UI.Composition blurs what is under it with a backdrop brush. That
+needs neither Explorer nor a screen capture. The edge gathers light in the
+colours beneath; the rim, tint and icons are the dock's own, drawn by GPUI.
+The pane moves inside its window as the pill does in the dock's, and the
+window is hidden when the dock is away for a full-screen app. If it cannot be
+made, or `dock.blur` is off, the dock is the plain tinted pane it is on X11.
+
+Known limits: DWM refreshes a backdrop about 40 times a second, whatever the
+display does (measured at 240 Hz; nothing in the app changes it), and
+backdrop brushes cannot be moved or copied, so the edge does not really
+refract. The ways around that which were tried are listed in `glass.rs`; one
+of them ran DWM out of memory.
+
+Mica, Windows' window material, is made by DWM from the wallpaper, which
+Explorer blurs and hands to it. As the shell PawShell does that
+itself (`paw-win32/src/mica.rs`, off with `windows.mica`), through
+undocumented calls found on Windows 11 26300; where they are missing, Mica
+stays grey. It is redone when a background or the displays change.
+
+### Attention, progress, badges
+
+Three events any backend may send about a window: `WindowAttention` (its
+icon hops three times and its dot turns orange until the window is opened;
+under Do Not Disturb only the dot), `WindowProgress` (a bar on the icon:
+normal, busy, paused, failed) and `WindowBadge` (in the icon's corner, or
+laid over the icon). The dock knows nothing of where they come from.
+
+- **Windows** (`paw_win32::taskbar`, shell mode only): `ITaskbarList3`, whose
+  calls arrive as messages at the window that the property `TaskbandHWND` of
+  `Shell_TrayWnd` names; `FlashWindow` through the shell hook. Messengers that
+  draw a count onto their window's icon are covered too: what differs from
+  the plain icon is laid over the dock's sharper one. A window that already
+  has a count when PawShell starts shows it only after the icon changes.
+  Thumbnail toolbar buttons (`WindowButtons`: players, calls) are rows in the
+  dock's menu of the app, by their tooltips; a press goes back as `WM_COMMAND`
+  with `THBN_CLICKED`. "Share this window", which Windows 11 puts on other
+  apps' windows during a call, is something else: `ShareWindowCommandSource`,
+  open only to apps Microsoft allows (a limited access feature), and its
+  shell side (`Windows.Internal.Shell.ShareWindow`) is undocumented. Not done.
+- **X11, Linux, FreeBSD**: nothing sends them yet. Sources would be
+  `_NET_WM_STATE_DEMANDS_ATTENTION` and the urgency hint of `WM_HINTS`,
+  `_NET_WM_ICON`, and `com.canonical.Unity.LauncherEntry` on D-Bus (progress
+  and counts).
+
+### Media keys and players
+
+Keys that no app took are the shell's to act on: Windows tells it with the
+shell hook (`HSHELL_APPCOMMAND`), and `paw_win32::app_keys` does the rest:
+play, pause, stop, next, previous, wind (or jump ten seconds) in the current
+media session; volume and mute; the microphone's mute; mail, music player,
+browser, This PC and calculator. Without Explorer not even the volume keys
+work by themselves. Simulated keys come the same way, so remote
+controls (HASS.Agent) depend on it. The dock's menu of the app that plays
+shows the title with Play/Pause, Next and Previous, from the media session on
+Windows and MPRIS elsewhere (`NowPlaying::is_from` finds the app).
+
+### Shortcut profiles (planned)
+
+**Super** is the key's name here, as on Unix (X11: `Super_L`, `Mod4`): the
+Windows key on PC keyboards, Command on Apple's. Its shortcuts are to come as
+profiles to choose from, not one by one:
+
+- *Mac*: Super does what Command does (Super+C copies, Super+Q quits, Super+M
+  minimizes). Terminals need a rule of their own: there Ctrl+C interrupts.
+- *Linux desktops*: the habits of GNOME, KDE Plasma and others.
+- *Windows*: what Explorer did (Super+E, R, D).
+
+Super tapped alone opens Apps in all of them. On Windows the hook
+(`paw_win32::win_key`) makes the tap look like a combination, or the immersive
+shell would open Start as well.
+
+To leave alone on Windows, where they work without Explorer: Super+L, the
+arrows, Tab, Space, and Super+minus with and without Shift (en and em dash).
 
 ### Folders and the Trash
 
@@ -596,9 +669,17 @@ Near term
       and Trash, file drops, hiding for full-screen apps, Force Quit.
 - [ ] Dock on Unix: the "—" rows of the platform table above (hang
       detection, the portal's folder picker, dragging files out).
+- [x] Attention, progress and badges in the dock (Windows).
+- [x] Media, volume and program keys (Windows); the player in the dock's menus.
+- [ ] Attention, progress and badges from X11 and D-Bus apps.
+- [x] Apps' own thumbnail toolbar buttons in the dock's menus (Windows).
+- [ ] "Share this window" of calls (Teams), see above.
+- [ ] Shortcut profiles for Super (Mac, Linux desktops, Windows), see above.
 - [ ] Dock autohide (a setting); reveal at the screen edge in full screen.
-- [ ] Real "liquid glass": Windows.UI.Composition backdrop brush with a
-      rounded clip, instead of the accent-policy blur.
+- [x] Live glass under the dock: Windows.UI.Composition backdrop brush with a
+      rounded clip (Windows).
+- [x] Mica in other apps while PawShell is the shell.
+- [ ] Live glass for menus and panels; refraction at the edge.
 - [ ] Global menu for X11: `com.canonical.dbusmenu` / AppMenu registrar.
 - [ ] Global menu for non-HMENU apps via UI Automation (menu bars of
       WinForms/WPF/WinUI/UWP, Office); jump lists of packaged apps; recent

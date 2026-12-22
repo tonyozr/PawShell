@@ -29,10 +29,14 @@ pub struct Config {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowsConfig {
-    /// Host Windows' immersive shell in PawShell, which UWP apps such as
-    /// Settings and Calculator need to start. Only when PawShell is the
-    /// shell and Explorer does not already provide it.
+    /// Host Windows' immersive shell in PawShell, which Microsoft Store
+    /// (UWP) apps need to start. Only when PawShell is the shell and
+    /// Explorer does not already provide it.
     pub immersive_shell: bool,
+    /// Give Windows the background for Mica, its window material tinted by
+    /// the wallpaper; without it Mica is plain grey. Only when PawShell is
+    /// the shell: beside Explorer, that does it.
+    pub mica: bool,
     /// Experimental. Keep native bars hidden after their first global presentation.
     pub hide_native_menu_bars: bool,
 }
@@ -41,6 +45,7 @@ impl Default for WindowsConfig {
     fn default() -> Self {
         Self {
             immersive_shell: true,
+            mica: true,
             hide_native_menu_bars: false,
         }
     }
@@ -143,6 +148,9 @@ pub struct DockConfig {
     /// Magnification: icons near the pointer grow to this many times their
     /// size (macOS' old dock). 1.0, the default, turns it off; try 1.6.
     pub magnification: f32,
+    /// Blur what is under the dock (Windows only). Off, it is a plain
+    /// tinted pane.
+    pub blur: bool,
     /// Folders at the end of the dock; a click lists what is in them.
     pub folders: Vec<PathBuf>,
     /// The Trash at the very end of the dock.
@@ -157,6 +165,7 @@ impl Default for DockConfig {
             bottom_margin: 8.0,
             show_running: true,
             magnification: 1.0,
+            blur: true,
             pinned: default_pins(),
             folders: dirs::download_dir().into_iter().collect(),
             trash: true,

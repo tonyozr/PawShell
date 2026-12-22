@@ -22,6 +22,9 @@ pub trait WindowBackend: Send + Sync + 'static {
     /// Quit"). Not for the shell's own windows.
     fn force_quit(&self, _window: WindowId) {}
 
+    /// Presses one of the window's `ShellEvent::WindowButtons`.
+    fn press_button(&self, _window: WindowId, _button: u32) {}
+
     /// The window's program has stopped answering.
     fn is_hung(&self, _window: WindowId) -> bool {
         false

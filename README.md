@@ -262,9 +262,12 @@ hidden_categories = [] # files, folders, local, external, optical, network
 wallpaper_fit = "fill"
 
 [windows]
-# Host Windows' immersive shell, which UWP apps (Settings, Calculator,
-# Clock) need to start while PawShell is the shell (not when Explorer is).
+# Host Windows' immersive shell, which Microsoft Store (UWP) apps need to
+# start while PawShell is the shell (not when Explorer is).
 immersive_shell = true
+# Mica, Windows' window material tinted by the wallpaper, while PawShell is
+# the shell; off, it is plain grey.
+mica = true
 notifications = true
 
 [dock]
@@ -272,6 +275,8 @@ icon_size = 48.0
 # Icons grow under the pointer when above 1.0 (off by default, as on
 # current macOS).
 magnification = 1.0
+# Blur what is under the dock (Windows only).
+blur = true
 # Folders at the end of the dock (a click lists what is in them; drop files
 # on one to move them there), and the Trash after them.
 folders = ['C:\Users\me\Downloads']

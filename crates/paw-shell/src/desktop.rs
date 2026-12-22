@@ -1122,6 +1122,7 @@ impl DesktopView {
         }
         log::info!("desktop: display is now {frame:?}; fitting the window");
         self.frame = Some(frame);
+        self.state.read(cx).share_wallpapers();
         let handle = platform::native_handle(window);
         cx.spawn(async move |_, cx| {
             platform::set_frame(handle, frame.0, frame.1, frame.2, frame.3, 0);

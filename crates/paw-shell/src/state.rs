@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, Context, RenderImage, SharedString};
 use paw_core::config::{Config, PinnedApp};
@@ -62,6 +63,23 @@ pub struct DockItem {
     pub icon: Option<Arc<RenderImage>>,
 }
 
+/// What an app told of a window, or of all an app's windows together.
+#[derive(Clone, Default)]
+pub struct WindowMarks {
+    /// It asks for attention.
+    pub attention: bool,
+    /// When it last began to: its icon hops from then.
+    pub called: Option<Instant>,
+    /// When it last did.
+    flashed: Option<Instant>,
+    pub progress: Option<paw_core::Progress>,
+    pub corner: Option<Arc<RenderImage>>,
+    pub over_icon: Option<Arc<RenderImage>>,
+}
+
+/// Quiet for this long, a window that asks for attention again hops again.
+const CALL_AGAIN: Duration = Duration::from_secs(4);
+
 pub struct ShellState {
     pub config: Config,
     pub backends: Backends,
@@ -70,6 +88,10 @@ pub struct ShellState {
     /// Windows in the order they first appeared (dock order of running apps).
     order: Vec<WindowId>,
     active: Option<WindowId>,
+    /// What the apps told of their windows, for the dock.
+    marks: HashMap<WindowId, WindowMarks>,
+    /// Buttons the apps offer for their windows, for the dock's menus.
+    buttons: HashMap<WindowId, Vec<paw_core::WindowButton>>,
     /// Most recently focused window of each app.
     last_focused: HashMap<AppId, WindowId>,
     icons: HashMap<AppId, IconSlot>,
@@ -132,6 +154,8 @@ impl ShellState {
             config,
             backends,
             windows: HashMap::new(),
+            marks: HashMap::new(),
+            buttons: HashMap::new(),
             order: Vec::new(),
             active: None,
             last_focused: HashMap::new(),
@@ -172,6 +196,8 @@ impl ShellState {
                 if id.backend == BackendKind::Win32 {
                     paw_win32::detached_menu::forget(id.raw);
                 }
+                self.marks.remove(&id);
+                self.buttons.remove(&id);
                 if let Some(info) = self.windows.remove(&id) {
                     self.order.retain(|w| *w != id);
                     if self.last_focused.get(&info.app) == Some(&id) {
@@ -185,7 +211,14 @@ impl ShellState {
             }
             ShellEvent::ActiveChanged { backend, window } => {
                 match window {
-                    Some(id) => self.active = Some(id),
+                    Some(id) => {
+                        self.active = Some(id);
+                        if let Some(marks) = self.marks.get_mut(&id) {
+                            marks.attention = false;
+                            marks.called = None;
+                            marks.flashed = None;
+                        }
+                    }
                     // Only the backend that owned focus may clear it: with
                     // two backends, one reports "none of mine" when focus
                     // moves to the other.
@@ -250,6 +283,47 @@ impl ShellState {
                     );
                 });
             }
+            ShellEvent::WindowAttention(id) => {
+                if self.active != Some(id)
+                    && let Some(marks) = self.marks_of(id)
+                {
+                    let now = Instant::now();
+                    let again = marks
+                        .flashed
+                        .is_none_or(|t| now.duration_since(t) > CALL_AGAIN);
+                    marks.flashed = Some(now);
+                    marks.attention = true;
+                    // Not to be disturbed: marked, but still.
+                    if again && !crate::notify::do_not_disturb() {
+                        marks.called = Some(now);
+                    }
+                }
+            }
+            ShellEvent::WindowProgress(id, progress) => {
+                if let Some(marks) = self.marks_of(id) {
+                    marks.progress = progress;
+                }
+            }
+            ShellEvent::WindowBadge {
+                window,
+                place,
+                icon,
+            } => {
+                if let Some(marks) = self.marks_of(window) {
+                    let image = icon.and_then(paw_ui::render_image);
+                    match place {
+                        paw_core::BadgePlace::Corner => marks.corner = image,
+                        paw_core::BadgePlace::OverIcon => marks.over_icon = image,
+                    }
+                }
+            }
+            ShellEvent::WindowButtons(id, buttons) => {
+                if buttons.is_empty() {
+                    self.buttons.remove(&id);
+                } else if self.windows.contains_key(&id) {
+                    self.buttons.insert(id, buttons);
+                }
+            }
             ShellEvent::TrayRemoved(id) => self.tray.retain(|t| t.id != id),
             ShellEvent::Notification(notification) => {
                 // Opening windows is not for the middle of an entity update.
@@ -283,6 +357,12 @@ impl ShellState {
         (wallpaper, image)
     }
 
+    /// Tells the platform what is shown where: after a change of either.
+    pub fn share_wallpapers(&self) {
+        let mica = self.config.windows.mica;
+        platform::share_wallpapers(|m| mica.then(|| self.wallpaper_for(Some(m)).0.clone()));
+    }
+
     fn reload_appearance(&mut self, cx: &mut Context<Self>) {
         // Light or dark, accent colour: every window redraws with them.
         if crate::theme::set_appearance(&platform::system_appearance()) {
@@ -305,6 +385,7 @@ impl ShellState {
             .map(|m| (m.clone(), pick(platform::system_wallpaper(Some(m)))))
             .filter(|(_, w)| *w != self.wallpaper)
             .collect();
+        self.share_wallpapers();
         self.desktop_color = self.wallpaper.color;
         let color = self.desktop_color;
 
@@ -652,6 +733,42 @@ impl ShellState {
             }
         }
         items
+    }
+
+    /// A window's marks, to change them; none for one the dock has not.
+    fn marks_of(&mut self, id: WindowId) -> Option<&mut WindowMarks> {
+        self.windows
+            .contains_key(&id)
+            .then(|| self.marks.entry(id).or_default())
+    }
+
+    /// The marks of an app's windows together: the latest call, the first
+    /// badge, the gravest progress.
+    pub fn marks(&self, windows: &[WindowId]) -> WindowMarks {
+        let mut all = WindowMarks::default();
+        for marks in windows.iter().filter_map(|id| self.marks.get(id)) {
+            all.attention |= marks.attention;
+            all.called = all.called.max(marks.called);
+            if let Some(progress) = marks.progress
+                && all.progress.is_none_or(|p| progress.kind > p.kind)
+            {
+                all.progress = Some(progress);
+            }
+            all.corner = all.corner.or_else(|| marks.corner.clone());
+            all.over_icon = all.over_icon.or_else(|| marks.over_icon.clone());
+        }
+        all
+    }
+
+    /// The buttons the app offers for a window.
+    pub fn window_buttons(&self, window: WindowId) -> &[paw_core::WindowButton] {
+        self.buttons.get(&window).map_or(&[], |b| b)
+    }
+
+    pub fn press_window_button(&self, window: WindowId, button: u32) {
+        if let Some(backend) = self.backends.get(window.backend) {
+            backend.press_button(window, button);
+        }
     }
 
     /// Starts loading icons the dock needs but does not have yet.
@@ -1123,9 +1240,12 @@ impl ShellState {
     pub fn set_config(&mut self, config: Config, cx: &mut Context<Self>) {
         let desktop_changed = self.config.desktop.wallpaper != config.desktop.wallpaper
             || self.config.desktop.wallpaper_fit != config.desktop.wallpaper_fit;
+        let mica_changed = self.config.windows.mica != config.windows.mica;
         self.config = config;
         if desktop_changed {
             self.reload_appearance(cx);
+        } else if mica_changed {
+            self.share_wallpapers();
         }
         self.refresh_menu(cx);
         cx.notify();

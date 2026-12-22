@@ -250,7 +250,7 @@ where
     T::try_from(value).ok()
 }
 
-fn now_playing() -> Option<NowPlaying> {
+pub fn now_playing() -> Option<NowPlaying> {
     use zbus::zvariant::{OwnedValue, Value};
     let conn = session()?;
     let (name, playing) = players(&conn).into_iter().next()?;
@@ -294,6 +294,19 @@ pub fn media(command: MediaCommand) -> anyhow::Result<()> {
     let proxy = zbus::blocking::Proxy::new(&conn, name, "/org/mpris/MediaPlayer2", PLAYER)?;
     let method = match command {
         MediaCommand::PlayPause => "PlayPause",
+        MediaCommand::Play => "Play",
+        MediaCommand::Pause => "Pause",
+        MediaCommand::Stop => "Stop",
+        MediaCommand::FastForward | MediaCommand::Rewind => {
+            // Microseconds.
+            let by: i64 = if command == MediaCommand::Rewind {
+                -10_000_000
+            } else {
+                10_000_000
+            };
+            proxy.call_method("Seek", &(by,))?;
+            return Ok(());
+        }
         MediaCommand::Next => "Next",
         MediaCommand::Previous => "Previous",
     };

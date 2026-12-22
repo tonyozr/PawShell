@@ -300,6 +300,9 @@ impl Tracker {
                 if self.windows.get(&key) != Some(&info) {
                     let is_new = self.windows.insert(key, info.clone()).is_none();
                     self.send(ShellEvent::WindowUpserted(info));
+                    if is_new {
+                        crate::taskbar::button_created(window);
+                    }
                     // Focus often arrives before the window becomes visible
                     // (and thus eligible); catch up now.
                     if is_new && unsafe { GetForegroundWindow() } == window {
@@ -447,6 +450,25 @@ fn top_level_windows() -> Vec<HWND> {
     list
 }
 
+/// Every window that belongs in the dock.
+pub(crate) fn app_windows() -> Vec<HWND> {
+    let mut list = top_level_windows();
+    list.retain(|&w| is_app_window(w));
+    list
+}
+
+/// The icon a window has now, for apps that draw onto it. Not where the dock
+/// shows the window's icon anyway.
+pub(crate) fn badged_icon(window: HWND) -> Option<IconData> {
+    if !is_app_window(window)
+        || x11_class(window).is_some()
+        || crate::shell_role::is_marked_app_window(window)
+    {
+        return None;
+    }
+    icon::window_hicon(window)
+}
+
 /// The app of a window our own X server shows for an X client: its
 /// AppUserModelID is `PawShell.X11.<class>` (the taskbar gives it a button
 /// of its own by that), its relaunch name the class as the client wrote it.
@@ -556,6 +578,10 @@ impl WindowBackend for Win32Backend {
         if !process::terminate(pid) {
             log::warn!("cannot end process {pid}");
         }
+    }
+
+    fn press_button(&self, window: WindowId, button: u32) {
+        crate::taskbar::press(hwnd(window.raw), button);
     }
 
     fn is_hung(&self, window: WindowId) -> bool {

@@ -68,12 +68,43 @@ pub fn media(command: MediaCommand) -> Result<()> {
     let Some(session) = session()? else {
         return Ok(());
     };
+    let can = session.GetPlaybackInfo()?.Controls()?;
     let _ = match command {
         MediaCommand::PlayPause => session.TryTogglePlayPauseAsync()?.join()?,
+        MediaCommand::Play => session.TryPlayAsync()?.join()?,
+        MediaCommand::Pause => session.TryPauseAsync()?.join()?,
+        MediaCommand::Stop => session.TryStopAsync()?.join()?,
         MediaCommand::Next => session.TrySkipNextAsync()?.join()?,
         MediaCommand::Previous => session.TrySkipPreviousAsync()?.join()?,
+        // Few players wind, and those that do not still answer "done". A
+        // jump does as well.
+        MediaCommand::FastForward if can.IsFastForwardEnabled()? => {
+            session.TryFastForwardAsync()?.join()?
+        }
+        MediaCommand::Rewind if can.IsRewindEnabled()? => session.TryRewindAsync()?.join()?,
+        MediaCommand::FastForward => jump(&session, JUMP)?,
+        MediaCommand::Rewind => jump(&session, -JUMP)?,
     };
     Ok(())
+}
+
+/// Ten seconds, in the units of WinRT (100 ns).
+const JUMP: i64 = 10 * 10_000_000;
+
+fn jump(session: &Session, by: i64) -> Result<bool> {
+    let timeline = session.GetTimelineProperties()?;
+    let mut at = timeline.Position()?.Duration;
+    // The position is as of when the player last told it.
+    if session.GetPlaybackInfo()?.PlaybackStatus()? == Playback::Playing {
+        let told = timeline.LastUpdatedTime()?.UniversalTime;
+        let now = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
+        let now = (i64::from(now.dwHighDateTime) << 32) | i64::from(now.dwLowDateTime);
+        if told > 0 {
+            at += (now - told).max(0);
+        }
+    }
+    let to = (at + by).clamp(0, timeline.EndTime()?.Duration.max(0));
+    session.TryChangePlaybackPositionAsync(to)?.join()
 }
 
 fn init() {
@@ -96,6 +127,12 @@ fn radios() -> Result<Vec<Radio>> {
 
 fn session() -> Result<Option<Session>> {
     Ok(Sessions::RequestAsync()?.join()?.GetCurrentSession().ok())
+}
+
+/// What plays now; blocks.
+pub fn playing() -> Option<NowPlaying> {
+    init();
+    now_playing().ok().flatten()
 }
 
 fn now_playing() -> Result<Option<NowPlaying>> {

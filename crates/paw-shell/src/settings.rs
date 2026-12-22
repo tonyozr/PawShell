@@ -774,7 +774,7 @@ impl SettingsView {
                             row(
                                 p,
                                 "Notification banners",
-                                Some("After restarting PawShell".into()),
+                                Some("Takes effect after restarting PawShell.".into()),
                                 self.switch(
                                     p,
                                     "notifications",
@@ -810,76 +810,100 @@ impl SettingsView {
                     ),
                 ]
             }
-            Section::Dock => vec![
-                group(
-                    p,
-                    vec![
-                        row(
-                            p,
-                            "Size",
-                            None,
-                            self.segmented(
+            Section::Dock => {
+                let mut page = vec![
+                    group(
+                        p,
+                        vec![
+                            row(
                                 p,
-                                "icon-size",
-                                vec![("Small", 36.), ("Medium", 48.), ("Large", 64.)],
-                                c.dock.icon_size,
-                                |c, v| c.dock.icon_size = v,
-                                false,
-                                cx,
+                                "Size",
+                                None,
+                                self.segmented(
+                                    p,
+                                    "icon-size",
+                                    vec![("Small", 36.), ("Medium", 48.), ("Large", 64.)],
+                                    c.dock.icon_size,
+                                    |c, v| c.dock.icon_size = v,
+                                    false,
+                                    cx,
+                                ),
                             ),
-                        ),
-                        row(
-                            p,
-                            "Magnification",
-                            None,
-                            self.segmented(
+                            row(
                                 p,
-                                "magnification",
-                                vec![("Off", 1.), ("Small", 1.4), ("Large", 1.8)],
-                                c.dock.magnification,
-                                |c, v| c.dock.magnification = v,
-                                false,
-                                cx,
+                                "Magnification",
+                                None,
+                                self.segmented(
+                                    p,
+                                    "magnification",
+                                    vec![("Off", 1.), ("Small", 1.4), ("Large", 1.8)],
+                                    c.dock.magnification,
+                                    |c, v| c.dock.magnification = v,
+                                    false,
+                                    cx,
+                                ),
                             ),
-                        ),
-                    ],
-                ),
-                group(
-                    p,
-                    vec![
-                        row(
-                            p,
-                            "Show running apps",
-                            Some("Apps that are not kept in the dock, while they run".into()),
-                            self.switch(
+                        ],
+                    ),
+                    group(
+                        p,
+                        vec![
+                            row(
                                 p,
-                                "show-running",
-                                c.dock.show_running,
-                                |c, v| c.dock.show_running = v,
-                                false,
-                                cx,
+                                "Show running apps",
+                                Some("Apps that are not kept in the dock, while they run".into()),
+                                self.switch(
+                                    p,
+                                    "show-running",
+                                    c.dock.show_running,
+                                    |c, v| c.dock.show_running = v,
+                                    false,
+                                    cx,
+                                ),
                             ),
-                        ),
-                        row(
-                            p,
-                            "Show Trash",
-                            None,
-                            self.switch(
+                            row(
                                 p,
-                                "trash",
-                                c.dock.trash,
-                                |c, v| c.dock.trash = v,
-                                false,
-                                cx,
+                                "Show Trash",
+                                None,
+                                self.switch(
+                                    p,
+                                    "trash",
+                                    c.dock.trash,
+                                    |c, v| c.dock.trash = v,
+                                    false,
+                                    cx,
+                                ),
                             ),
+                        ],
+                    ),
+                    footnote(
+                        p,
+                        "Drag an app into the dock to keep it there, out of it to remove it.",
+                    ),
+                ];
+                if cfg!(windows) {
+                    page.insert(
+                        1,
+                        group(
+                            p,
+                            vec![row(
+                                p,
+                                "Blur what is under the dock",
+                                None,
+                                self.switch(
+                                    p,
+                                    "dock-blur",
+                                    c.dock.blur,
+                                    |c, v| c.dock.blur = v,
+                                    false,
+                                    cx,
+                                ),
+                            )],
                         ),
-                    ],
-                ),
-                footnote(
-                    p,
-                    "Drag an app into the dock to keep it there, out of it to remove it.",
-                ),
-            ],
+                    );
+                }
+                page
+            }
             Section::Desktop => {
                 let mut rows = Vec::new();
                 match &c.desktop.wallpaper {
@@ -958,7 +982,7 @@ impl SettingsView {
                                 p,
                                 "Follow the settings of",
                                 Some(
-                                    "Its background, font and tools. After restarting PawShell"
+                                    "Its background, font and tools. Takes effect after restarting PawShell."
                                         .into(),
                                 ),
                                 self.segmented(
@@ -981,7 +1005,7 @@ impl SettingsView {
                                 "Tell X apps the look",
                                 Some(
                                     "Theme, icons and font, through XSETTINGS, when no other \
-                                 desktop's service does. After restarting PawShell"
+                                 desktop's service does. Takes effect after restarting PawShell."
                                         .into(),
                                 ),
                                 self.segmented(
@@ -1091,10 +1115,27 @@ impl SettingsView {
                     ),
                     row(
                         p,
+                        "Mica",
+                        Some(
+                            "Lets the wallpaper's colours show through window backgrounds. \
+                                 Only works when PawShell runs instead of Explorer."
+                                .into(),
+                        ),
+                        self.switch(
+                            p,
+                            "mica",
+                            c.windows.mica,
+                            |c, v| c.windows.mica = v,
+                            false,
+                            cx,
+                        ),
+                    ),
+                    row(
+                        p,
                         "Host the immersive shell",
                         Some(
-                            "Lets Settings, Calculator and other Store apps start \
-                                 without Explorer. After restarting PawShell"
+                            "Needed to open Microsoft Store apps when Explorer is not running. \
+                                 Takes effect after restarting PawShell."
                                 .into(),
                         ),
                         self.switch(

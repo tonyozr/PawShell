@@ -124,7 +124,7 @@ pub fn start(events: EventSender) {
 fn run(events: EventSender) {
     HOST.with(|h| {
         *h.borrow_mut() = Some(Host {
-            events,
+            events: events.clone(),
             entries: HashMap::new(),
             next_id: 1,
             exe_icons: HashMap::new(),
@@ -164,6 +164,7 @@ fn run(events: EventSender) {
         let created = RegisterWindowMessageW(w!("TaskbarCreated"));
         let _ = SendNotifyMessageW(HWND_BROADCAST, created, WPARAM(0), LPARAM(0));
         log::info!("notification area ready");
+        crate::taskbar::start(events, window.0 as isize);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

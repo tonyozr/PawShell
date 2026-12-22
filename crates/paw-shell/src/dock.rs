@@ -1,6 +1,7 @@
 //! The dock: pinned and running apps, floating above all windows.
 //!
-//! A translucent pane with one fine rim and rounded corners.
+//! A translucent pane with one fine rim and rounded corners; on Windows,
+//! live glass under it (a window of its own, see `paw_win32::glass`).
 //! Icons carry a soft shadow; under the
 //! pointer an app's name floats above it; pressed, an icon darkens and
 //! sinks a little; a starting app hops until its window shows; icons of
@@ -26,14 +27,15 @@ use gpui::{
     linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px,
 };
 
-use paw_core::MenuItem;
+use futures::{FutureExt, future::Either};
+use paw_core::{MediaCommand, MenuItem, ProgressKind};
 
 use paw_xserver::Pointer;
 
 use crate::menu::{self, Placement};
 use crate::motion::{Feel, Springs};
 use crate::platform::{self, NativeHandle};
-use crate::state::{DockItem, ShellState};
+use crate::state::{DockItem, ShellState, WindowMarks};
 use crate::theme::{Theme, ui_font};
 
 /// Inside the pill, left and right of the icons.
@@ -46,6 +48,8 @@ const DOT: f32 = 4.;
 const GAP: f32 = 6.;
 const BORDER: f32 = 1.;
 const SHADOW_PAD: f32 = 4.;
+/// How much of the pill's tint stays over the live glass.
+const GLASS_TINT: f32 = 0.45;
 /// The separator between pinned and other apps, and its margins.
 const SEPARATOR: f32 = 1.;
 const SEPARATOR_PAD: f32 = 5.;
@@ -56,6 +60,14 @@ const PRESS_DARKEN: f32 = 0.36;
 /// A starting app's hop: height as a share of the icon, one hop's time.
 const HOP: f32 = 0.5;
 const HOP_TIME: f32 = 0.62;
+/// Hops when an app asks for attention.
+const CALL_HOPS: f32 = 3.;
+/// Redrawing of progress with no telling how long, and how long its light
+/// takes to cross (seconds).
+const BUSY_FRAME: Duration = Duration::from_millis(33);
+const BUSY_TIME: f32 = 1.4;
+/// An app's menu waits this long to hear what the app plays.
+const MEDIA_WAIT: Duration = Duration::from_millis(150);
 /// Hops at most this long when no window appears (s).
 const HOP_LIMIT: f32 = 5.;
 /// Magnification reaches this many icons to either side.
@@ -64,6 +76,8 @@ const MAGNIFY_REACH: f32 = 3.;
 /// The name above a hovered icon.
 const TIP_H: f32 = 26.;
 const TIP_GAP: f32 = 10.;
+/// How far its shadow reaches above it.
+const TIP_SHADOW: f32 = 8.;
 /// Room left and right of the pill for names at its ends.
 const SIDE: f32 = 90.;
 
@@ -98,11 +112,11 @@ fn radius(icon: f32) -> f32 {
     (pill_height(icon) * 0.29).round()
 }
 
-/// Room above the pill, for names, hops and magnified icons.
+/// Room above the pill: for names with their shadow, also over an icon
+/// that is magnified and hops (names stand clear of the pill and the icon).
 fn headroom(icon: f32, magnification: f32) -> f32 {
-    let grow = icon * (magnification - 1.);
-    let tip = TIP_GAP + TIP_H + grow;
-    (tip.max(icon * HOP) - PAD_TOP + 6.).ceil()
+    let rise = icon * (magnification - 1.) + icon * HOP - PAD_TOP;
+    (rise.max(0.) + TIP_GAP + TIP_H + TIP_SHADOW).ceil()
 }
 
 #[derive(Clone)]
@@ -204,6 +218,10 @@ pub struct DockView {
     shape: Option<ShapeKey>,
     /// The window's place on the screen (logical px).
     origin: (f32, f32),
+    /// The live blur under the pill, and the scale it was made for.
+    glass: Option<(std::rc::Rc<platform::DockGlass>, f32)>,
+    /// Glass could not be made: do not try at every frame.
+    glass_failed: bool,
     /// What the dock shows, leaving ones included.
     slots: Vec<Slot>,
     leaving: HashSet<SharedString>,
@@ -224,6 +242,15 @@ pub struct DockView {
     /// Apps starting: since when, and when the hopping ends.
     launching: HashMap<SharedString, (Instant, Option<f32>)>,
     art: HashMap<(usize, u32), Art>,
+    /// Badges last drawn: replaced, they give back their textures.
+    badges: Vec<Arc<RenderImage>>,
+    /// Progress as shown, 0-1: it glides to where it is.
+    progress: Springs<SharedString>,
+    began: Instant,
+    /// Draws the next frame of progress with no telling how long.
+    busy: Option<gpui::Task<()>>,
+    /// The slots `progress` shows.
+    gliding: HashSet<SharedString>,
     /// Last layout, window coordinates: the pill and each slot's icon.
     pill: Rect,
     placed: Vec<(SharedString, Rect)>,
@@ -283,6 +310,8 @@ impl DockView {
             frame: None,
             shape: None,
             origin: (0., 0.),
+            glass: None,
+            glass_failed: false,
             slots: Vec::new(),
             leaving: HashSet::new(),
             first: true,
@@ -297,6 +326,11 @@ impl DockView {
             tip: None,
             tip_hidden: false,
             launching: HashMap::new(),
+            badges: Vec::new(),
+            progress: Springs::new(0.),
+            began: Instant::now(),
+            busy: None,
+            gliding: HashSet::new(),
             art: HashMap::new(),
             pill: Rect::default(),
             placed: Vec::new(),
@@ -378,6 +412,9 @@ impl DockView {
                             if revealed && let platform::NativeHandle::Win32(hwnd) = this.handle {
                                 paw_win32::shell_role::raise_dock(hwnd);
                             }
+                            if let Some((glass, _)) = &this.glass {
+                                glass.restack();
+                            }
                             this.fullscreen = covered;
                             this.edge_revealed = revealed;
                             cx.notify();
@@ -425,6 +462,7 @@ impl DockView {
         self.frame = Some(frame);
         self.shape = Some(shape);
         let handle = self.handle;
+        let glass = self.glass.as_ref().map(|(glass, _)| glass.clone());
         cx.spawn(async move |_, _| {
             // X11 cuts the window to the new shape before it grows, so the
             // larger window never shows undrawn parts; Windows' region is
@@ -434,6 +472,9 @@ impl DockView {
                     platform::set_frame(handle, frame.0, frame.1, frame.2, frame.3, 0);
                 }
                 platform::set_shape(handle, shape.0, shape.1);
+                if let Some(glass) = glass {
+                    glass.set_frame(frame);
+                }
             } else {
                 platform::set_shape(handle, shape.0, shape.1);
                 if moved {
@@ -496,6 +537,7 @@ impl DockView {
         {
             self.presence.remove(&key);
             self.dots.remove(&key);
+            self.progress.remove(&key);
             self.press.remove(&key);
         }
         self.slots = merged;
@@ -927,9 +969,7 @@ impl DockView {
             self.launching.remove(key);
             return 0.;
         }
-        // Up fast, a moment at the top, down as if falling.
-        let phase = (t / HOP_TIME).fract();
-        HOP * (4. * phase * (1. - phase)).powf(0.85)
+        hop_height(t)
     }
 
     /// The prepared icon for `image` at `pixels` (device px), cached.
@@ -943,9 +983,37 @@ impl DockView {
         }
     }
 
+    /// Opens an app's menu, once known whether the app plays something. A
+    /// player slow to answer does not hold the menu up.
+    fn ask_context_menu(&mut self, item: DockItem, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if item.windows.is_empty() {
+            return self.show_context_menu(item, None, event, cx);
+        }
+        self.tip_hidden = true;
+        let event = event.clone();
+        let (tell, told) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tell.send_blocking(platform::now_playing());
+        });
+        cx.spawn(async move |this, cx| {
+            let late = cx.background_executor().timer(MEDIA_WAIT);
+            let playing = match futures::future::select(told.recv().boxed(), late).await {
+                Either::Left((playing, _)) => playing.ok().flatten(),
+                Either::Right(_) => None,
+            };
+            let _ = this.update(cx, |this, cx| {
+                let exe = this.state.read(cx).program_of(&item).map(|(exe, _)| exe);
+                let playing = playing.filter(|p| p.is_from(&item.name, exe.as_deref()));
+                this.show_context_menu(item, playing, &event, cx)
+            });
+        })
+        .detach();
+    }
+
     fn show_context_menu(
         &mut self,
         item: DockItem,
+        playing: Option<paw_core::NowPlaying>,
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
@@ -959,6 +1027,8 @@ impl DockView {
 
         enum Action {
             Focus(paw_core::WindowId),
+            Media(MediaCommand),
+            Press(paw_core::WindowId, u32),
             Open,
             TogglePin,
             Hide,
@@ -998,6 +1068,57 @@ impl DockView {
         if !items.is_empty() {
             items.push(MenuItem::separator());
         }
+        // Buttons the app itself offers for its windows.
+        let offered: Vec<_> = {
+            let s = state.read(cx);
+            item.windows
+                .iter()
+                .map(|&id| (id, s.window_buttons(id).to_vec()))
+                .filter(|(_, buttons)| !buttons.is_empty())
+                .collect()
+        };
+        let mut own = Vec::new();
+        for (id, buttons) in &offered {
+            if offered.len() > 1 {
+                let title = state.read(cx).window_title(*id).unwrap_or_default();
+                let mut heading = MenuItem::command(title.to_string(), u64::MAX);
+                heading.enabled = false;
+                own.push(heading);
+            }
+            for button in buttons {
+                add(
+                    &mut own,
+                    button.label.clone(),
+                    Action::Press(*id, button.id),
+                );
+                if let Some(row) = own.last_mut() {
+                    row.enabled = button.enabled;
+                }
+            }
+            own.push(MenuItem::separator());
+        }
+        // What it plays, as in the menus of players on the Mac. A player's
+        // own buttons do the same and more.
+        if let Some(now) = playing {
+            let mut song = MenuItem::command(now.title, u64::MAX);
+            song.enabled = false;
+            items.push(song);
+            let ours = own.is_empty();
+            let toggle = if now.playing { "Pause" } else { "Play" };
+            for (label, command) in [
+                (toggle, MediaCommand::PlayPause),
+                ("Next", MediaCommand::Next),
+                ("Previous", MediaCommand::Previous),
+            ] {
+                if ours {
+                    add(&mut items, label.into(), Action::Media(command));
+                }
+            }
+            if ours {
+                items.push(MenuItem::separator());
+            }
+        }
+        items.append(&mut own);
         if item.pin.is_some() {
             let label = if item.windows.is_empty() {
                 "Open"
@@ -1065,6 +1186,8 @@ impl DockView {
                 };
                 state.update(cx, |s, cx| match action {
                     Action::Focus(id) => s.activate_window(id),
+                    Action::Media(command) => platform::media(command),
+                    Action::Press(id, button) => s.press_window_button(id, button),
                     Action::Open => {
                         if let Some(i) = item.pin {
                             s.launch_pin(i)
@@ -1110,6 +1233,7 @@ impl DockView {
         at: Rect,
         draw: Rect,
         dot: f32,
+        mark: &WindowMarks,
         presence: f32,
         press: f32,
         icon: f32,
@@ -1331,9 +1455,64 @@ impl DockView {
             Kind::Separator | Kind::Gap => div().into_any_element(),
         };
         el = el.child(picture);
-        // The running dot, centred under the icon.
+        let at_icon = |x: f32, y: f32, w: f32, h: f32| {
+            div()
+                .absolute()
+                .left(px(dx + draw.w * x))
+                .top(px(dy + draw.w * y))
+                .w(px(draw.w * w))
+                .h(px(draw.w * h))
+                .opacity(presence)
+        };
+        if let Some(drawn) = &mark.over_icon {
+            el = el.child(at_icon(0., 0., 1., 1.).child(img(drawn.clone()).size_full()));
+        }
+        if let Some(badge) = &mark.corner {
+            let side = 0.4;
+            el = el.child(
+                at_icon(1.04 - side, -0.04, side, side).child(img(badge.clone()).size_full()),
+            );
+        }
+        if let Some(progress) = mark.progress {
+            let (width, height) = (0.84, 0.13);
+            let track = draw.w * height;
+            let inset = (track * 0.2).max(1.);
+            let room = draw.w * width - 2. * inset;
+            let thick = track - 2. * inset;
+            let (from, length) = if progress.kind == ProgressKind::Busy {
+                // A light crossing over and over.
+                let t = (self.began.elapsed().as_secs_f32() / BUSY_TIME).fract();
+                let (a, b) = (t * 1.35 - 0.35, t * 1.35);
+                (room * a.max(0.), room * (b.min(1.) - a.max(0.)))
+            } else {
+                let value = self.progress.get(&slot.key).clamp(0., 1.);
+                (0., thick + (room - thick) * value)
+            };
+            let color: gpui::Hsla = match progress.kind {
+                ProgressKind::Busy | ProgressKind::Normal => gpui::rgb(0xffffff).into(),
+                ProgressKind::Paused => gpui::rgb(0xffc533).into(),
+                ProgressKind::Failed => gpui::rgb(0xff5147).into(),
+            };
+            el = el.child(
+                at_icon((1. - width) / 2., 0.8, width, height)
+                    .rounded_full()
+                    .bg(hsla(0., 0., 0., 0.62))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(inset + from))
+                            .top(px(inset))
+                            .w(px(length.max(0.)))
+                            .h(px(thick))
+                            .rounded_full()
+                            .bg(color),
+                    ),
+            );
+        }
+        // The running dot, centred under the icon; larger and coloured
+        // while the app asks for attention.
         if dot > 0.001 {
-            let d = DOT * dot;
+            let d = DOT * dot * if mark.attention { 1.5 } else { 1. };
             let (cx_, _) = local(Rect {
                 x: draw.x + draw.w / 2.,
                 ..draw
@@ -1345,7 +1524,12 @@ impl DockView {
                     .top(px(at.h - BORDER - DOT_SPACE / 2. - d / 2.))
                     .size(px(d))
                     .rounded_full()
-                    .bg(theme.dock_indicator)
+                    .bg(if mark.attention {
+                        // Not the accent colour: that may be grey.
+                        gpui::rgb(0xff9500).into()
+                    } else {
+                        theme.dock_indicator
+                    })
                     .opacity(dot.clamp(0., 1.) * presence),
             );
         }
@@ -1413,7 +1597,7 @@ impl DockView {
                     MouseButton::Right,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        this.show_context_menu(menu_item.clone(), event, cx)
+                        this.ask_context_menu(menu_item.clone(), event, cx)
                     }),
                 )
                 .into_any_element()
@@ -1575,6 +1759,18 @@ impl DockView {
             }
         }
     }
+}
+
+/// How high an icon hops, in icons, `t` seconds after it began: up fast, a
+/// moment at the top, down as if falling.
+fn hop_height(t: f32) -> f32 {
+    let phase = (t / HOP_TIME).fract();
+    HOP * (4. * phase * (1. - phase)).powf(0.85)
+}
+
+/// Does an app that asked for attention at `called` still hop?
+fn still_hopping(now: Instant, called: Instant) -> bool {
+    now.saturating_duration_since(called).as_secs_f32() < CALL_HOPS * HOP_TIME
 }
 
 /// A drawn tile in place of an icon (the Apps button, apps without one):
@@ -1940,6 +2136,9 @@ impl Render for DockView {
         self.update_slots(wanted);
 
         // Targets.
+        let mut marks: HashMap<SharedString, WindowMarks> = HashMap::new();
+        let glided_before = std::mem::take(&mut self.gliding);
+        let (mut calling, mut endless) = (false, false);
         for slot in &self.slots {
             if let Kind::App(item) = &slot.kind
                 && !self.leaving.contains(&slot.key)
@@ -1947,6 +2146,22 @@ impl Render for DockView {
                 let running = !item.windows.is_empty();
                 self.dots
                     .go(slot.key.clone(), if running { 1. } else { 0. }, DOT_FEEL);
+                let m = self.state.read(cx).marks(&item.windows);
+                calling |= m.called.is_some_and(|t| still_hopping(now, t));
+                match m.progress {
+                    Some(p) if p.kind != ProgressKind::Busy => {
+                        // Begins where it is, then glides.
+                        if glided_before.contains(&slot.key) {
+                            self.progress.go(slot.key.clone(), p.value, GROW);
+                        } else {
+                            self.progress.set(slot.key.clone(), p.value);
+                        }
+                        self.gliding.insert(slot.key.clone());
+                    }
+                    Some(_) => endless = true,
+                    None => self.progress.remove(&slot.key),
+                }
+                marks.insert(slot.key.clone(), m);
             }
         }
         let magnify_target = if self.pointer.is_some() && magnify_on {
@@ -1999,6 +2214,7 @@ impl Render for DockView {
         }
         let moving = self.presence.step(now)
             | self.dots.step(now)
+            | self.progress.step(now)
             | self.press.step(now)
             | self.ui.step(now)
             | self.slide_frame.is_some();
@@ -2095,6 +2311,7 @@ impl Render for DockView {
             || self.pressed.is_some()
             || moving
             || !self.launching.is_empty()
+            || calling
             || self.ui.get(&"tip") > 0.01;
         // Away for a full-screen app: nothing left to draw or click.
         let hidden = self.fullscreen && hide > 0.995;
@@ -2114,15 +2331,37 @@ impl Render for DockView {
         // Only X11 has use for the visible shape: no need to reshape the
         // window for every frame of an animation elsewhere.
         let visible = (!cfg!(windows)).then_some(pill_shape);
+        // Made for one scale; the new one is then placed like the old.
+        if !self.state.read(cx).config.dock.blur {
+            self.glass = None;
+        } else if self.glass.as_ref().is_none_or(|(_, s)| *s != scale_factor) && !self.glass_failed
+        {
+            self.glass = platform::DockGlass::new(self.handle, scale_factor)
+                .map(|glass| (std::rc::Rc::new(glass), scale_factor));
+            self.glass_failed = self.glass.is_none();
+            self.frame = None;
+        }
         self.place(win_w, win_h, (input, visible), window, cx);
         // Slid down out of the window (and faded a little) when away.
         let drop_by = hide * (pill_h + 2. * SHADOW_PAD);
+        if let Some((glass, _)) = &self.glass {
+            let s = scale_factor;
+            glass.set_pane((!hidden).then_some(platform::GlassPane {
+                x: pill.x * s,
+                y: (pill.y + drop_by) * s,
+                width: pill.w * s,
+                height: pill.h * s,
+                radius: r * s,
+                opacity: 1. - 0.4 * hide.min(1.),
+            }));
+        }
         self.pill = pill;
 
         // The slots.
         let pixels = (icon * magnification * scale_factor).round() as u32;
         let mut children: Vec<AnyElement> = Vec::new();
         let mut placed = Vec::new();
+        let mut badges = Vec::new();
         let mut cursor = pill.x + BORDER + edge_pad;
         let slots = self.slots.clone();
         for (slot, ((w, p), s)) in slots.iter().zip(rest.iter().zip(&scales)) {
@@ -2151,7 +2390,12 @@ impl Render for DockView {
                 continue;
             }
             let running = matches!(&slot.kind, Kind::App(i) if !i.windows.is_empty());
-            let hop = self.hop(&slot.key, running, now) * icon;
+            let mark = marks.remove(&slot.key).unwrap_or_default();
+            let mut hop = self.hop(&slot.key, running, now);
+            if let Some(called) = mark.called.filter(|&t| still_hopping(now, t)) {
+                hop = hop.max(hop_height(now.duration_since(called).as_secs_f32()));
+            }
+            let hop = hop * icon;
             let press = self.press.get(&slot.key).clamp(0., 1.2);
             let size = icon * s * p.max(0.);
             let side = size * (1. - PRESS_SHRINK * press);
@@ -2177,6 +2421,7 @@ impl Render for DockView {
                 at,
                 draw,
                 dot,
+                &mark,
                 p.clamp(0., 1.),
                 press,
                 icon,
@@ -2185,8 +2430,20 @@ impl Render for DockView {
                 window,
                 cx,
             ));
+            badges.extend([mark.corner, mark.over_icon].into_iter().flatten());
         }
         self.placed = placed;
+        for old in std::mem::replace(&mut self.badges, badges) {
+            if !self.badges.iter().any(|b| Arc::ptr_eq(b, &old)) {
+                let _ = window.drop_image(old);
+            }
+        }
+        self.busy = (endless && !hidden).then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(BUSY_FRAME).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+        });
 
         // Icons not shown any more give back their textures.
         let used: HashSet<usize> = self
@@ -2267,7 +2524,7 @@ impl Render for DockView {
                 )
         });
 
-        if moving || !self.launching.is_empty() {
+        if moving || calling || !self.launching.is_empty() {
             window.request_animation_frame();
         }
 
@@ -2287,7 +2544,12 @@ impl Render for DockView {
             .rounded(px(r))
             .border(px(BORDER))
             .border_color(theme.dock_border)
-            .bg(theme.dock_tint)
+            // Over the live glass a lighter tint does.
+            .bg(if self.glass.is_some() {
+                theme.dock_tint.opacity(GLASS_TINT)
+            } else {
+                theme.dock_tint
+            })
             .shadow(vec![BoxShadow {
                 color: hsla(0., 0., 0., 0.14),
                 offset: point(px(0.), px(1.)),

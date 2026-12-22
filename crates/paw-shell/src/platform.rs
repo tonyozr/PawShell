@@ -132,6 +132,15 @@ pub fn set_frame(handle: NativeHandle, x: i32, y: i32, w: i32, h: i32, radius: i
     let _ = radius;
 }
 
+/// Makes a desktop window cover its display exactly (X11's does already).
+pub fn fill_monitor(handle: NativeHandle) {
+    #[cfg(windows)]
+    if let NativeHandle::Win32(hwnd) = handle {
+        paw_win32::shell_role::fill_monitor(hwnd);
+    }
+    let _ = handle;
+}
+
 /// Limits where a shell window is hit and drawn: a rounded rectangle in
 /// its client area (physical px), or all of it for `None`. `visible` is
 /// what shows of it on X11 without a compositor (transparent pixels come
@@ -153,6 +162,72 @@ pub fn set_shape(
         }
         _ => {
             let _ = (shape, visible);
+        }
+    }
+}
+
+/// The dock's glass: live blur under its pill (Windows; elsewhere, or when
+/// it cannot be made, the dock is a plain tinted pane).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct DockGlass {
+    #[cfg(windows)]
+    glass: paw_win32::glass::Glass,
+}
+
+/// Where the glass is in the dock's window, physical px.
+#[derive(Clone, Copy)]
+pub struct GlassPane {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub radius: f32,
+    pub opacity: f32,
+}
+
+impl DockGlass {
+    pub fn new(handle: NativeHandle, scale: f32) -> Option<Self> {
+        match handle {
+            #[cfg(windows)]
+            NativeHandle::Win32(hwnd) => paw_win32::glass::Glass::new(hwnd, scale)
+                .inspect_err(|err| log::warn!("no glass under the dock: {err}"))
+                .ok()
+                .map(|glass| Self { glass }),
+            _ => {
+                let _ = scale;
+                None
+            }
+        }
+    }
+
+    pub fn set_frame(&self, (x, y, w, h): (i32, i32, i32, i32)) {
+        #[cfg(windows)]
+        self.glass.set_frame(x, y, w, h);
+        #[cfg(not(windows))]
+        let _ = (x, y, w, h);
+    }
+
+    /// Keeps it right below the dock.
+    pub fn restack(&self) {
+        #[cfg(windows)]
+        self.glass.restack();
+    }
+
+    pub fn set_pane(&self, pane: Option<GlassPane>) {
+        #[cfg(windows)]
+        if let Err(err) = self.glass.set_pane(pane.map(|p| paw_win32::glass::Pane {
+            x: p.x,
+            y: p.y,
+            width: p.width,
+            height: p.height,
+            radius: p.radius,
+            opacity: p.opacity,
+        })) {
+            log::warn!("cannot lay out the dock's glass: {err}");
+        }
+        #[cfg(not(windows))]
+        if let Some(p) = pane {
+            let _ = (p.x, p.y, p.width, p.height, p.radius, p.opacity);
         }
     }
 }
@@ -545,6 +620,21 @@ pub fn system_wallpaper(monitor: Option<&str>) -> paw_core::Wallpaper {
     }
 }
 
+/// Tells the platform what the desktops show, for what it makes of it
+/// itself: Windows' Mica. `of` gives the background of a display, or
+/// nothing to keep it from the platform.
+pub fn share_wallpapers(of: impl Fn(&str) -> Option<paw_core::Wallpaper>) {
+    #[cfg(windows)]
+    paw_win32::mica::show(
+        paw_win32::wallpaper::monitors()
+            .into_iter()
+            .filter_map(|(id, rect)| Some((rect, of(&id)?)))
+            .collect(),
+    );
+    #[cfg(not(windows))]
+    let _ = of;
+}
+
 /// The platform's id of the display a window is on.
 pub fn monitor_of(window: NativeHandle) -> Option<String> {
     #[cfg(windows)]
@@ -745,6 +835,7 @@ pub fn enter_shell_mode(desktop: NativeHandle, immersive: bool) {
         if is_shell {
             // Explorer's way for programs to set the background.
             paw_win32::wallpaper_service::start();
+            paw_win32::mica::start();
         }
         if immersive
             && is_shell
@@ -1473,6 +1564,18 @@ pub fn set_radio(kind: paw_core::RadioKind, on: bool) {
             log::warn!("{kind:?} radio: {err}");
         }
     });
+}
+
+/// What plays now; blocks (background thread).
+pub fn now_playing() -> Option<paw_core::NowPlaying> {
+    #[cfg(windows)]
+    {
+        paw_win32::controls::playing()
+    }
+    #[cfg(not(windows))]
+    {
+        paw_freedesktop::controls::now_playing()
+    }
 }
 
 /// Play/pause, next, previous for the current media session.
