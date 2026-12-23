@@ -12,6 +12,7 @@ pub mod apps;
 pub mod audio;
 pub mod click_watch;
 pub mod controls;
+pub mod desktops;
 pub mod detached_menu;
 pub mod dnd;
 pub mod glass;
@@ -38,7 +39,7 @@ pub mod win_key;
 mod window_bands;
 
 pub use icon::{file_icon, set_window_icon};
-pub use tracker::{Win32Backend, present_window, set_minimized, start};
+pub use tracker::{Win32Backend, hand_focus_on, present_window, set_minimized, start};
 
 use windows::Win32::Foundation::HWND;
 

@@ -192,6 +192,12 @@ impl Tracker {
                         self.refresh_list();
                     } else if e.atom == s.atoms._NET_ACTIVE_WINDOW {
                         self.refresh_active();
+                    } else if e.atom == s.atoms._NET_CURRENT_DESKTOP {
+                        // Which of them are here now.
+                        let known: Vec<Window> = self.windows.keys().copied().collect();
+                        for w in known {
+                            self.refresh_window(w);
+                        }
                     }
                 }
                 Event::PropertyNotify(e) => {
@@ -203,6 +209,7 @@ impl Tracker {
                         a.WM_STATE,
                         AtomEnum::WM_CLASS.into(),
                         a._NET_WM_WINDOW_TYPE,
+                        a._NET_WM_DESKTOP,
                     ];
                     let menu = [
                         a._KDE_NET_WM_APPMENU_SERVICE_NAME,
@@ -442,6 +449,20 @@ fn describe(s: &Shared, w: Window) -> Option<WindowInfo> {
     let minimized =
         states.contains(&a._NET_WM_STATE_HIDDEN) || wm_state.first() == Some(&3 /* Iconic */);
 
+    // 0xFFFFFFFF: on all of them.
+    let desktop = |w, property| {
+        get_u32s(&s.conn, w, property, AtomEnum::CARDINAL.into())
+            .first()
+            .copied()
+    };
+    let elsewhere = match (
+        desktop(w, a._NET_WM_DESKTOP),
+        desktop(s.root, a._NET_CURRENT_DESKTOP),
+    ) {
+        (Some(on), Some(current)) => on != current && on != u32::MAX,
+        _ => false,
+    };
+
     let exe_path = exe_of(s, w);
     let named = s.namer.as_ref().and_then(|namer| {
         s.names
@@ -462,6 +483,7 @@ fn describe(s: &Shared, w: Window) -> Option<WindowInfo> {
         app_name,
         title,
         minimized,
+        elsewhere,
         exe_path,
     })
 }

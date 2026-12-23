@@ -280,13 +280,68 @@ dragged out of the panel.
   `menubar.control_center`; how to start each again is kept as `[[tray]]`
   (like `[[widget]]` for dockapps) and the shell starts them when they are
   not already up after sign-in (`paw-shell/src/companions.rs`). The shipped
-  `paw-theme` (light/dark appearance) and XStage (`paw-xstage`, a stage
-  manager from its own repository) are pinned once. Small tiles
+  `paw-theme` (light/dark appearance), XStage (`paw-xstage`, a stage
+  manager from its own repository) and `paw-corners` (hot corners) are
+  pinned once. Small tiles
   are reordered by dragging (`menubar.tile_order`) and dropped outside the
   panel to go back to the menu bar. Tiles lie on a grid four cells wide
   (`paw-core/src/tiles.rs`: places, sizes, stacks, all without UI): an app's
   tile is resized by its corner (`menubar.tile_sizes`), and icons dropped on
   the middle of another share its tile (`[[menubar.stack]]`).
+- **Virtual desktops** are the platform's: the shell follows them and has
+  none of its own. A window of another desktop stays in the model, marked
+  `WindowInfo::elsewhere`: its app keeps its place, menus and badge in the
+  dock, and what acts on the windows in view (Bring All to Front, minimized
+  windows, which one a dock click brings) leaves it out.
+  On Windows (`paw-win32/src/desktops.rs`) the list, names and current one
+  are read from Explorer's registry key, which is watched; a window's
+  desktop comes from `IVirtualDesktopManager`, asked on an MTA thread of
+  its own (on the tracker's STA thread the call pumps messages and
+  re-enters it); switching is Win+Ctrl+arrow, as no documented call does
+  it. Windows slides the whole screen sideways meanwhile, unless its
+  animations setting (`SPI_SETCLIENTAREAANIMATION`) is off as the change
+  starts: `without_sliding` turns it off for a moment, not saved and not
+  announced. The user's own Win+Ctrl+arrow still slides. A window that got
+  its taskbar button only after it was shown (Discord's) is on no desktop,
+  so on all of them, until the taskbar sees to it: `desktops::settle` does,
+  when `ITaskbarList::AddTab` tells of the button. Windows cloaks the
+  windows of other desktops, which is how the
+  tracker tells them from hidden ones. Without Explorer nobody gives the
+  focus to a window after a switch, so the shell does. On X11 it is
+  `_NET_CURRENT_DESKTOP` and `_NET_WM_DESKTOP`.
+  Our X server passes them on to X clients by EWMH
+  (`paw-xserver/src/server/desktops.rs`): `_NET_NUMBER_OF_DESKTOPS`,
+  `_NET_DESKTOP_NAMES`, `_NET_CURRENT_DESKTOP`, `_NET_SHOWING_DESKTOP` and
+  `_NET_WM_DESKTOP`, with the messages that change them. A client adds
+  desktops by asking for a larger `_NET_NUMBER_OF_DESKTOPS`; a smaller one
+  takes the last away. Any other is removed with `_PAW_REMOVE_DESKTOP` (its
+  index), listed in `_NET_SUPPORTED` where the platform can do that; on
+  other X displays only the last one has a cross in the overview. Windows
+  has Win+Ctrl+D and Win+Ctrl+F4 for it, which work on the desktop shown:
+  the server goes there and back, looking after each key whether it took,
+  as keys are lost while Windows is still changing desktops. `_NET_CLIENT_LIST`
+  has the windows of the current desktop only. A minimized window of another
+  desktop that a client maps is restored once the user goes there: Windows
+  would switch to it at once. `_PAW_ACTIONS` on the root lists places of the
+  shell's own (apps, notifications, lock) and a `_PAW_ACTION` message opens
+  one.
+- **Hot corners** (`paw-corners`): a plain X client. It draws its overview
+  itself, from window pictures (RENDER): Task View is Explorer's and does
+  not open without it. Each frame is drawn into a pixmap and copied at
+  once; our server keeps the pictures as GPU operations, so moving them is
+  cheap. Three root properties of our server are for it:
+  `_PAW_DESKTOP_WINDOWS` (the shell's desktop on each monitor: the
+  background, and the ground of the previews), `_PAW_CLIENT_LIST_ELSEWHERE`
+  (windows of the other desktops, readable though not shown) and
+  `_PAW_DOCK_WINDOWS` (room is left for them). Its window has
+  `_NET_WM_STATE_BELOW`, so the server keeps it under the docks. It
+  covers the screen while the platform changes desktops: only the chosen
+  desktop opening out of the panel is seen. On another X display windows of
+  other desktops usually have no picture: plates stand in for them.
+  Minimized windows are shown too, and are not restored for it: the server
+  reads the last picture DWM keeps of them for taskbars, through a cloaked
+  window with their thumbnail (`capture_minimized`). A desktop opens with
+  all its windows; what a stage manager puts away it does after that.
 - **Groups** (`[[menubar.group]]`): the user's own panels of status items,
   the same view as Control Center with the tiles only, under a name and an
   icon (one of the shell's, a picture, or a program's). Dropping an item on

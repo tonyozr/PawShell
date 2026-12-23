@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use gpui::{App, Entity};
 use paw_core::{IconData, ShellEvent, TrayClick, TrayIcon};
 use paw_xserver::ui::XHostEvent;
-use paw_xserver::{Pointer, Server};
+use paw_xserver::{HostAction, Pointer, Server};
 
 use crate::state::ShellState;
 
@@ -93,6 +93,11 @@ pub fn apply(state: &Entity<ShellState>, event: XHostEvent, cx: &mut App) {
                 state.apply(ShellEvent::TrayRemoved(u64::from(id)), cx);
             });
         }
+        XHostEvent::Action(action) => match action {
+            HostAction::Apps => crate::apps::toggle(cx),
+            HostAction::Notifications => crate::desktop::toggle_center(cx),
+            HostAction::Lock => crate::platform::power(crate::platform::Power::Lock),
+        },
         XHostEvent::Desktop(_) | XHostEvent::DesktopGone(_) => {
             let ids = SERVER
                 .get()

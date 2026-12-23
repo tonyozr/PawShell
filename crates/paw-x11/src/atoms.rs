@@ -24,6 +24,7 @@ x11rb::atom_manager! {
         _NET_WM_STATE_MAXIMIZED_HORZ,
         _NET_WM_PID,
         _NET_WM_DESKTOP,
+        _NET_CURRENT_DESKTOP,
         _NET_WM_STATE,
         _NET_WM_STATE_HIDDEN,
         _NET_WM_STATE_FULLSCREEN,

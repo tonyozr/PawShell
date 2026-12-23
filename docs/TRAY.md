@@ -65,3 +65,27 @@ a newer one, change `rev` and run `cargo update -p xstage`.
 
 It is an X client, so it is pinned only when PawShell's X server runs. It
 starts Disabled: a click on its tile turns it on, and XStage remembers that.
+
+### Hot Corners: `paw-corners`
+
+The pointer moved into a corner of the screen does something.
+A click on the tile turns the corners on and off (they start Disabled); a
+right click has **Configure Hot Corners…**, a window where each corner gets
+one of:
+
+| Action | What it does |
+|--------|--------------|
+| All Windows | the windows of this desktop, minimized ones and those a stage manager has put away too, side by side over the wallpaper, and a panel from the top with the virtual desktops as they look; a click on a window brings it forward, on a desktop opens it out of the panel; the plus after the last one adds a desktop, the cross on one removes it (its windows go to the one beside it); Escape or the same corner closes, and minimized windows are still minimized |
+| App Windows | the same, of the active app only |
+| Show Desktop | puts the windows away, and brings them back the next time |
+| Previous / Next Desktop | switches the virtual desktop; stops at the last one |
+| Apps, Notifications, Lock Screen | PawShell's own |
+
+The window offers only what the desktop it runs on can do. A corner acts
+when the pointer rests in it with no button held, once until it has left.
+Settings are in `hot-corners.toml` beside `config.toml`.
+
+It is an X client like XStage, pinned only when PawShell's X server runs.
+It asks for everything the way pagers do (EWMH), so it also works under a
+window manager on an X display; see *Virtual desktops* in
+[ARCHITECTURE.md](ARCHITECTURE.md).

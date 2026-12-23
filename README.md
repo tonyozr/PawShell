@@ -25,7 +25,8 @@ cargo run --release
 
 For Desktop Files, build `cargo build -p paw-desktopfiles` in the same profile
 as the shell, and for [XStage](https://github.com/tonyozr/XStage), the stage
-manager in Control Center, `cargo build -p paw-xstage`. Installers include both. Click **Desktop Files** in Control Center
+manager in Control Center, `cargo build -p paw-xstage`; for hot corners,
+`cargo build -p paw-corners`. Installers include them all. Click **Desktop Files** in Control Center
 to show or hide icons on the primary display. Right-click the tile to choose
 files, folders, local disks, external disks, optical media and network volumes.
 Enable **Show Hidden Files** to see hidden items at half opacity. Choose
@@ -247,8 +248,9 @@ status_order = ["pawshell:volume", "pawshell:keyboard"]
 # moved in is also recorded as [[tray]] (how to start it again); the shell
 # starts those that are not already up after sign-in. Its `title` is the
 # tile's name: the program's own at first, change it to rename the tile.
-# Appearance (paw-theme) and XStage (a stage manager, off until its tile is
-# clicked) are put here once; drag them out to remove them.
+# Appearance (paw-theme), XStage (a stage manager) and Hot Corners
+# (paw-corners), the last two off until their tiles are clicked, are put
+# here once; drag them out to remove them.
 control_center = []
 tile_order = []
 # Drag a status item onto the plus that shows up left of them: a group, with
@@ -330,6 +332,7 @@ Not every feature exists on every platform yet: see *Platform support* in
 | `paw-shell`       | the GPUI app: desktop + menu bar (GPUI-drawn menus), dock |
 | `paw-desktopfiles` | desktop directory and volume watcher, X11 previews |
 | `paw-xstage`      | `xstage`: the stage manager, from its own repository |
+| `paw-corners`     | hot corners: a tile, its settings and an overview of windows and virtual desktops, an X client |
 | `paw-session`     | `pawsession`: session chooser started instead of Explorer, see docs/SESSION.md |
 | `xtask`           | `cargo xtask install` / `uninstall`: the project's tasks |
 

@@ -2,6 +2,7 @@ bin/pawshell
 bin/pawshell-session
 bin/paw-widgets
 bin/paw-theme
+bin/paw-corners
 bin/paw-desktopfiles
 bin/xstage
 %%DATADIR%%/openbox/rc.xml

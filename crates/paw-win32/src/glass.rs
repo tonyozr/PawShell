@@ -414,6 +414,20 @@ fn frosted(
     brush.cast()
 }
 
+/// The glass of a dock, if it has one.
+pub(crate) fn under(dock: HWND) -> Option<HWND> {
+    let mut last = None;
+    loop {
+        let class = w!("PawShellGlass");
+        let glass = unsafe { FindWindowExW(None, last, class, None) }.ok()?;
+        // Another shell's glass can be there too: its dock is not ours.
+        if unsafe { GetWindowLongPtrW(glass, GWLP_USERDATA) } == dock.0 as isize {
+            return Some(glass);
+        }
+        last = Some(glass);
+    }
+}
+
 fn create_window(dock: isize) -> Result<HWND> {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();

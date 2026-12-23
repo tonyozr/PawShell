@@ -8,6 +8,7 @@
 //! waits for a reply), so clients carry on instead of hanging.
 
 mod desktop;
+pub(crate) mod desktops;
 mod dockapp;
 mod glx;
 mod grabs;
@@ -20,6 +21,7 @@ mod tray;
 mod xinput;
 mod xkb;
 
+pub use desktops::HostAction;
 pub use dockapp::{DockApp, WidgetHints};
 pub use shape::Rect as ShapeRect;
 pub use tray::TrayApp;
@@ -200,6 +202,8 @@ pub enum HostEvent {
     /// menu bar (`Server::desktop_windows`), not as a window of its own.
     /// It goes with `Unmapped` or `Destroyed`.
     Desktop(u32),
+    /// A client asked for a place of the host's (`Server::set_actions`).
+    Action(HostAction),
     /// A client waits for its next frame: `Server::frame` when it is drawn.
     Frame(u32),
 }
@@ -716,8 +720,13 @@ impl State {
 
     /// Whether `name` is among a window's `_NET_WM_WINDOW_TYPE`.
     fn has_window_type(&self, id: u32, name: &str) -> bool {
+        self.lists(id, "_NET_WM_WINDOW_TYPE", name)
+    }
+
+    /// Whether the atom `name` is in a property of a window.
+    fn lists(&self, id: u32, property: &str, name: &str) -> bool {
         let find = |name| self.atoms.find(name);
-        let (Some(property), Some(kind)) = (find("_NET_WM_WINDOW_TYPE"), find(name)) else {
+        let (Some(property), Some(kind)) = (find(property), find(name)) else {
             return false;
         };
         self.properties
@@ -992,6 +1001,10 @@ impl Shared {
         self.native.watch_look(changed);
     }
 
+    pub(crate) fn watch_desktops(&self, changed: Box<dyn Fn() + Send + Sync>) {
+        self.native.watch_desktops(changed);
+    }
+
     /// The host's appearance, over the platform's look from now on.
     pub(crate) fn set_appearance(&self, appearance: paw_core::Appearance) {
         *lock(&self.appearance) = Some(appearance);
@@ -1242,13 +1255,15 @@ impl Shared {
                 .filter(|w| w.override_redirect)
                 .map(|w| {
                     let dock = state.has_window_type(top, "_NET_WM_WINDOW_TYPE_DOCK");
-                    (w.x as i32, w.y as i32, w.w as u32, w.h as u32, dock)
+                    let below = state.lists(top, "_NET_WM_STATE", "_NET_WM_STATE_BELOW");
+                    let area = (w.x as i32, w.y as i32, w.w as u32, w.h as u32);
+                    (area, dock, below)
                 })
         };
         self.apply_icon(top);
         self.apply_class(top);
         self.apply_shape(top);
-        if let Some((x, y, w, h, dock)) = popup {
+        if let Some(((x, y, w, h), dock, below)) = popup {
             let screen = self.native.screen();
             self.native.own_popup(
                 handle,
@@ -1260,6 +1275,10 @@ impl Shared {
                 },
                 dock,
             );
+            // Popups come over everything: this one asked not to.
+            if below {
+                self.native.put_under_docks(handle);
+            }
         }
     }
 
@@ -3646,6 +3665,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             }
             if destination == ROOT {
                 iconify(shared, &event);
+                desktops::message(shared, &event, &mut ctx.out);
             }
             let state = shared.state();
             let mut window = match destination {
@@ -5158,8 +5178,13 @@ fn generated_atoms(shared: &Shared, target: &Target) -> Vec<u32> {
                 .native
                 .icon_geometry(w.id)
                 .map(|_| "_NET_WM_ICON_GEOMETRY"),
-        ],
-        _ => [None, None],
+            shared.native.desktops().map(|_| "_NET_WM_DESKTOP"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        Target::Root => desktops::root_atoms(shared),
+        _ => Vec::new(),
     };
     let mut state = shared.state();
     let names: &[&str] = match target {
@@ -5183,7 +5208,7 @@ fn generated_atoms(shared: &Shared, target: &Target) -> Vec<u32> {
         }
         Target::Client(_) => &[],
     };
-    let names = names.iter().copied().chain(told.into_iter().flatten());
+    let names = names.iter().copied().chain(told);
     names.map(|n| state.atoms.intern(n)).collect()
 }
 
@@ -5213,6 +5238,7 @@ fn property_of(shared: &Shared, target: &Target, window: u32, property: u32) -> 
             Some((ATOM_WINDOW, 32, atoms(&[id])))
         }
         (Target::Root, "_NET_SUPPORTED") => {
+            let desktops = desktops::root_atoms(shared);
             let mut state = shared.state();
             let list: Vec<u32> = [
                 "_NET_SUPPORTED",
@@ -5232,10 +5258,13 @@ fn property_of(shared: &Shared, target: &Target, window: u32, property: u32) -> 
                 "_NET_WM_DESKTOP",
             ]
             .iter()
+            .chain(&desktops)
+            .chain(&desktops::root_messages(shared))
             .map(|n| state.atoms.intern(n))
             .collect();
             Some((ATOM_ATOM, 32, atoms(&list)))
         }
+        (Target::Native(w), "_NET_WM_DESKTOP") => desktops::window_property(shared, w.id),
         // Unless a client (xrdb) stored its own.
         (Target::Root, "RESOURCE_MANAGER")
             if !shared.state().properties.contains_key(&(window, property)) =>
@@ -5335,6 +5364,7 @@ fn property_of(shared: &Shared, target: &Target, window: u32, property: u32) -> 
             };
             Some((ATOM_ATOM, 32, atoms(&list)))
         }
+        (Target::Root, name) => desktops::root_property(shared, name),
         _ => None,
     };
     generated.or_else(|| shared.state().properties.get(&(window, property)).cloned())

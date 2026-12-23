@@ -37,8 +37,79 @@ pub enum ShellRole {
 
 const SUBCLASS_ID: usize = 0x5041_5753; // "PAWS"
 
+/// The shell's desktops and docks.
+static PLACES: std::sync::Mutex<Vec<(isize, ShellRole)>> = std::sync::Mutex::new(Vec::new());
+
+/// The windows of this process in a role (desktops, docks) that are shown.
+/// Next to another shell its desktop, as far as Windows tells it.
+pub fn windows_in(role: ShellRole) -> Vec<u64> {
+    let mut all = PLACES.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|&(w, _)| unsafe { IsWindow(Some(HWND(w as *mut _))) }.as_bool());
+    let mut found: Vec<isize> = (all.iter().filter(|(_, r)| *r == role))
+        .map(|&(w, _)| w)
+        .collect();
+    if found.is_empty() && role == ShellRole::Desktop {
+        found.push(unsafe { GetShellWindow() }.0 as isize);
+    }
+    found.retain(|&w| unsafe { IsWindowVisible(HWND(w as *mut _)) }.as_bool());
+    found.into_iter().map(|w| w as usize as u64).collect()
+}
+
+/// Keeps a topmost window of ours under the docks and their glass. To be
+/// called on the window's thread. (Moved there once is not enough: it comes
+/// to the front again as it is shown.)
+pub fn put_under_docks(window: u64) {
+    let window = crate::hwnd(window);
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    unsafe {
+        let _ = SetWindowSubclass(window, Some(under_docks), SUBCLASS_ID, 0);
+        let _ = SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+    }
+}
+
+unsafe extern "system" fn under_docks(
+    window: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if msg == WM_WINDOWPOSCHANGING
+        && let Some(after) = lowest_dock()
+    {
+        let pos = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+        pos.hwndInsertAfter = after;
+        pos.flags &= !SWP_NOZORDER;
+    }
+    unsafe { DefSubclassProc(window, msg, wparam, lparam) }
+}
+
+/// The lowest of the docks and the glass under them.
+fn lowest_dock() -> Option<HWND> {
+    let mut all = Vec::new();
+    for dock in windows_in(ShellRole::Dock) {
+        let dock = crate::hwnd(dock);
+        all.push(dock);
+        all.extend(crate::glass::under(dock));
+    }
+    let mut lowest = *all.first()?;
+    let mut next = Some(lowest);
+    while let Some(window) = next {
+        if all.contains(&window) {
+            lowest = window;
+        }
+        next = unsafe { GetWindow(window, GW_HWNDNEXT) }.ok();
+    }
+    Some(lowest)
+}
+
 pub fn apply(raw_hwnd: isize, role: ShellRole) {
     let window = HWND(raw_hwnd as *mut _);
+    if matches!(role, ShellRole::Desktop | ShellRole::Dock) {
+        let mut all = PLACES.lock().unwrap_or_else(|e| e.into_inner());
+        all.push((raw_hwnd, role));
+    }
     if role == ShellRole::Menu {
         apply_menu(window);
         return;

@@ -12,8 +12,9 @@ use paw_xserver::native::{Action, Native, NativeWindow, Rect, x11_display};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
-    EventMask, ImageFormat, InputFocus, MapState, PropMode, StackMode, WindowClass,
+    AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigureWindowAux,
+    ConnectionExt as _, CreateWindowAux, EventMask, ImageFormat, InputFocus, MapState, PropMode,
+    StackMode, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -318,4 +319,89 @@ fn a_displays_windows_are_listed_and_managed() {
     // A closed window is no longer there.
     display.windows.lock().unwrap().remove(1);
     assert_eq!(property(&conn, root, "_NET_CLIENT_LIST").0, [hidden]);
+}
+
+#[test]
+fn a_displays_desktops_are_followed_and_switched() {
+    let display = Arc::new(Display {
+        windows: Mutex::default(),
+        shown: Mutex::default(),
+    });
+    let host = paw_xserver::start(display).expect("the display");
+    let (wm, screen) = RustConnection::connect(Some(&host.env)).expect("window manager");
+    let host_root = wm.setup().roots[screen].root;
+    let redirect = ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_REDIRECT);
+    wm.change_window_attributes(host_root, &redirect)
+        .unwrap()
+        .check()
+        .unwrap();
+    let set = |name: &str, value: u32| {
+        let (name, kind) = (atom(&wm, name), AtomEnum::CARDINAL);
+        wm.change_property32(PropMode::REPLACE, host_root, name, kind, &[value])
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    set("_NET_NUMBER_OF_DESKTOPS", 3);
+    set("_NET_CURRENT_DESKTOP", 1);
+    // Fewer names than desktops, as window managers may have it.
+    let (names, text) = (atom(&wm, "_NET_DESKTOP_NAMES"), atom(&wm, "UTF8_STRING"));
+    wm.change_property8(
+        PropMode::REPLACE,
+        host_root,
+        names,
+        text,
+        "Дом\0".as_bytes(),
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+
+    let native = x11_display(Some(&host.env)).expect("connect to the display");
+    let server = paw_xserver::start(native).expect("server");
+    let (conn, screen) = RustConnection::connect(Some(&server.env)).expect("connect");
+    let root = conn.setup().roots[screen].root;
+    assert_eq!(property(&conn, root, "_NET_NUMBER_OF_DESKTOPS").0, [3]);
+    assert_eq!(property(&conn, root, "_NET_CURRENT_DESKTOP").0, [1]);
+    let names = property(&conn, root, "_NET_DESKTOP_NAMES").1;
+    assert_eq!(names, "Дом\0Desktop 2\0Desktop 3\0");
+
+    // Asked here, the display's window manager is.
+    let current = atom(&conn, "_NET_CURRENT_DESKTOP");
+    let mask = EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT;
+    for (name, value) in [("_NET_CURRENT_DESKTOP", 2), ("_NET_NUMBER_OF_DESKTOPS", 4)] {
+        let words = [value, 0, 0, 0, 0];
+        let event = ClientMessageEvent::new(32, root, atom(&conn, name), words);
+        conn.send_event(false, root, mask, event)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(asked(&wm), (host_root, name.to_string(), words));
+    }
+    // By EWMH only the last can be removed: nothing more is offered.
+    let supported = property(&conn, root, "_NET_SUPPORTED").0;
+    assert!(supported.contains(&atom(&conn, "_NET_NUMBER_OF_DESKTOPS")));
+    assert!(!supported.contains(&atom(&conn, "_PAW_REMOVE_DESKTOP")));
+
+    // It switches, and that is told on.
+    let listen = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+    conn.change_window_attributes(root, &listen)
+        .unwrap()
+        .check()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut to = 2;
+    loop {
+        // Again until it is seen: the display may not be watched yet.
+        set("_NET_CURRENT_DESKTOP", to);
+        std::thread::sleep(Duration::from_millis(50));
+        if let Some(Event::PropertyNotify(e)) = conn.poll_for_event().unwrap()
+            && e.atom == current
+        {
+            break;
+        }
+        assert!(Instant::now() < until, "nobody told");
+        to = if to == 2 { 0 } else { 2 };
+    }
+    assert_eq!(property(&conn, root, "_NET_CURRENT_DESKTOP").0, [to]);
 }

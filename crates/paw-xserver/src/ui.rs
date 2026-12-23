@@ -24,7 +24,7 @@ use gpui::{
 };
 
 use crate::draw::{Bitmap, Family, FontMetrics, FontSpec, Fonts, Op, Pen, halved};
-use crate::{CursorShape, HostEvent, Layer, ModState, Pointer, Server};
+use crate::{CursorShape, HostAction, HostEvent, Layer, ModState, Pointer, Server};
 
 /// What happens to the dockapps the server shows: the host shows them as
 /// widgets (by the window shown; see `Server::dockapp`).
@@ -46,6 +46,8 @@ pub enum XHostEvent {
     /// (`Server::desktop_windows`).
     Desktop(u32),
     DesktopGone(u32),
+    /// A client asks for a place of the host's (`Server::set_actions`).
+    Action(HostAction),
 }
 
 /// Shows the server's X client windows from now on; dockapps go to
@@ -76,6 +78,10 @@ pub fn attach(
                 HostEvent::Desktop(id) => {
                     desktop.insert(id);
                     cx.update(|cx| host(XHostEvent::Desktop(id), cx));
+                    continue;
+                }
+                HostEvent::Action(action) => {
+                    cx.update(|cx| host(XHostEvent::Action(action), cx));
                     continue;
                 }
                 HostEvent::Damaged(id) if trays.contains(&id) => {
@@ -150,7 +156,7 @@ fn dockapp_event(
         }
         HostEvent::Mapped(_) | HostEvent::Title(_) | HostEvent::Focus(_) => None,
         HostEvent::Frame(_) => None,
-        HostEvent::Tray(_) | HostEvent::Desktop(_) => None,
+        HostEvent::Tray(_) | HostEvent::Desktop(_) | HostEvent::Action(_) => None,
     }
 }
 
@@ -162,7 +168,7 @@ fn handle(
 ) {
     match event {
         HostEvent::Mapped(_) | HostEvent::DockApp(_) => {}
-        HostEvent::Tray(_) | HostEvent::Desktop(_) => {}
+        HostEvent::Tray(_) | HostEvent::Desktop(_) | HostEvent::Action(_) => {}
         HostEvent::Unmapped(id) | HostEvent::Destroyed(id) => {
             if let Some(handle) = windows.borrow_mut().remove(&id) {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());

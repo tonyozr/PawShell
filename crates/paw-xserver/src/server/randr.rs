@@ -1,4 +1,5 @@
-//! RandR 1.5, read-only: one monitor, the root's size, at 60 Hz. GPUI
+//! RandR 1.5, read-only: one output, the root's size, at 60 Hz; the
+//! monitors in it are told as such (GetMonitors). GPUI
 //! needs it: without screen resources it never starts a window's refresh
 //! loop, and draws only its first frame. The monitor has no physical size,
 //! so GPUI's scale stays 1 (as without RandR).
@@ -7,7 +8,7 @@ use x11rb_protocol::protocol::randr as wire;
 use x11rb_protocol::protocol::render::SubPixel;
 use x11rb_protocol::x11_utils::Serialize;
 
-use super::{BAD_IMPLEMENTATION, Ctx, In, RANDR, sized};
+use super::{BAD_IMPLEMENTATION, Ctx, In, RANDR, clamp_u16, clamp16, sized};
 
 /// Our only CRTC, output and mode.
 const CRTC: u32 = 0x60;
@@ -135,24 +136,29 @@ pub(super) fn request(ctx: &mut Ctx, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
         }
         // GetMonitors
         42 => {
-            let name = ctx.shared.state().atoms.intern("paw-0");
+            let list = ctx.shared.native.monitors();
+            let mut state = ctx.shared.state();
+            let monitors = (list.iter().enumerate())
+                .map(|(i, m)| wire::MonitorInfo {
+                    name: state.atoms.intern(&format!("paw-{i}")),
+                    primary: i == 0,
+                    automatic: true,
+                    x: clamp16(m.x - screen.x),
+                    y: clamp16(m.y - screen.y),
+                    width: clamp_u16(m.w),
+                    height: clamp_u16(m.h),
+                    width_in_millimeters: 0,
+                    height_in_millimeters: 0,
+                    // The one there is goes with the primary.
+                    outputs: if i == 0 { vec![OUTPUT] } else { Vec::new() },
+                })
+                .collect();
             let reply = wire::GetMonitorsReply {
                 sequence: 0,
                 length: 0,
                 timestamp: time,
                 n_outputs: 1,
-                monitors: vec![wire::MonitorInfo {
-                    name,
-                    primary: true,
-                    automatic: true,
-                    x: 0,
-                    y: 0,
-                    width: w,
-                    height: h,
-                    width_in_millimeters: 0,
-                    height_in_millimeters: 0,
-                    outputs: vec![OUTPUT],
-                }],
+                monitors,
             };
             Some(sized(seq, reply.serialize()))
         }

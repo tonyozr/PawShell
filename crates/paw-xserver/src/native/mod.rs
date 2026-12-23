@@ -49,6 +49,14 @@ pub struct NativeWindow {
     pub own: bool,
 }
 
+/// The platform's virtual desktops.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Desktops {
+    pub current: u32,
+    /// In the user's order; as many as there are.
+    pub names: Vec<String>,
+}
+
 /// What X requests do to a native window.
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
@@ -82,8 +90,27 @@ pub enum Action {
 pub trait Native: Send + Sync {
     /// The whole screen area (all monitors); the X root window covers it.
     fn screen(&self) -> Rect;
-    /// Top-level windows, bottom to top (X stacking order).
+    /// The monitors in it, the primary one first.
+    fn monitors(&self) -> Vec<Rect> {
+        vec![self.screen()]
+    }
+    /// Top-level windows of the current virtual desktop, bottom to top (X
+    /// stacking order).
     fn windows(&self) -> Vec<NativeWindow>;
+    /// Those of the other virtual desktops, in the same order.
+    fn elsewhere(&self) -> Vec<NativeWindow> {
+        Vec::new()
+    }
+    /// The desktop itself (wallpaper and all), by monitor, for
+    /// [`Native::window`] and [`Native::capture`].
+    fn backdrops(&self) -> Vec<u64> {
+        Vec::new()
+    }
+    /// The docks, likewise.
+    fn docks(&self) -> Vec<u64> {
+        Vec::new()
+    }
+    /// One window, on another desktop too.
     fn window(&self, id: u64) -> Option<NativeWindow> {
         self.windows().into_iter().find(|w| w.id == id)
     }
@@ -123,6 +150,33 @@ pub trait Native: Send + Sync {
         false
     }
 
+    /// The virtual desktops; None where the platform has none, or does not
+    /// tell.
+    fn desktops(&self) -> Option<Desktops> {
+        None
+    }
+    /// The one a window is on; None for all of them.
+    fn desktop_of(&self, _id: u64) -> Option<u32> {
+        None
+    }
+    fn switch_desktop(&self, _index: u32) {}
+    /// Adds desktops at the end, or removes the last ones.
+    fn set_desktop_count(&self, _count: u32) {}
+    /// Whether any of them can be removed, not only the last
+    /// ([`Native::remove_desktop`]).
+    fn removes_any_desktop(&self) -> bool {
+        false
+    }
+    fn remove_desktop(&self, _index: u32) {}
+    /// Calls `changed` (from any thread) when [`Native::desktops`] did.
+    fn watch_desktops(&self, _changed: Box<dyn Fn() + Send + Sync>) {}
+    /// Whether every window is out of the way of the desktop
+    /// (`show_desktop`); None where that cannot be asked for.
+    fn showing_desktop(&self) -> Option<bool> {
+        None
+    }
+    fn show_desktop(&self, _show: bool) {}
+
     // Our own windows (those showing X clients' windows), by the handle
     // the host gives (a window handle; HWND on Windows).
 
@@ -136,6 +190,9 @@ pub trait Native: Send + Sync {
     /// Makes one of our windows frameless at exactly this place and size
     /// (thin ones too: menus' edges, highlight frames).
     fn own_popup(&self, _handle: u64, _rect: Rect, _dock: bool) {}
+
+    /// Keeps one of our windows under the docks.
+    fn put_under_docks(&self, _handle: u64) {}
 
     /// Where one of our windows takes the pointer, from the X client's
     /// SHAPE regions: rectangles of its client area, in X (logical)

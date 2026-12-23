@@ -8,7 +8,7 @@ use std::process::Child;
 use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext as _, Context, Entity, Global, Task};
-use paw_core::tray::{self as model, TrayCompanionsFile, XSTAGE};
+use paw_core::tray::{self as model, TrayCompanionsFile};
 
 use crate::state::{ShellState, TrayItem};
 
@@ -378,8 +378,7 @@ fn offer_built_in(
     let offered = state.read(cx).config.menubar.tiles_offered.clone();
     let mut added = Vec::new();
     for app in model::to_offer(&offered, first_run) {
-        // Not without our X server: XStage would have nowhere to run.
-        if app.key == XSTAGE.key && crate::xtray::server().is_none() {
+        if app.needs_x() && crate::xtray::server().is_none() {
             continue;
         }
         let Some(command) = app.command() else {

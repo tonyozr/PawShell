@@ -15,7 +15,6 @@ use paw_core::{
     WindowInfo,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
@@ -24,6 +23,7 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, w};
 
+use crate::desktops::{self, Place};
 use crate::{from_wide, hwnd, icon, menu, process};
 
 /// Window classes that are never app windows.
@@ -36,6 +36,12 @@ const IGNORED_CLASSES: &[&str] = &[
 ];
 
 const TIMER_SWEEP: usize = 1;
+/// Set as the user changes virtual desktops: the system has moved the focus
+/// by then, if it does.
+const TIMER_FOCUS: usize = 2;
+const FOCUS_AFTER_MS: u32 = 250;
+/// Virtual desktops came, went or were switched.
+const WM_DESKTOPS: u32 = WM_APP + 1;
 
 /// Starts the tracking thread. `skip_exes` are lowercase executable names
 /// whose windows are ignored (X servers whose windows the X11 backend shows).
@@ -119,6 +125,10 @@ unsafe fn run_loop(ready: &std::sync::mpsc::Sender<Result<(), String>>) -> anyho
             None,
         )?;
         SetTimer(Some(window), TIMER_SWEEP, 2000, None);
+        let raw = window.0 as usize as u64;
+        desktops::watch(move || {
+            PostMessageW(Some(hwnd(raw)), WM_DESKTOPS, WPARAM(0), LPARAM(0)).is_ok()
+        });
 
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         let hooks = [
@@ -185,6 +195,17 @@ unsafe extern "system" fn tracker_wndproc(
     match msg {
         WM_TIMER if wparam.0 == TIMER_SWEEP => {
             with_tracker(Tracker::sweep);
+            LRESULT(0)
+        }
+        WM_DESKTOPS => {
+            with_tracker(Tracker::desktops_changed);
+            unsafe { SetTimer(Some(window), TIMER_FOCUS, FOCUS_AFTER_MS, None) };
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_FOCUS => {
+            let _ = unsafe { KillTimer(Some(window), TIMER_FOCUS) };
+            with_tracker(Tracker::desktops_changed);
+            focus_desktop();
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
@@ -280,6 +301,15 @@ impl Tracker {
         self.processes.retain(|pid, _| live.contains(pid));
     }
 
+    /// Which windows are here is not told of each: a minimized one may stay
+    /// as it was.
+    fn desktops_changed(&mut self) {
+        let known: Vec<isize> = self.windows.keys().copied().collect();
+        for h in known {
+            self.refresh(HWND(h as *mut _));
+        }
+    }
+
     fn remove(&mut self, window: HWND) {
         if let Some(info) = self.windows.remove(&(window.0 as isize)) {
             if self.active == Some(info.id) {
@@ -354,9 +384,11 @@ impl Tracker {
 
     /// `Some` if `window` belongs in the dock.
     fn describe(&mut self, window: HWND) -> Option<WindowInfo> {
-        if !is_app_window(window) {
-            return None;
-        }
+        let elsewhere = match app_window(window)? {
+            Place::Here => false,
+            Place::Elsewhere => true,
+            Place::Hidden => return None,
+        };
         let pid = process::window_pid(window);
         // X clients' windows our X server shows: in this process, or in
         // `pawx` run on its own. Our other windows are the shell's.
@@ -376,6 +408,7 @@ impl Tracker {
                 app_name: class,
                 title: window_title(window),
                 minimized: unsafe { IsIconic(window).as_bool() },
+                elsewhere,
                 exe_path: None,
             });
         }
@@ -394,6 +427,7 @@ impl Tracker {
                 app_name: title.clone(),
                 title,
                 minimized: unsafe { IsIconic(window).as_bool() },
+                elsewhere,
                 exe_path: None,
             });
         }
@@ -421,6 +455,7 @@ impl Tracker {
             app_name,
             title: window_title(window),
             minimized: unsafe { IsIconic(window).as_bool() },
+            elsewhere,
             exe_path: Some(exe_path),
         })
     }
@@ -508,38 +543,62 @@ fn class_name(window: HWND) -> String {
     from_wide(&buf[..n])
 }
 
-/// The classic taskbar rules, plus DWM cloaking (hidden UWP frames, windows
-/// on other virtual desktops).
+/// Windows leaves the keyboard with the shell after a change of desktops
+/// (its own shell hands it on): the topmost window there gets it, as when
+/// one is closed. An empty desktop keeps none.
+fn focus_desktop() {
+    let shell = process::window_pid(unsafe { GetShellWindow() });
+    // Next to Explorer this is its business.
+    if shell == unsafe { GetCurrentProcessId() } {
+        hand_focus_on(shell);
+    }
+}
+
+/// Gives the focus to the topmost window here if it is with the process
+/// `shell` or nobody.
+#[doc(hidden)]
+pub fn hand_focus_on(shell: u32) {
+    let foreground = unsafe { GetForegroundWindow() };
+    let lost = foreground.is_invalid()
+        || (process::window_pid(foreground) == shell && !is_app_window(foreground))
+        || desktops::place(foreground.0 as usize as u64) != Place::Here;
+    if !lost {
+        return;
+    }
+    let next = top_level_windows()
+        .into_iter()
+        .find(|&w| app_window(w) == Some(Place::Here) && !unsafe { IsIconic(w) }.as_bool());
+    if let Some(next) = next {
+        activate(next);
+    }
+}
+
 fn is_app_window(window: HWND) -> bool {
-    unsafe {
+    app_window(window).is_some_and(|place| place != Place::Hidden)
+}
+
+/// The classic taskbar rules, and where DWM has a window that passes them.
+fn app_window(window: HWND) -> Option<Place> {
+    let listed = unsafe {
         if !IsWindowVisible(window).as_bool() || GetAncestor(window, GA_ROOT) != window {
-            return false;
+            return None;
         }
         let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32);
         let app_window = ex.contains(WS_EX_APPWINDOW);
         if ex.contains(WS_EX_TOOLWINDOW) && !app_window {
-            return false;
+            return None;
         }
         if ex.contains(WS_EX_NOACTIVATE) && !app_window {
-            return false;
+            return None;
         }
         let owner = GetWindow(window, GW_OWNER).unwrap_or_default();
         if !owner.is_invalid() && !app_window {
-            return false;
-        }
-        let mut cloaked = 0u32;
-        let _ = DwmGetWindowAttribute(
-            window,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut u32 as *mut _,
-            std::mem::size_of::<u32>() as u32,
-        );
-        if cloaked != 0 {
-            return false;
+            return None;
         }
         let class = class_name(window);
         !IGNORED_CLASSES.contains(&class.as_str())
-    }
+    };
+    listed.then(|| desktops::place(window.0 as usize as u64))
 }
 
 /// Commands for Win32 windows. Stateless: everything goes through the HWND.
@@ -711,6 +770,10 @@ pub fn set_minimized(raw: u64, minimized: bool) {
 /// changing its geometry or maximized state, even if focus is refused.
 pub fn present_window(raw: u64) -> bool {
     let window = hwnd(raw);
+    // Windows goes to its desktop.
+    if desktops::place(raw) == Place::Elsewhere {
+        desktops::without_sliding();
+    }
     set_minimized(raw, false);
     unsafe {
         if !IsWindow(Some(window)).as_bool() {

@@ -176,8 +176,15 @@ pub const XSTAGE: BuiltInTray = BuiltInTray {
     program: "xstage",
 };
 
+/// Hot corners, an X client as well.
+pub const HOT_CORNERS: BuiltInTray = BuiltInTray {
+    key: "tray:xembed:HotCorners#paw-corners",
+    title: "Hot Corners",
+    program: "paw-corners",
+};
+
 /// The tray apps shipped next to the shell, each put in Control Center once.
-pub const BUILT_IN: [&BuiltInTray; 2] = [&THEME_DEMO, &XSTAGE];
+pub const BUILT_IN: [&BuiltInTray; 3] = [&THEME_DEMO, &XSTAGE, &HOT_CORNERS];
 
 /// Those to put in Control Center now: not `offered` before. The theme demo
 /// is older than that list: only the `first_run` puts it there.
@@ -197,6 +204,11 @@ pub struct BuiltInTray {
 }
 
 impl BuiltInTray {
+    /// An X client: it has nowhere to run without our X server.
+    pub fn needs_x(&self) -> bool {
+        self.key.starts_with("tray:xembed:")
+    }
+
     /// How it is started: the program next to the shell, when it is there.
     pub fn command(&self) -> Option<Vec<String>> {
         let name = format!("{}{}", self.program, std::env::consts::EXE_SUFFIX);
@@ -217,10 +229,11 @@ mod tests {
             let offer = to_offer(&offered, first_run);
             offer.iter().map(|b| b.program).collect()
         };
-        assert_eq!(programs(&[], true), ["paw-theme", "xstage"]);
+        assert_eq!(programs(&[], true), ["paw-theme", "xstage", "paw-corners"]);
         // An update of a PawShell that had only the theme demo.
-        assert_eq!(programs(&[], false), ["xstage"]);
-        assert!(programs(&["xstage"], false).is_empty());
+        assert_eq!(programs(&[], false), ["xstage", "paw-corners"]);
+        assert_eq!(programs(&["xstage"], false), ["paw-corners"]);
+        assert!(programs(&["xstage", "paw-corners"], false).is_empty());
     }
 
     #[test]

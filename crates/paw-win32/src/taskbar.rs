@@ -48,6 +48,9 @@ const THBN_CLICKED: usize = 0x1800;
 /// The value as it arrives runs from 1 to this; past it is "done".
 const PROGRESS_FULL: f32 = 0xFFFC as f32;
 
+/// A new window, and what `ITaskbarList::AddTab` sends: from then on the
+/// window has a button.
+const HSHELL_CREATED: usize = 1;
 const HSHELL_REDRAW: usize = 6;
 const HSHELL_APPCOMMAND: usize = 12;
 const HSHELL_FLASH: usize = 0x8006;
@@ -56,6 +59,10 @@ const HSHELL_FLASH: usize = 0x8006;
 /// titles, which change often, are told of in the same way.
 const ICON_TIMER: usize = 1;
 const ICON_DELAY: u32 = 400;
+/// Windows are given their desktop (see `desktops::settle`) this long after
+/// they got a button: the system's shell has to know of them first.
+const SETTLE_TIMER: usize = 2;
+const SETTLE_DELAY: u32 = 200;
 /// A pixel is drawn over when it differs by this much (of 255).
 const DRAWN: i32 = 40;
 /// With more of the icon changed than this it is another icon, not one
@@ -71,6 +78,8 @@ struct Taskbar {
     buttons: HashMap<isize, Vec<Button>>,
     /// Windows whose icon may have changed.
     look_at: HashSet<isize>,
+    /// Windows that may be on no virtual desktop.
+    settle: HashSet<isize>,
     icons: HashMap<isize, WindowIcon>,
 }
 
@@ -131,6 +140,7 @@ fn run(events: EventSender, tray: isize) -> windows::core::Result<()> {
                 progress: HashMap::new(),
                 buttons: HashMap::new(),
                 look_at: HashSet::new(),
+                settle: HashSet::new(),
                 icons: HashMap::new(),
             })
         });
@@ -161,6 +171,7 @@ fn run(events: EventSender, tray: isize) -> windows::core::Result<()> {
         for app in crate::tracker::app_windows() {
             button_created(app);
             look_at(window, app);
+            settle(window, app);
         }
         log::info!("taskbar messages ready");
 
@@ -296,6 +307,14 @@ fn look_at(window: HWND, app: HWND) {
     });
 }
 
+/// Not at once: the app waits for the answer to its message.
+fn settle(window: HWND, app: HWND) {
+    with(|t| {
+        t.settle.insert(app.0 as isize);
+        unsafe { SetTimer(Some(window), SETTLE_TIMER, SETTLE_DELAY, None) };
+    });
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -341,6 +360,16 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == SETTLE_TIMER => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), SETTLE_TIMER);
+            }
+            let apps = with(|t| std::mem::take(&mut t.settle)).unwrap_or_default();
+            for app in apps {
+                crate::desktops::settle(HWND(app as *mut _));
+            }
+            LRESULT(0)
+        }
         _ if with(|t| t.shellhook == msg).unwrap_or(false) => {
             match wparam.0 {
                 HSHELL_FLASH => {
@@ -349,6 +378,7 @@ unsafe extern "system" fn wnd_proc(
                 HSHELL_APPCOMMAND => {
                     crate::app_keys::pressed(lparam.0);
                 }
+                HSHELL_CREATED => settle(hwnd, HWND(lparam.0 as *mut _)),
                 HSHELL_REDRAW => look_at(hwnd, HWND(lparam.0 as *mut _)),
                 _ => {}
             }

@@ -2,12 +2,16 @@
 
 use std::ffi::c_void;
 
+use paw_win32::desktops::{self, Place};
+use paw_win32::shell_role::{self, ShellRole};
 use windows::Win32::Foundation::WPARAM;
 use windows::Win32::Foundation::{
     CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE,
+    DWMWA_CLOAK, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute, DwmRegisterThumbnail,
+    DwmSetWindowAttribute, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, ClientToScreen, CreateCompatibleDC,
@@ -15,7 +19,8 @@ use windows::Win32::Graphics::Gdi::{
     ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateBitmap, CreateRectRgn, HBITMAP, HRGN, RGN_OR, SetWindowRgn,
+    CombineRgn, CreateBitmap, CreateRectRgn, EnumDisplayMonitors, GetMonitorInfoW, HBITMAP,
+    HMONITOR, HRGN, MONITORINFO, RGN_OR, SetWindowRgn,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::DataExchange::{
@@ -32,24 +37,24 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CURSORINFO, CreateIconIndirect, DestroyIcon, GetClipCursor, GetCursorInfo, HICON, ICON_BIG,
-    ICON_SMALL, ICONINFO, SM_CXICON, SM_CXSMICON, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
-    WM_SETICON,
+    CURSORINFO, CreateIconIndirect, CreateWindowExW, DestroyIcon, DestroyWindow, GetClipCursor,
+    GetCursorInfo, HICON, ICON_BIG, ICON_SMALL, ICONINFO, MONITORINFOF_PRIMARY, SM_CXICON,
+    SM_CXSMICON, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETICON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetCursorPos,
     GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP,
     IsIconic, IsWindow, IsWindowVisible, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos,
-    SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS,
-    WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
-    WS_THICKFRAME, WS_VISIBLE,
+    SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetCursorPos, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, WINDOW_EX_STYLE,
+    WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{BOOL, PWSTR};
 
-use super::{Action, Native, NativeWindow, Rect, look};
+use super::{Action, Desktops, Native, NativeWindow, Rect, look};
 use crate::xsettings::Look;
 
 /// Popups (override-redirect windows) are clicked without being activated.
@@ -125,30 +130,25 @@ fn bounds(window: HWND) -> Option<(RECT, RECT)> {
     Some((full, visible))
 }
 
-/// The taskbar's rules: visible, unowned, not a tool window, not cloaked.
-fn is_app_window(window: HWND) -> bool {
-    unsafe {
+/// The taskbar's rules: visible, unowned, not a tool window; and where the
+/// compositor has a window that passes them.
+fn app_window(window: HWND) -> Option<Place> {
+    let listed = unsafe {
         if !IsWindowVisible(window).as_bool() || GetAncestor(window, GA_ROOT) != window {
-            return false;
+            return None;
         }
         let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32);
         let app_window = ex.contains(WS_EX_APPWINDOW);
         if (ex.contains(WS_EX_TOOLWINDOW) || ex.contains(WS_EX_NOACTIVATE)) && !app_window {
-            return false;
+            return None;
         }
         let owner = GetWindow(window, GW_OWNER).unwrap_or_default();
         if !owner.is_invalid() && !app_window {
-            return false;
+            return None;
         }
-        let mut cloaked = 0u32;
-        let _ = DwmGetWindowAttribute(
-            window,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut u32 as *mut c_void,
-            size_of::<u32>() as u32,
-        );
-        cloaked == 0 && GetWindowTextLengthW(window) > 0
-    }
+        GetWindowTextLengthW(window) > 0
+    };
+    listed.then(|| desktops::place(id_of(window)))
 }
 
 fn title(window: HWND) -> String {
@@ -183,6 +183,35 @@ fn app_name(pid: u32) -> String {
         .or_else(|| file.strip_suffix(".EXE"))
         .unwrap_or(file)
         .to_string()
+}
+
+/// The windows minimized to show the desktop, bottom to top.
+static PUT_AWAY: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// Minimized windows of other desktops that are to be shown again. Windows
+/// takes the user to the desktop of a window that is restored, activated or
+/// not: these wait until the user goes there.
+static LATER: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// Shows those that waited for the desktop shown now.
+fn show_waiting() {
+    let mut later = LATER.lock().unwrap_or_else(|e| e.into_inner());
+    if later.is_empty() {
+        return;
+    }
+    let now = desktops::read();
+    later.retain(|&id| {
+        let window = hwnd(id);
+        if !unsafe { IsWindow(Some(window)) }.as_bool() {
+            return false;
+        }
+        // None: put on every desktop meanwhile.
+        let here = now.of_window(id).is_none_or(|d| d == now.current);
+        if here && unsafe { IsIconic(window) }.as_bool() {
+            let _ = unsafe { ShowWindowAsync(window, SW_SHOWNOACTIVATE) };
+        }
+        !here
+    });
 }
 
 /// Of each window last seen on the screen: its place to be restored to,
@@ -253,11 +282,22 @@ fn describe(window: HWND) -> Option<NativeWindow> {
 }
 
 unsafe extern "system" fn collect(window: HWND, list: LPARAM) -> BOOL {
-    let list = unsafe { &mut *(list.0 as *mut Vec<HWND>) };
-    if is_app_window(window) {
-        list.push(window);
+    let list = unsafe { &mut *(list.0 as *mut Vec<(HWND, Place)>) };
+    if let Some(place) = app_window(window) {
+        list.push((window, place));
     }
     BOOL(1)
+}
+
+/// The app windows there.
+fn windows_at(place: Place) -> Vec<NativeWindow> {
+    let mut list: Vec<(HWND, Place)> = Vec::new();
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut list as *mut _ as isize)) };
+    // EnumWindows goes top to bottom; X stacks bottom to top.
+    (list.into_iter().rev())
+        .filter(|&(_, at)| at == place)
+        .filter_map(|(window, _)| describe(window))
+        .collect()
 }
 
 /// A 32-bit top-down DIB selected into a memory DC; freed on drop.
@@ -343,6 +383,57 @@ impl Drop for Canvas {
     }
 }
 
+/// What a minimized window showed last, `w` x `h`. It draws nothing itself
+/// then, but the compositor keeps its picture for taskbars: that is put into
+/// a window of ours nobody sees, which can be read.
+fn capture_minimized(source: HWND, w: u32, h: u32) -> Option<Canvas> {
+    let canvas = Canvas::new(w, h)?;
+    unsafe {
+        let host = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            windows::core::w!("STATIC"),
+            None,
+            WS_POPUP,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            None,
+            None,
+            None,
+            None,
+        )
+        .ok()?;
+        let picture = || -> windows::core::Result<bool> {
+            // Before it is shown.
+            let cloak = BOOL(1);
+            let size = size_of::<BOOL>() as u32;
+            DwmSetWindowAttribute(host, DWMWA_CLOAK, (&raw const cloak).cast(), size)?;
+            let _ = ShowWindow(host, SW_SHOWNOACTIVATE);
+            let thumbnail = DwmRegisterThumbnail(host, source)?;
+            let all = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
+                rcDestination: RECT {
+                    left: 0,
+                    top: 0,
+                    right: w as i32,
+                    bottom: h as i32,
+                },
+                opacity: 255,
+                fVisible: true.into(),
+                ..Default::default()
+            };
+            let printed = DwmUpdateThumbnailProperties(thumbnail, &all).map(|_| {
+                PrintWindow(host, canvas.dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
+            });
+            let _ = DwmUnregisterThumbnail(thumbnail);
+            printed
+        }();
+        let _ = DestroyWindow(host);
+        picture.ok()?.then_some(canvas)
+    }
+}
+
 /// An icon from ARGB pixels (alpha as given).
 fn make_icon(w: u32, h: u32, argb: &[u32]) -> Option<HICON> {
     let canvas = Canvas::new(w, h)?;
@@ -412,19 +503,133 @@ impl Native for Win32Windows {
         }
     }
 
+    fn monitors(&self) -> Vec<Rect> {
+        unsafe extern "system" fn each(
+            monitor: HMONITOR,
+            _: HDC,
+            _: *mut RECT,
+            list: LPARAM,
+        ) -> BOOL {
+            let list = unsafe { &mut *(list.0 as *mut Vec<(bool, Rect)>) };
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+                let primary = info.dwFlags & MONITORINFOF_PRIMARY != 0;
+                list.push((primary, rect_of(info.rcMonitor)));
+            }
+            BOOL(1)
+        }
+        let mut list: Vec<(bool, Rect)> = Vec::new();
+        let _ =
+            unsafe { EnumDisplayMonitors(None, None, Some(each), LPARAM(&raw mut list as isize)) };
+        list.sort_by_key(|(primary, _)| !primary);
+        if list.is_empty() {
+            return vec![self.screen()];
+        }
+        list.into_iter().map(|(_, rect)| rect).collect()
+    }
+
+    fn desktops(&self) -> Option<Desktops> {
+        let all = desktops::read();
+        Some(Desktops {
+            current: all.current as u32,
+            names: all.names,
+        })
+    }
+
+    fn desktop_of(&self, id: u64) -> Option<u32> {
+        desktops::read().of_window(id).map(|n| n as u32)
+    }
+
+    fn switch_desktop(&self, index: u32) {
+        desktops::switch_to(index as usize);
+    }
+
+    fn set_desktop_count(&self, count: u32) {
+        desktops::set_count(count as usize);
+    }
+
+    fn removes_any_desktop(&self) -> bool {
+        true
+    }
+
+    fn remove_desktop(&self, index: u32) {
+        desktops::remove_desktop(index as usize);
+    }
+
+    fn watch_desktops(&self, changed: Box<dyn Fn() + Send + Sync>) {
+        desktops::watch(move || {
+            show_waiting();
+            changed();
+            true
+        });
+    }
+
+    fn showing_desktop(&self) -> Option<bool> {
+        let put_away = PUT_AWAY.lock().unwrap_or_else(|e| e.into_inner());
+        let windows = self.windows();
+        Some(
+            windows.iter().all(|w| w.minimized) && windows.iter().any(|w| put_away.contains(&w.id)),
+        )
+    }
+
+    /// Windows' own way (Win+D) is Explorer's, and there may be none.
+    fn show_desktop(&self, show: bool) {
+        let mut put_away = PUT_AWAY.lock().unwrap_or_else(|e| e.into_inner());
+        let windows = self.windows();
+        if show {
+            let shown: Vec<u64> = (windows.iter().filter(|w| !w.minimized))
+                .map(|w| w.id)
+                .collect();
+            if shown.is_empty() {
+                return;
+            }
+            // Those of other desktops stay to be brought back there.
+            put_away.retain(|&id| desktops::place(id) == Place::Elsewhere);
+            // The top one last: each that goes activates the next.
+            for &id in &shown {
+                paw_win32::set_minimized(id, true);
+            }
+            put_away.extend(shown);
+        } else {
+            let here = |id: &u64| windows.iter().any(|w| w.id == *id);
+            let back: Vec<u64> = put_away.extract_if(.., |id| here(id)).collect();
+            for &id in &back {
+                paw_win32::set_minimized(id, false);
+            }
+            if let Some(&top) = back.last() {
+                paw_win32::present_window(top);
+            }
+        }
+    }
+
     fn windows(&self) -> Vec<NativeWindow> {
-        let mut list: Vec<HWND> = Vec::new();
-        let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut list as *mut _ as isize)) };
-        // EnumWindows goes top to bottom; X stacks bottom to top.
-        list.into_iter().rev().filter_map(describe).collect()
+        windows_at(Place::Here)
+    }
+
+    fn elsewhere(&self) -> Vec<NativeWindow> {
+        windows_at(Place::Elsewhere)
+    }
+
+    fn backdrops(&self) -> Vec<u64> {
+        shell_role::windows_in(ShellRole::Desktop)
+    }
+
+    fn docks(&self) -> Vec<u64> {
+        shell_role::windows_in(ShellRole::Dock)
+    }
+
+    fn put_under_docks(&self, handle: u64) {
+        shell_role::put_under_docks(handle);
     }
 
     fn window(&self, id: u64) -> Option<NativeWindow> {
         let window = hwnd(id);
-        if !unsafe { IsWindow(Some(window)) }.as_bool() || !is_app_window(window) {
-            return None;
-        }
-        describe(window)
+        let listed = app_window(window).is_some_and(|place| place != Place::Hidden);
+        (listed || self.backdrops().contains(&id) || self.docks().contains(&id))
+            .then(|| describe(window))?
     }
 
     fn focused(&self) -> Option<u64> {
@@ -486,6 +691,10 @@ impl Native for Win32Windows {
             }
             Some(id) => {
                 let window = hwnd(id);
+                if unsafe { IsIconic(window) }.as_bool() {
+                    let shown = describe(window)?.rect;
+                    return Some(capture_minimized(window, shown.w, shown.h)?.crop(rect));
+                }
                 let (full, visible) = bounds(window)?;
                 let full_rect = rect_of(full);
                 let canvas = Canvas::new(full_rect.w, full_rect.h)?;
@@ -821,8 +1030,19 @@ impl Native for Win32Windows {
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                     );
                 }
+                Action::Show if desktops::place(id) == Place::Elsewhere => {
+                    let mut later = LATER.lock().unwrap_or_else(|e| e.into_inner());
+                    if IsIconic(window).as_bool() && !later.contains(&id) {
+                        later.push(id);
+                    }
+                }
                 Action::Show => paw_win32::set_minimized(id, false),
-                Action::Minimize => paw_win32::set_minimized(id, true),
+                Action::Minimize => {
+                    let mut later = LATER.lock().unwrap_or_else(|e| e.into_inner());
+                    later.retain(|&w| w != id);
+                    drop(later);
+                    paw_win32::set_minimized(id, true)
+                }
                 Action::Focus => {
                     paw_win32::present_window(id);
                 }

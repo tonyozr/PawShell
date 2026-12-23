@@ -24,8 +24,8 @@ pub mod ui;
 pub use paw_x11::xsettings;
 
 pub use server::{
-    CursorShape, DockApp, HostEvent, Layer, ModState, Pointer, ShapeRect, TopLevel, TrayApp,
-    WidgetHints,
+    CursorShape, DockApp, HostAction, HostEvent, Layer, ModState, Pointer, ShapeRect, TopLevel,
+    TrayApp, WidgetHints,
 };
 
 use std::io;
@@ -135,6 +135,12 @@ impl Server {
         self.shared.set_appearance(appearance)
     }
 
+    /// Which of its own places the host opens when a client asks
+    /// (`HostEvent::Action`): clients are told of these.
+    pub fn set_actions(&self, actions: &[HostAction]) {
+        server::desktops::set_actions(&self.shared, actions)
+    }
+
     /// The mapped desktop windows (`HostEvent::Desktop`), bottom to top.
     pub fn desktop_windows(&self) -> Vec<u32> {
         self.shared.desktop_windows()
@@ -175,6 +181,11 @@ pub fn start(native: Arc<dyn Native>) -> anyhow::Result<Server> {
         let shared = shared.clone();
         let watched = shared.clone();
         watched.native_watch(Box::new(move || shared.refresh_look()));
+    }
+    {
+        let shared = shared.clone();
+        let watched = shared.clone();
+        watched.watch_desktops(Box::new(move || server::desktops::changed(&shared)));
     }
     {
         // The pointer over everything, for clients following it (xeyes).

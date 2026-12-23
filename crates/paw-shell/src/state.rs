@@ -877,7 +877,7 @@ impl ShellState {
         self.windows.get(&id)
     }
 
-    /// Windows of every app but the active one.
+    /// Windows of every app but the active one, on this desktop.
     pub fn other_apps_windows(&self) -> Vec<WindowId> {
         let active = self.active_window().map(|w| w.app.clone());
         self.order
@@ -885,22 +885,27 @@ impl ShellState {
             .filter(|id| {
                 self.windows
                     .get(id)
-                    .is_some_and(|w| Some(&w.app) != active.as_ref())
+                    .is_some_and(|w| !w.elsewhere && Some(&w.app) != active.as_ref())
             })
             .copied()
             .collect()
     }
 
-    /// Every minimized window.
-    /// Whether any app window is on the screen (not minimized).
+    /// Whether any app window is on the screen (not minimized, nor on
+    /// another desktop).
     pub fn windows_shown(&self) -> bool {
-        self.windows.values().any(|w| !w.minimized)
+        self.windows.values().any(|w| !w.minimized && !w.elsewhere)
     }
 
+    /// Every minimized window of this desktop.
     pub fn minimized_windows(&self) -> Vec<WindowId> {
         self.order
             .iter()
-            .filter(|id| self.windows.get(id).is_some_and(|w| w.minimized))
+            .filter(|id| {
+                self.windows
+                    .get(id)
+                    .is_some_and(|w| w.minimized && !w.elsewhere)
+            })
             .copied()
             .collect()
     }
@@ -1093,18 +1098,28 @@ impl ShellState {
             }
             return;
         }
+        // Those on this desktop first: only an app with none here takes the
+        // user to another.
+        let here: Vec<WindowId> = (item.windows.iter().copied())
+            .filter(|id| self.windows.get(id).is_some_and(|w| !w.elsewhere))
+            .collect();
+        let windows = if here.is_empty() {
+            &item.windows
+        } else {
+            &here
+        };
         // Already in front: cycle through the app's windows.
         let target = match self.active {
-            Some(active) if item.windows.contains(&active) && item.windows.len() > 1 => {
-                let pos = item.windows.iter().position(|w| *w == active).unwrap_or(0);
-                item.windows[(pos + 1) % item.windows.len()]
+            Some(active) if windows.contains(&active) && windows.len() > 1 => {
+                let pos = windows.iter().position(|w| *w == active).unwrap_or(0);
+                windows[(pos + 1) % windows.len()]
             }
             _ => self
                 .last_focused
                 .get(&item.app)
                 .copied()
-                .filter(|w| item.windows.contains(w))
-                .unwrap_or(item.windows[0]),
+                .filter(|w| windows.contains(w))
+                .unwrap_or(windows[0]),
         };
         self.activate_window(target);
     }

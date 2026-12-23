@@ -51,8 +51,6 @@ pub struct DesktopView {
     group_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     /// A status item that can go into a group is being dragged.
     dragging_item: bool,
-    /// The clock's place: Notification Center opens under it.
-    clock_bounds: Rc<Cell<Bounds<Pixels>>>,
     _audio_poll: Task<()>,
     _clock: Task<()>,
     _keyboard_poll: Task<()>,
@@ -179,7 +177,6 @@ impl DesktopView {
             control_bounds: Rc::default(),
             group_bounds: Rc::default(),
             dragging_item: false,
-            clock_bounds: Rc::default(),
             _audio_poll: audio_poll,
             _clock: clock,
             _keyboard_poll: keyboard_poll,
@@ -578,6 +575,19 @@ fn shell_menu() -> Vec<MenuItem> {
 const APPS_SHORTCUT: &str = "⊞";
 /// The system's own key for it (Windows: Ctrl+Shift+Esc).
 const TASK_MANAGER_SHORTCUT: &str = "⌃⇧⎋";
+
+thread_local! {
+    /// The menu bar's clock, on the screen.
+    static CLOCK: Cell<Option<Bounds<Pixels>>> = const { Cell::new(None) };
+}
+
+/// Notification Center, under the clock.
+pub fn toggle_center(cx: &mut App) {
+    menu::close_all(cx);
+    if let Some(anchor) = CLOCK.get() {
+        crate::center::toggle(anchor, cx);
+    }
+}
 
 fn run_shell_command(id: u64, state: &Entity<ShellState>, cx: &mut App) {
     match id {
@@ -1101,8 +1111,9 @@ impl AppMenus {
                 WINDOW_MINIMIZE => backend.minimize(id),
                 WINDOW_ZOOM => backend.zoom(id),
                 WINDOW_FRONT => {
-                    // The others first, the focused one last.
-                    for (other, _) in self.windows.iter().filter(|(w, _)| *w != id) {
+                    // The others of this desktop first, the focused one last.
+                    let here = |w| s.window_info(w).is_some_and(|i| !i.elsewhere);
+                    for (other, _) in self.windows.iter().filter(|(w, _)| *w != id && here(*w)) {
                         backend.activate(*other);
                     }
                     backend.activate(id);
@@ -1671,7 +1682,6 @@ impl Render for DesktopView {
         let clock = {
             let shown = shown.clone();
             let state_entity = self.state.clone();
-            let bounds = self.clock_bounds.clone();
             div()
                 .id("clock")
                 .relative()
@@ -1691,18 +1701,18 @@ impl Render for DesktopView {
                         .when(unseen, |d| d.bg(bar_colors.text)),
                 )
                 .child(
-                    canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
-                        .absolute()
-                        .size_full(),
+                    canvas(
+                        move |b, window, _| {
+                            let origin = window.bounds().origin + b.origin;
+                            CLOCK.set(Some(Bounds { origin, ..b }));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
                 )
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    menu::close_all(cx);
-                    let b = this.clock_bounds.get();
-                    let anchor = Bounds {
-                        origin: window.bounds().origin + b.origin,
-                        size: b.size,
-                    };
-                    crate::center::toggle(anchor, cx);
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                    toggle_center(cx);
                 }))
                 .drag_over::<DraggedStatus>(move |style, _, _, _| {
                     style.border_l_2().border_color(drop_marker)

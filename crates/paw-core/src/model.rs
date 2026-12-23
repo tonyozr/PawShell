@@ -49,6 +49,8 @@ pub struct WindowInfo {
     pub app_name: String,
     pub title: String,
     pub minimized: bool,
+    /// On a virtual desktop that is not shown now.
+    pub elsewhere: bool,
     /// Executable that owns the window, when the backend knows it.
     pub exe_path: Option<PathBuf>,
 }

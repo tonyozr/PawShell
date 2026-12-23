@@ -88,7 +88,7 @@ fi
 if [ "$action" = install ] && [ -z "$prebuilt" ]; then
     # As the user: target/ stays theirs.
     cargo build --release -p paw-shell -p paw-widgets -p paw-theme \
-        -p paw-desktopfiles -p paw-xstage
+        -p paw-corners -p paw-desktopfiles -p paw-xstage
 fi
 
 # The folders written to, and whether any is not the user's to write.
@@ -184,7 +184,7 @@ case "$action" in
     uninstall)
         gone "$PREFIX/bin/pawshell" "$PREFIX/bin/pawshell-session" \
             "$PREFIX/bin/paw-widgets" "$PREFIX/bin/paw-theme" "$PREFIX/bin/paw-desktopfiles" \
-            "$PREFIX/bin/xstage" "$share" \
+            "$PREFIX/bin/paw-corners" "$PREFIX/bin/xstage" "$share" \
             "$PREFIX/share/xdg-desktop-portal/pawshell-portals.conf" \
             "$SESSIONS/pawshell.desktop"
         [ -n "$units" ] && gone "$units/pawshell-session.target"
@@ -199,6 +199,8 @@ put 755 target/release/paw-widgets "$PREFIX/bin/paw-widgets"
 # Demo tray app for Control Center (light/dark appearance).
 put 755 target/release/paw-theme "$PREFIX/bin/paw-theme"
 put 755 target/release/paw-desktopfiles "$PREFIX/bin/paw-desktopfiles"
+# Hot corners, a tile in Control Center.
+put 755 target/release/paw-corners "$PREFIX/bin/paw-corners"
 # The stage manager, a tile in Control Center.
 put 755 target/release/xstage "$PREFIX/bin/xstage"
 put 755 packaging/pawshell-session "$PREFIX/bin/pawshell-session"

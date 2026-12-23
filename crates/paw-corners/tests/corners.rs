@@ -1,0 +1,354 @@
+//! The program itself against PawShell's X server, with a made-up
+//! platform: its tile, its corners, its windows.
+
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use paw_xserver::draw::Op;
+use paw_xserver::native::{Action, Desktops, Native, NativeWindow, Rect};
+use paw_xserver::{HostEvent, Pointer, Server};
+
+struct Platform {
+    pointer: Mutex<(i32, i32)>,
+    current: Mutex<u32>,
+    desktops: Mutex<Vec<String>>,
+    bare: Mutex<bool>,
+    acted: Mutex<Vec<(u64, String)>>,
+}
+
+impl Default for Platform {
+    fn default() -> Self {
+        Platform {
+            pointer: Mutex::default(),
+            current: Mutex::default(),
+            desktops: Mutex::new(vec!["Desktop 1".into(), "Desktop 2".into()]),
+            bare: Mutex::default(),
+            acted: Mutex::default(),
+        }
+    }
+}
+
+impl Native for Platform {
+    fn screen(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            w: 1000,
+            h: 600,
+        }
+    }
+    fn windows(&self) -> Vec<NativeWindow> {
+        let window = |id: u64, app: &str| NativeWindow {
+            id,
+            title: format!("Окно {id}"),
+            app: app.into(),
+            pid: 7,
+            rect: Rect {
+                x: 100 * id as i32,
+                y: 50,
+                w: 300,
+                h: 200,
+            },
+            // Shown in the overview all the same.
+            minimized: id == 2,
+            takes_focus: true,
+            own: false,
+        };
+        vec![window(1, "editor"), window(2, "mail")]
+    }
+    /// The desktop itself, and a dock.
+    fn backdrops(&self) -> Vec<u64> {
+        vec![8]
+    }
+    fn docks(&self) -> Vec<u64> {
+        vec![9]
+    }
+    fn window(&self, id: u64) -> Option<NativeWindow> {
+        let (y, w, h) = match id {
+            8 => (0, 1000, 600),
+            9 => (540, 1000, 60),
+            _ => return self.windows().into_iter().find(|w| w.id == id),
+        };
+        let mut window = self.windows().remove(0);
+        window.id = id;
+        window.rect = Rect { x: 0, y, w, h };
+        Some(window)
+    }
+    fn desktop_of(&self, _: u64) -> Option<u32> {
+        Some(1)
+    }
+    fn desktops(&self) -> Option<Desktops> {
+        Some(Desktops {
+            current: *self.current.lock().unwrap(),
+            names: self.desktops.lock().unwrap().clone(),
+        })
+    }
+    fn set_desktop_count(&self, count: u32) {
+        let mut all = self.desktops.lock().unwrap();
+        while all.len() < count as usize {
+            let name = format!("Desktop {}", all.len() + 1);
+            all.push(name);
+        }
+    }
+    fn removes_any_desktop(&self) -> bool {
+        true
+    }
+    fn remove_desktop(&self, index: u32) {
+        self.desktops.lock().unwrap().remove(index as usize);
+        let mut current = self.current.lock().unwrap();
+        if *current > index {
+            *current -= 1;
+        }
+    }
+    fn switch_desktop(&self, index: u32) {
+        *self.current.lock().unwrap() = index;
+    }
+    fn showing_desktop(&self) -> Option<bool> {
+        Some(*self.bare.lock().unwrap())
+    }
+    fn show_desktop(&self, show: bool) {
+        *self.bare.lock().unwrap() = show;
+    }
+    fn focused(&self) -> Option<u64> {
+        Some(2)
+    }
+    fn pointer(&self) -> (i32, i32) {
+        *self.pointer.lock().unwrap()
+    }
+    fn capture(&self, _: Option<u64>, r: Rect) -> Option<Vec<u8>> {
+        Some(vec![0x80; r.w as usize * r.h as usize * 4])
+    }
+    fn act(&self, id: u64, action: Action) {
+        self.acted.lock().unwrap().push((id, format!("{action:?}")));
+    }
+}
+
+struct Program(Child);
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end {
+        if let Some(found) = f() {
+            return found;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("not in time: {what}");
+}
+
+fn click(server: &Server, window: u32, button: u8, x: i32, y: i32) {
+    for what in [
+        Pointer::Move,
+        Pointer::Press(button),
+        Pointer::Release(button),
+    ] {
+        server.pointer(window, what, x, y, 0);
+    }
+}
+
+/// The texts a window shows, and how many pictures.
+fn shown(server: &Server, window: u32) -> (String, usize) {
+    fn look(op: &Op, found: &mut (String, usize)) {
+        match op {
+            Op::Text { text, .. } => {
+                found.0.push_str(text);
+                found.0.push('\n');
+            }
+            Op::Image { .. } | Op::Picture { .. } => found.1 += 1,
+            Op::Clipped { ops, .. } => ops.iter().for_each(|op| look(op, found)),
+            Op::Copy { ops, .. } => ops.iter().for_each(|op| look(op, found)),
+            _ => {}
+        }
+    }
+    let mut found = Default::default();
+    for layer in server.scene(window) {
+        layer.ops.iter().for_each(|op| look(op, &mut found));
+    }
+    found
+}
+
+fn config(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("paw-corners-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn the_tile_turns_corners_on_and_they_act() {
+    let platform = Arc::new(Platform::default());
+    let move_to = |x, y| *platform.pointer.lock().unwrap() = (x, y);
+    move_to(500, 300);
+    let server = paw_xserver::start(platform.clone()).expect("server");
+    let events = server.host_events();
+    let mapped = |title: &str| {
+        until(title, || match events.try_recv() {
+            Ok(HostEvent::Mapped(id)) => {
+                let top = server.toplevel(id)?;
+                (top.title == title).then_some((id, top))
+            }
+            _ => None,
+        })
+    };
+    let dir = config("acts");
+    let file = dir.join("hot-corners.toml");
+    std::fs::write(&file, "bottom-right = \"next-desktop\"\n").unwrap();
+    let start = || {
+        Command::new(env!("CARGO_BIN_EXE_paw-corners"))
+            .env("DISPLAY", &server.env)
+            .env("XAUTHORITY", &server.xauthority)
+            .env("PAWSHELL_CONFIG", dir.join("config.toml"))
+            .spawn()
+            .unwrap()
+    };
+    let _program = Program(start());
+    let icon = until("a tray icon", || match events.try_recv() {
+        Ok(HostEvent::Tray(id)) => Some(id),
+        _ => None,
+    });
+    // The key PawShell knows its tile by.
+    let app = until("a named icon", || {
+        server.tray_app(icon).filter(|a| !a.class.is_empty())
+    });
+    assert_eq!(
+        format!("tray:xembed:{}#{}", app.class, app.instance),
+        paw_core::tray::HOT_CORNERS.key
+    );
+    assert_eq!(app.tooltip, "Disabled");
+    assert_eq!(app.command.len(), 1);
+
+    // Another one leaves at once.
+    assert!(start().wait().unwrap().success());
+
+    // Off: corners do nothing.
+    move_to(999, 599);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(*platform.current.lock().unwrap(), 0);
+
+    // On, with the pointer in the corner already: not before it has been
+    // away.
+    click(&server, icon, 1, 16, 16);
+    until("enabled", || {
+        (server.tray_app(icon)?.tooltip == "Enabled").then_some(())
+    });
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("enabled = true")
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(*platform.current.lock().unwrap(), 0);
+    move_to(500, 300);
+    std::thread::sleep(Duration::from_millis(200));
+    move_to(999, 599);
+    until("the next desktop", || {
+        (*platform.current.lock().unwrap() == 1).then_some(())
+    });
+
+    // The overview: a window is chosen in it.
+    move_to(500, 300);
+    std::thread::sleep(Duration::from_millis(200));
+    move_to(0, 599);
+    let (view, top) = mapped("Hot Corners overview");
+    assert_eq!((top.width, top.height), (1000, 600));
+    let drawn = until("the windows' titles", || {
+        let (text, pictures) = shown(&server, view);
+        (text.contains("Окно 1") && text.contains("Desktop 2")).then_some((text, pictures))
+    });
+    assert!(drawn.0.contains("Окно 2"));
+    // The desktop and its windows, and again in the panel, where the other
+    // desktop has no windows.
+    assert_eq!(drawn.1, 3 + 3 + 1);
+    move_to(300, 320);
+    click(&server, view, 1, 300, 320);
+    until("the window chosen", || {
+        let acted = platform.acted.lock().unwrap();
+        acted.contains(&(1, "Focus".to_string())).then_some(())
+    });
+    until("the overview gone", || {
+        server.toplevel(view).is_none().then_some(())
+    });
+
+    // Again: now a desktop, in the panel.
+    move_to(500, 300);
+    std::thread::sleep(Duration::from_millis(200));
+    move_to(0, 599);
+    let (view, _) = mapped("Hot Corners overview");
+    until("the panel", || {
+        shown(&server, view).0.contains("Desktop 1").then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    // One more, by the plus after the last.
+    let press = |x, y| {
+        move_to(x, y);
+        std::thread::sleep(Duration::from_millis(100));
+        click(&server, view, 1, x, y);
+    };
+    press(636, 50);
+    until("a third desktop", || {
+        shown(&server, view).0.contains("Desktop 3").then_some(())
+    });
+    assert_eq!(*platform.current.lock().unwrap(), 1);
+    std::thread::sleep(Duration::from_millis(800));
+    // The first away, by its cross: the one shown stays.
+    press(369, 29);
+    until("the first desktop gone", || {
+        (!shown(&server, view).0.contains("Desktop 1")).then_some(())
+    });
+    assert_eq!(
+        *platform.desktops.lock().unwrap(),
+        ["Desktop 2", "Desktop 3"]
+    );
+    assert_eq!(*platform.current.lock().unwrap(), 0);
+    std::thread::sleep(Duration::from_millis(800));
+    // And to the other one.
+    press(530, 60);
+    until("the other desktop", || {
+        (*platform.current.lock().unwrap() == 1).then_some(())
+    });
+    until("the overview gone again", || {
+        server.toplevel(view).is_none().then_some(())
+    });
+
+    // Its menu, and the settings from it.
+    click(&server, icon, 3, 16, 16);
+    let (menu, _) = mapped("Hot Corners menu");
+    click(&server, menu, 1, 60, 15);
+    let (panel, top) = mapped("Hot Corners");
+    assert!(!top.override_redirect);
+    until("the settings drawn", || {
+        (shown(&server, panel).0)
+            .contains("Next Desktop")
+            .then_some(())
+    });
+    // The upper left corner: its menu has only what can be done here (no
+    // Lock Screen: nobody offers it).
+    click(&server, panel, 1, 60, 85);
+    let (menu, _) = mapped("Hot Corners menu");
+    let text = until("the actions", || {
+        let (text, _) = shown(&server, menu);
+        text.contains("Show Desktop").then_some(text)
+    });
+    assert!(!text.contains("Lock Screen"));
+    // The third: Show Desktop.
+    click(&server, menu, 1, 60, 5 + 2 * 26 + 10);
+    until("the choice kept", || {
+        std::fs::read_to_string(&file)
+            .unwrap_or_default()
+            .contains("top-left = \"desktop\"")
+            .then_some(())
+    });
+    move_to(0, 0);
+    until("the desktop shown", || {
+        platform.bare.lock().unwrap().then_some(())
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}

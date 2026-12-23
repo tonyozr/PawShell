@@ -1,0 +1,210 @@
+//! Virtual desktops, the bare desktop and the host's own places, as X
+//! clients know them: EWMH's root properties, and the messages a pager
+//! sends the root. The platform has the desktops; the server only tells
+//! and asks. Where a client manages windows here (SubstructureRedirect),
+//! the messages are its to answer.
+
+use super::{
+    ATOM_ATOM, ATOM_CARDINAL, ATOM_WINDOW, Outbox, Property, ROOT, Shared, State, Target, lock,
+    property_notify, target,
+};
+use crate::native::Action;
+
+/// A place of the host's that is not a window: X clients ask for it with a
+/// `_PAW_ACTION` message to the root (its first word one of the atoms
+/// `_PAW_ACTIONS` on the root lists).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostAction {
+    /// The list of all apps.
+    Apps,
+    /// Notification Center.
+    Notifications,
+    /// Lock the screen.
+    Lock,
+}
+
+impl HostAction {
+    pub const ALL: [HostAction; 3] = [Self::Apps, Self::Notifications, Self::Lock];
+
+    pub fn atom(self) -> &'static str {
+        match self {
+            Self::Apps => "_PAW_ACTION_APPS",
+            Self::Notifications => "_PAW_ACTION_NOTIFICATIONS",
+            Self::Lock => "_PAW_ACTION_LOCK",
+        }
+    }
+}
+
+const NUMBER: &str = "_NET_NUMBER_OF_DESKTOPS";
+const CURRENT: &str = "_NET_CURRENT_DESKTOP";
+const NAMES: &str = "_NET_DESKTOP_NAMES";
+const SHOWING: &str = "_NET_SHOWING_DESKTOP";
+/// A message to the root: removes the desktop its first word tells. By
+/// EWMH there can only be fewer, which takes the last ones.
+const REMOVE: &str = "_PAW_REMOVE_DESKTOP";
+/// Windows of the other desktops: `_NET_CLIENT_LIST` has those here only.
+const ELSEWHERE: &str = "_PAW_CLIENT_LIST_ELSEWHERE";
+/// The desktop itself, a window for each monitor, and the docks: in no
+/// list of windows, but they can be read as those can.
+const BACKDROPS: &str = "_PAW_DESKTOP_WINDOWS";
+const DOCKS: &str = "_PAW_DOCK_WINDOWS";
+
+/// Those of the properties here the root has: a platform may not tell.
+pub(super) fn root_atoms(shared: &Shared) -> Vec<&'static str> {
+    let mut names = Vec::new();
+    if shared.native.desktops().is_some() {
+        names.extend([NUMBER, CURRENT, NAMES]);
+    }
+    if shared.native.showing_desktop().is_some() {
+        names.push(SHOWING);
+    }
+    names
+}
+
+/// Messages the root takes that go with no property of it.
+pub(super) fn root_messages(shared: &Shared) -> Option<&'static str> {
+    let native = &shared.native;
+    (native.desktops().is_some() && native.removes_any_desktop()).then_some(REMOVE)
+}
+
+fn cardinal(value: u32) -> Property {
+    (ATOM_CARDINAL, 32, value.to_le_bytes().to_vec())
+}
+
+fn list(windows: impl Iterator<Item = u32>) -> Property {
+    (
+        ATOM_WINDOW,
+        32,
+        windows.flat_map(u32::to_le_bytes).collect(),
+    )
+}
+
+pub(super) fn root_property(shared: &Shared, name: &str) -> Option<Property> {
+    match name {
+        NUMBER => Some(cardinal(shared.native.desktops()?.names.len() as u32)),
+        CURRENT => Some(cardinal(shared.native.desktops()?.current)),
+        NAMES => {
+            let mut text = Vec::new();
+            for name in shared.native.desktops()?.names {
+                text.extend(name.bytes());
+                text.push(0);
+            }
+            let utf8 = shared.state().atoms.intern("UTF8_STRING");
+            Some((utf8, 8, text))
+        }
+        SHOWING => Some(cardinal(shared.native.showing_desktop()?.into())),
+        ELSEWHERE => {
+            let windows = shared.native.elsewhere();
+            let mut state = shared.state();
+            Some(list(windows.iter().filter_map(|w| state.listed_id(w))))
+        }
+        BACKDROPS | DOCKS => {
+            let windows = match name {
+                BACKDROPS => shared.native.backdrops(),
+                _ => shared.native.docks(),
+            };
+            let mut state = shared.state();
+            Some(list(windows.into_iter().map(|id| state.x_id(id))))
+        }
+        _ => None,
+    }
+}
+
+/// `_NET_WM_DESKTOP` of a platform's window, where there are desktops.
+pub(super) fn window_property(shared: &Shared, id: u64) -> Option<Property> {
+    shared.native.desktops()?;
+    Some(cardinal(shared.native.desktop_of(id).unwrap_or(u32::MAX)))
+}
+
+/// Tells who watches the root: other windows are listed now too.
+pub(crate) fn changed(shared: &Shared) {
+    let mut out = Outbox::new();
+    {
+        let mut state = shared.state();
+        let names = [
+            NUMBER,
+            NAMES,
+            CURRENT,
+            "_NET_CLIENT_LIST",
+            "_NET_CLIENT_LIST_STACKING",
+        ];
+        for name in names {
+            notify(shared, &mut state, name, &mut out);
+        }
+    }
+    shared.send(out);
+}
+
+fn notify(shared: &Shared, state: &mut State, name: &str, out: &mut Outbox) {
+    let atom = state.atoms.intern(name);
+    property_notify(state, ROOT, atom, 0, shared.time(), out);
+}
+
+/// Which of its places the host opens for clients.
+pub(crate) fn set_actions(shared: &Shared, actions: &[HostAction]) {
+    let mut out = Outbox::new();
+    {
+        let mut state = shared.state();
+        let atoms: Vec<u8> = (actions.iter())
+            .flat_map(|a| state.atoms.intern(a.atom()).to_le_bytes())
+            .collect();
+        let list = state.atoms.intern("_PAW_ACTIONS");
+        state
+            .properties
+            .insert((ROOT, list), (ATOM_ATOM, 32, atoms));
+        notify(shared, &mut state, "_PAW_ACTIONS", &mut out);
+    }
+    shared.send(out);
+}
+
+/// A client's message to the root: done here if it is one of a pager's.
+pub(super) fn message(shared: &Shared, event: &[u8; 32], out: &mut Outbox) {
+    const CLIENT_MESSAGE: u8 = 33;
+    const SUBSTRUCTURE_REDIRECT: u32 = 1 << 20;
+    if event[0] & 0x7f != CLIENT_MESSAGE {
+        return;
+    }
+    let word = |at: usize| u32::from_le_bytes(event[at..at + 4].try_into().expect("4 bytes"));
+    let (window, first) = (word(4), word(12));
+    let name = {
+        let state = shared.state();
+        let managed = (state.root_masks.values()).any(|m| m & SUBSTRUCTURE_REDIRECT != 0);
+        match state.atoms.name(word(8)) {
+            // The host's, whoever manages windows.
+            Some(name) if !managed || name == "_PAW_ACTION" => name.to_string(),
+            _ => return,
+        }
+    };
+    match name.as_str() {
+        CURRENT => shared.native.switch_desktop(first),
+        // None at all is nothing a desktop can be.
+        NUMBER if first > 0 => shared.native.set_desktop_count(first),
+        REMOVE => shared.native.remove_desktop(first),
+        SHOWING => {
+            shared.native.show_desktop(first != 0);
+            notify(shared, &mut shared.state(), SHOWING, out);
+        }
+        "_NET_ACTIVE_WINDOW" => {
+            let handle = match target(shared, window) {
+                Some(Target::Native(w)) => Some(w.id),
+                Some(Target::Client(id)) => shared.state().handles.get(&id).copied(),
+                _ => None,
+            };
+            if let Some(handle) = handle {
+                shared.native.act(handle, Action::Focus);
+            }
+        }
+        "_PAW_ACTION" => {
+            let state = shared.state();
+            let asked = state.atoms.name(first);
+            let action = HostAction::ALL
+                .into_iter()
+                .find(|a| Some(a.atom()) == asked);
+            drop(state);
+            if let (Some(action), Some(host)) = (action, &*lock(&shared.host)) {
+                let _ = host.try_send(super::HostEvent::Action(action));
+            }
+        }
+        _ => {}
+    }
+}

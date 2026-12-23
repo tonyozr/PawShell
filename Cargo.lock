@@ -3972,6 +3972,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "paw-corners"
+version = "0.2.4"
+dependencies = [
+ "anyhow",
+ "embed-resource",
+ "paw-core",
+ "paw-x11",
+ "paw-xserver",
+ "serde",
+ "toml 0.9.12+spec-1.1.0",
+ "x11rb",
+]
+
+[[package]]
 name = "paw-desktopfiles"
 version = "0.2.4"
 dependencies = [
@@ -6788,7 +6802,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 [[package]]
 name = "xstage"
 version = "0.1.0"
-source = "git+https://github.com/tonyozr/XStage?rev=be0f70ab8499ae59eb48cf92a85854b813987f5a#be0f70ab8499ae59eb48cf92a85854b813987f5a"
+source = "git+https://github.com/tonyozr/XStage?rev=6b09ff54704454d6b0bfce98e11ee69012ab5167#6b09ff54704454d6b0bfce98e11ee69012ab5167"
 dependencies = [
  "ctrlc",
  "windows-sys 0.61.2",

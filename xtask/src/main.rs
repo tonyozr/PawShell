@@ -104,11 +104,12 @@ fn install_dir() -> anyhow::Result<PathBuf> {
 
 /// The programs installed, with their debug symbols (crash backtraces).
 #[cfg(windows)]
-const PROGRAMS: [&str; 6] = [
+const PROGRAMS: [&str; 7] = [
     "pawshell",
     "pawsession",
     "paw-widgets",
     "paw-theme",
+    "paw-corners",
     "paw-desktopfiles",
     "xstage",
 ];
@@ -130,6 +131,8 @@ fn install(root: &Path, rest: &[String]) -> anyhow::Result<()> {
         "paw-widgets",
         "-p",
         "paw-theme",
+        "-p",
+        "paw-corners",
         "-p",
         "paw-desktopfiles",
         "-p",
@@ -309,6 +312,8 @@ fn dist(root: &Path) -> anyhow::Result<()> {
         "-p",
         "paw-theme",
         "-p",
+        "paw-corners",
+        "-p",
         "paw-desktopfiles",
         "-p",
         "paw-xstage",
@@ -372,6 +377,8 @@ fn dist(root: &Path) -> anyhow::Result<()> {
         "-p",
         "paw-theme",
         "-p",
+        "paw-corners",
+        "-p",
         "paw-desktopfiles",
         "-p",
         "paw-xstage",
@@ -385,6 +392,7 @@ fn dist(root: &Path) -> anyhow::Result<()> {
         "pawshell",
         "paw-widgets",
         "paw-theme",
+        "paw-corners",
         "paw-desktopfiles",
         "xstage",
     ] {
@@ -442,6 +450,8 @@ fn dist(root: &Path) -> anyhow::Result<()> {
         "paw-widgets",
         "-p",
         "paw-theme",
+        "-p",
+        "paw-corners",
         "-p",
         "paw-desktopfiles",
         "-p",

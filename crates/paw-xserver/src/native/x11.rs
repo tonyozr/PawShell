@@ -13,6 +13,7 @@ use std::sync::Arc;
 use x11rb::connection::{Connection, RequestConnection as _};
 use x11rb::protocol::Event;
 use x11rb::protocol::composite::ConnectionExt as _;
+use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigureWindowAux,
     ConnectionExt as _, EventMask, GetPropertyReply, ImageFormat, ImageOrder, MapState, PropMode,
@@ -21,13 +22,14 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::{Action, Native, NativeWindow, Rect};
+use super::{Action, Desktops, Native, NativeWindow, Rect};
 use crate::xsettings::{self, Look};
 
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
         _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST, _NET_CLIENT_LIST_STACKING,
-        _NET_CURRENT_DESKTOP, _NET_MOVERESIZE_WINDOW, _NET_RESTACK_WINDOW,
+        _NET_CURRENT_DESKTOP, _NET_DESKTOP_NAMES, _NET_MOVERESIZE_WINDOW,
+        _NET_NUMBER_OF_DESKTOPS, _NET_SHOWING_DESKTOP, _NET_SUPPORTED, _NET_RESTACK_WINDOW,
         _NET_WM_DESKTOP, _NET_WM_ICON, _NET_WM_ICON_GEOMETRY, _NET_WM_NAME, _NET_WM_PID, _NET_WM_STATE,
         _NET_WM_STATE_HIDDEN, _NET_WM_STATE_SKIP_TASKBAR, _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_DIALOG, _NET_WM_WINDOW_TYPE_DOCK, _NET_WM_WINDOW_TYPE_NORMAL,
@@ -48,6 +50,8 @@ pub(super) struct X11Display {
     atoms: Atoms,
     /// Whether windows' own pixmaps can be read (Composite).
     composite: bool,
+    /// It has RandR 1.5 (monitors).
+    randr: bool,
     /// To connect again (the look is watched on a connection of its own).
     name: Option<String>,
     screen: usize,
@@ -163,11 +167,17 @@ impl X11Display {
             .extension_information(x11rb::protocol::composite::X11_EXTENSION_NAME)?
             .is_some()
             && conn.composite_query_version(0, 4)?.reply().is_ok();
+        let randr = conn
+            .extension_information(x11rb::protocol::randr::X11_EXTENSION_NAME)?
+            .is_some()
+            && (conn.randr_query_version(1, 5)?.reply())
+                .is_ok_and(|v| (v.major_version, v.minor_version) >= (1, 5));
         Ok(Arc::new(Self {
             conn,
             root,
             atoms,
             composite,
+            randr,
             name: name.map(str::to_owned),
             screen,
         }))
@@ -182,9 +192,10 @@ impl X11Display {
     }
 
     /// The application windows among `ids`, as the taskbar has them:
-    /// normal ones and dialogs, titled, on the current desktop. All is
-    /// asked at once: one round trip, however many there are.
-    fn describe(&self, ids: &[Window]) -> Vec<NativeWindow> {
+    /// normal ones and dialogs, titled, on the current desktop (or on
+    /// `any`). All is asked at once: one round trip, however many there
+    /// are.
+    fn describe(&self, ids: &[Window], any: bool) -> Vec<NativeWindow> {
         let a = &self.atoms;
         let desktop = self
             .conn
@@ -253,7 +264,7 @@ impl X11Display {
                 k == a._NET_WM_WINDOW_TYPE_NORMAL || k == a._NET_WM_WINDOW_TYPE_DIALOG
             });
             let here = match (first(&on), desktop) {
-                (Some(on), Some(current)) => on == current || on == u32::MAX,
+                (Some(on), Some(current)) => any || on == current || on == u32::MAX,
                 _ => true,
             };
             let title = [name, old_name]
@@ -424,10 +435,141 @@ impl Native for X11Display {
         if ids.is_empty() {
             ids = self.root_words(self.atoms._NET_CLIENT_LIST);
         }
-        self.describe(&ids)
+        self.describe(&ids, false)
+    }
+    fn elsewhere(&self) -> Vec<NativeWindow> {
+        let current = self.desktops().map(|d| d.current);
+        let mut ids = self.root_words(self.atoms._NET_CLIENT_LIST_STACKING);
+        if ids.is_empty() {
+            ids = self.root_words(self.atoms._NET_CLIENT_LIST);
+        }
+        ids.retain(|&id| {
+            let on = self.desktop_of(id.into());
+            on.is_some() && current.is_some() && on != current
+        });
+        self.describe(&ids, true)
     }
     fn window(&self, id: u64) -> Option<NativeWindow> {
-        self.describe(&[id.try_into().ok()?]).pop()
+        self.describe(&[id.try_into().ok()?], true).pop()
+    }
+    fn monitors(&self) -> Vec<Rect> {
+        let mut list = (self.randr)
+            .then(|| self.conn.randr_get_monitors(self.root, true).ok())
+            .flatten()
+            .and_then(|c| c.reply().ok())
+            .map_or(Vec::new(), |r| r.monitors);
+        list.sort_by_key(|m| !m.primary);
+        if list.is_empty() {
+            return vec![self.screen()];
+        }
+        let rect = |m: x11rb::protocol::randr::MonitorInfo| Rect {
+            x: m.x.into(),
+            y: m.y.into(),
+            w: m.width.into(),
+            h: m.height.into(),
+        };
+        list.into_iter().map(rect).collect()
+    }
+    fn desktops(&self) -> Option<Desktops> {
+        let first = |property| self.root_words(property).first().copied();
+        let count = first(self.atoms._NET_NUMBER_OF_DESKTOPS)?.min(1000);
+        let current = first(self.atoms._NET_CURRENT_DESKTOP)?;
+        let names = self
+            .conn
+            .get_property(
+                false,
+                self.root,
+                self.atoms._NET_DESKTOP_NAMES,
+                AtomEnum::ANY,
+                0,
+                1 << 16,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map_or(Vec::new(), |r| r.value);
+        // There may be fewer names than desktops, or more.
+        let mut names = names.split(|&b| b == 0);
+        let names = (1..=count).map(|n| {
+            (names.next().filter(|name| !name.is_empty())).map_or_else(
+                || format!("Desktop {n}"),
+                |name| String::from_utf8_lossy(name).into_owned(),
+            )
+        });
+        Some(Desktops {
+            current,
+            names: names.collect(),
+        })
+    }
+    fn desktop_of(&self, id: u64) -> Option<u32> {
+        let property = self.atoms._NET_WM_DESKTOP;
+        let on = self
+            .conn
+            .get_property(false, id.try_into().ok()?, property, AtomEnum::ANY, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        words(&on).first().copied().filter(|&n| n != u32::MAX)
+    }
+    fn switch_desktop(&self, index: u32) {
+        self.ask(
+            self.root,
+            self.atoms._NET_CURRENT_DESKTOP,
+            [index, x11rb::CURRENT_TIME, 0, 0, 0],
+        );
+        let _ = self.conn.flush();
+    }
+    fn set_desktop_count(&self, count: u32) {
+        self.ask(
+            self.root,
+            self.atoms._NET_NUMBER_OF_DESKTOPS,
+            [count, 0, 0, 0, 0],
+        );
+        let _ = self.conn.flush();
+    }
+    fn watch_desktops(&self, changed: Box<dyn Fn() + Send + Sync>) {
+        let (name, screen, a) = (self.name.clone(), self.screen, self.atoms);
+        let run = move || -> anyhow::Result<()> {
+            let (conn, _) = x11rb::connect(name.as_deref())?;
+            let root = conn.setup().roots[screen].root;
+            let mask = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+            conn.change_window_attributes(root, &mask)?.check()?;
+            let watched = [
+                a._NET_CURRENT_DESKTOP,
+                a._NET_NUMBER_OF_DESKTOPS,
+                a._NET_DESKTOP_NAMES,
+            ];
+            loop {
+                if let Event::PropertyNotify(e) = conn.wait_for_event()?
+                    && watched.contains(&e.atom)
+                {
+                    changed();
+                }
+            }
+        };
+        let spawned = std::thread::Builder::new()
+            .name("paw-x display desktops".into())
+            .spawn(move || {
+                if let Err(err) = run() {
+                    log::warn!("X display's desktops no longer followed: {err}");
+                }
+            });
+        if let Err(err) = spawned {
+            log::warn!("X display's desktops not followed: {err}");
+        }
+    }
+    fn showing_desktop(&self) -> Option<bool> {
+        let showing = self.atoms._NET_SHOWING_DESKTOP;
+        self.root_words(self.atoms._NET_SUPPORTED)
+            .contains(&showing)
+            .then(|| self.root_words(showing).first() == Some(&1))
+    }
+    fn show_desktop(&self, show: bool) {
+        self.ask(
+            self.root,
+            self.atoms._NET_SHOWING_DESKTOP,
+            [show.into(), 0, 0, 0, 0],
+        );
+        let _ = self.conn.flush();
     }
     fn focused(&self) -> Option<u64> {
         self.root_words(self.atoms._NET_ACTIVE_WINDOW)
