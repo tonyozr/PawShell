@@ -46,11 +46,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP,
     HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    ShowWindowAsync, WINDOW_EX_STYLE, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS,
-    WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetWindowLongPtrW, SetWindowPlacement,
+    SetWindowPos, ShowWindow, ShowWindowAsync, WINDOW_EX_STYLE, WINDOWPLACEMENT,
+    WINDOWPLACEMENT_FLAGS, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -243,6 +243,55 @@ fn restored(window: HWND, normal: RECT, flags: WINDOWPLACEMENT_FLAGS) -> RECT {
         right: (normal.right - border).max(normal.left + border),
         bottom: normal.bottom - border,
         ..normal
+    }
+}
+
+/// Changes where a minimized window comes back; it stays minimized. Moving
+/// the window itself would only move what is parked off screen.
+fn place_minimized(window: HWND, [x, y]: [Option<i32>; 2], [w, h]: [Option<u32>; 2]) {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetWindowPlacement(window, &mut placement) }.is_err() {
+        return;
+    }
+    let normal = placement.rcNormalPosition;
+    let was = restored(window, normal, placement.flags);
+    let (left, top) = (x.unwrap_or(was.left), y.unwrap_or(was.top));
+    let to = RECT {
+        left,
+        top,
+        right: left + w.map_or(was.right - was.left, |w| w as i32),
+        bottom: top + h.map_or(was.bottom - was.top, |h| h as i32),
+    };
+    placement.rcNormalPosition = if placement.flags.contains(WPF_RESTORETOMAXIMIZED) {
+        // It comes back maximized on the monitor its normal place is on:
+        // that keeps its size, and goes within.
+        let (w, h) = (normal.right - normal.left, normal.bottom - normal.top);
+        let left = (normal.left + to.left - was.left).min(to.right - w);
+        let top = (normal.top + to.top - was.top).min(to.bottom - h);
+        let (left, top) = (left.max(to.left), top.max(to.top));
+        RECT {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        }
+    } else {
+        RECT {
+            left: normal.left + to.left - was.left,
+            top: normal.top + to.top - was.top,
+            right: normal.right + to.right - was.right,
+            bottom: normal.bottom + to.bottom - was.bottom,
+        }
+    };
+    placement.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+    if unsafe { SetWindowPlacement(window, &placement) }.is_ok()
+        && unsafe { GetWindowPlacement(window, &mut placement) }.is_ok()
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        seen.insert(window.0 as isize, (placement.rcNormalPosition, to));
     }
 }
 
@@ -988,6 +1037,9 @@ impl Native for Win32Windows {
         }
         unsafe {
             match action {
+                Action::Configure { x, y, w, h } if IsIconic(window).as_bool() => {
+                    place_minimized(window, [x, y], [w, h]);
+                }
                 Action::Configure { x, y, w, h } => {
                     let Some((full, visible)) = bounds(window) else {
                         return;
@@ -1065,6 +1117,96 @@ mod name_tests {
             (2560, 720)
         );
         assert_eq!(pointer_told(None, None, (9, 9)), (9, 9));
+    }
+
+    /// A minimized window given another place comes back there, and one
+    /// that was maximized, maximized on that monitor.
+    #[test]
+    fn a_minimized_window_is_moved() {
+        use super::*;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsZoomed, SW_MAXIMIZE, SW_RESTORE, WS_OVERLAPPEDWINDOW,
+        };
+        let monitors = Win32Windows.monitors();
+        let first = monitors[0];
+        let other = *monitors.last().unwrap();
+        let window = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                windows::core::w!("STATIC"),
+                None,
+                WS_OVERLAPPEDWINDOW,
+                first.x + 100,
+                first.y + 100,
+                500,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        // Not seen on the screen.
+        let cloak = BOOL(1);
+        let size = size_of::<BOOL>() as u32;
+        unsafe { DwmSetWindowAttribute(window, DWMWA_CLOAK, (&raw const cloak).cast(), size) }
+            .unwrap();
+        let show = |how| {
+            let _ = unsafe { ShowWindow(window, how) };
+        };
+        let place = || rect_of(bounds(window).unwrap().1);
+        let told = || describe(window).unwrap().rect;
+        let configure = |to: Rect, sized: bool| {
+            let action = Action::Configure {
+                x: Some(to.x),
+                y: Some(to.y),
+                w: sized.then_some(to.w),
+                h: sized.then_some(to.h),
+            };
+            Win32Windows.act(id_of(window), action);
+            assert!(unsafe { IsIconic(window) }.as_bool(), "stays minimized");
+        };
+
+        show(SW_SHOWNOACTIVATE);
+        let was = told();
+        show(SW_SHOWMINNOACTIVE);
+        let to = Rect {
+            x: other.x + 160,
+            y: other.y + 140,
+            ..was
+        };
+        configure(to, false);
+        assert_eq!(told(), to);
+        show(SW_SHOWNOACTIVATE);
+        assert_eq!(place(), to);
+
+        show(SW_SHOWMINNOACTIVE);
+        let to = Rect {
+            x: first.x + 120,
+            y: first.y + 130,
+            w: was.w + 40,
+            h: was.h - 30,
+        };
+        configure(to, true);
+        show(SW_SHOWNOACTIVATE);
+        assert_eq!(place(), to);
+
+        show(SW_MAXIMIZE);
+        let was = told();
+        show(SW_SHOWMINNOACTIVE);
+        let to = Rect {
+            x: was.x + other.x - first.x,
+            y: was.y + other.y - first.y,
+            ..was
+        };
+        configure(to, false);
+        assert_eq!(told(), to);
+        show(SW_RESTORE);
+        assert!(unsafe { IsZoomed(window) }.as_bool(), "maximized again");
+        let back = place();
+        assert!(other.contains(back.x + back.w as i32 / 2, back.y + back.h as i32 / 2));
+        let _ = unsafe { DestroyWindow(window) };
     }
 
     #[test]
