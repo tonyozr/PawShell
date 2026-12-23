@@ -32,8 +32,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, DestroyIcon, HICON, ICON_BIG, ICON_SMALL, ICONINFO, SM_CXICON, SM_CXSMICON,
-    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETICON,
+    CURSORINFO, CreateIconIndirect, DestroyIcon, GetClipCursor, GetCursorInfo, HICON, ICON_BIG,
+    ICON_SMALL, ICONINFO, SM_CXICON, SM_CXSMICON, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    WM_SETICON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetCursorPos,
@@ -362,6 +363,43 @@ fn make_icon(w: u32, h: u32, argb: &[u32]) -> Option<HICON> {
     icon
 }
 
+/// Where an app has the pointer to itself: a game turning the view with
+/// the mouse hides the cursor and only keeps it from leaving the screen, so
+/// it wanders to the edges with nobody pointing there.
+fn pointer_held(screen: Rect) -> Option<RECT> {
+    let mut cursor = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetCursorInfo(&mut cursor) }.ok()?;
+    // Not when merely suppressed (touch, a pen).
+    if cursor.flags.0 != 0 {
+        return None;
+    }
+    let mut clip = RECT::default();
+    let confined = unsafe { GetClipCursor(&mut clip) }.is_ok()
+        && (clip.left > screen.x
+            || clip.top > screen.y
+            || clip.right < screen.x + screen.w as i32
+            || clip.bottom < screen.y + screen.h as i32);
+    // Hidden alone is not enough: typing hides it too.
+    if confined {
+        Some(clip)
+    } else {
+        paw_win32::system::fullscreen_monitor()
+    }
+}
+
+/// The pointer as X clients are told it: `at`, in the middle of where an app
+/// holds it, or where it `last` was when Windows does not say.
+fn pointer_told(at: Option<(i32, i32)>, held: Option<RECT>, last: (i32, i32)) -> (i32, i32) {
+    match (at, held) {
+        (None, _) => last,
+        (Some(_), Some(r)) => ((r.left + r.right) / 2, (r.top + r.bottom) / 2),
+        (Some(at), None) => at,
+    }
+}
+
 impl Native for Win32Windows {
     fn screen(&self) -> Rect {
         unsafe {
@@ -395,9 +433,15 @@ impl Native for Win32Windows {
     }
 
     fn pointer(&self) -> (i32, i32) {
+        static LAST: std::sync::Mutex<(i32, i32)> = std::sync::Mutex::new((0, 0));
+        let held = pointer_held(self.screen());
         let mut p = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut p) };
-        (p.x, p.y)
+        // Refused while another desktop has the input (a UAC prompt, the
+        // lock screen).
+        let at = unsafe { GetCursorPos(&mut p) }.ok().map(|_| (p.x, p.y));
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        *last = pointer_told(at, held, *last);
+        *last
     }
 
     fn buttons(&self) -> u16 {
@@ -789,6 +833,23 @@ impl Native for Win32Windows {
 
 #[cfg(test)]
 mod name_tests {
+    #[test]
+    fn pointer_told_to_clients() {
+        use super::{RECT, pointer_told};
+        let held = RECT {
+            left: 1,
+            top: 1,
+            right: 5119,
+            bottom: 1439,
+        };
+        assert_eq!(pointer_told(Some((1, 700)), None, (9, 9)), (1, 700));
+        assert_eq!(
+            pointer_told(Some((1, 700)), Some(held), (9, 9)),
+            (2560, 720)
+        );
+        assert_eq!(pointer_told(None, None, (9, 9)), (9, 9));
+    }
+
     #[test]
     fn app_names() {
         assert_eq!(super::x11_app_name("dev.zed.Zed"), "Zed");
