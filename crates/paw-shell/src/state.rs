@@ -839,7 +839,7 @@ impl ShellState {
         let id = self.active_window()?.id;
         (id.backend == BackendKind::Win32
             && !self.menu_titles.is_empty()
-            && self.active_app_name().is_some())
+            && self.app_name_of(id).is_some())
         .then_some(id.raw)
     }
 
@@ -973,11 +973,7 @@ impl ShellState {
         self.active.and_then(|id| self.windows.get(&id))
     }
 
-    /// Name of the focused application, as shown in bold in the menu bar.
-    pub fn active_app_name(&self) -> Option<SharedString> {
-        self.app_name_of(self.active?)
-    }
-
+    /// Name of a window's application, as shown in bold in the menu bar.
     pub fn app_name_of(&self, window: WindowId) -> Option<SharedString> {
         let info = self.windows.get(&window)?;
         let name = self
