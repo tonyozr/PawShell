@@ -107,6 +107,7 @@ impl History {
         self.entries.clear();
         self.unseen = 0;
         cx.notify();
+        cx.defer(dismiss_all);
     }
 
     pub fn seen(&mut self, cx: &mut Context<Self>) {
@@ -236,6 +237,14 @@ fn dismiss(handle: AnyWindowHandle, cx: &mut App) {
     SHOWN.with(|shown| shown.borrow_mut().retain(|h| *h != handle));
     let _ = handle.update(cx, |_, window, _| window.remove_window());
     restack(cx);
+}
+
+/// Closes every banner still on screen.
+fn dismiss_all(cx: &mut App) {
+    let shown = SHOWN.with(|shown| std::mem::take(&mut *shown.borrow_mut()));
+    for handle in shown {
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    }
 }
 
 /// Puts the banners one under the other, newest on top. Moving windows
