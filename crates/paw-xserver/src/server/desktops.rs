@@ -38,6 +38,11 @@ impl HostAction {
 const NUMBER: &str = "_NET_NUMBER_OF_DESKTOPS";
 const CURRENT: &str = "_NET_CURRENT_DESKTOP";
 const NAMES: &str = "_NET_DESKTOP_NAMES";
+/// Where monitors have desktops of their own: the corner of each desktop's
+/// monitor (as i3 and sway tell it), and the desktop each monitor shows, in
+/// the monitors' order.
+const VIEWPORT: &str = "_NET_DESKTOP_VIEWPORT";
+const SHOWN: &str = "_PAW_SHOWN_DESKTOPS";
 const SHOWING: &str = "_NET_SHOWING_DESKTOP";
 /// A message to the root: removes the desktop its first word tells. By
 /// EWMH there can only be fewer, which takes the last ones.
@@ -55,8 +60,11 @@ const DOCKS: &str = "_PAW_DOCK_WINDOWS";
 /// Those of the properties here the root has: a platform may not tell.
 pub(super) fn root_atoms(shared: &Shared) -> Vec<&'static str> {
     let mut names = Vec::new();
-    if shared.native.desktops().is_some() {
+    if let Some(desktops) = shared.native.desktops() {
         names.extend([NUMBER, CURRENT, NAMES]);
+        if desktops.own.is_some() {
+            names.extend([VIEWPORT, SHOWN]);
+        }
     }
     if shared.native.showing_desktop().is_some() {
         names.push(SHOWING);
@@ -76,7 +84,12 @@ pub(super) fn root_messages(shared: &Shared) -> Vec<&'static str> {
 }
 
 fn cardinal(value: u32) -> Property {
-    (ATOM_CARDINAL, 32, value.to_le_bytes().to_vec())
+    cardinals([value].into_iter())
+}
+
+fn cardinals(values: impl Iterator<Item = u32>) -> Property {
+    let bytes = values.flat_map(u32::to_le_bytes).collect();
+    (ATOM_CARDINAL, 32, bytes)
 }
 
 fn list(windows: impl Iterator<Item = u32>) -> Property {
@@ -99,6 +112,19 @@ pub(super) fn root_property(shared: &Shared, name: &str) -> Option<Property> {
             }
             let utf8 = shared.state().atoms.intern("UTF8_STRING");
             Some((utf8, 8, text))
+        }
+        VIEWPORT => {
+            let own = shared.native.desktops()?.own?;
+            let (screen, monitors) = (shared.native.screen(), shared.native.monitors());
+            let corner = |&m: &usize| {
+                let at = monitors.get(m).copied().unwrap_or(screen);
+                [(at.x - screen.x) as u32, (at.y - screen.y) as u32]
+            };
+            Some(cardinals(own.monitors.iter().flat_map(corner)))
+        }
+        SHOWN => {
+            let own = shared.native.desktops()?.own?;
+            Some(cardinals(own.shown.into_iter()))
         }
         SHOWING => Some(cardinal(shared.native.showing_desktop()?.into())),
         ELSEWHERE => {
@@ -133,6 +159,8 @@ pub(crate) fn changed(shared: &Shared) {
             NUMBER,
             NAMES,
             CURRENT,
+            VIEWPORT,
+            SHOWN,
             "_NET_CLIENT_LIST",
             "_NET_CLIENT_LIST_STACKING",
         ];

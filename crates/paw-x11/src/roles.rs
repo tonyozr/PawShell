@@ -4,6 +4,7 @@
 //! `_NET_WM_STRUT`, so maximized windows keep the whole screen.
 
 use x11rb::connection::Connection;
+use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
@@ -215,6 +216,42 @@ impl RoleClient {
         Some((r.root_x as i32, r.root_y as i32))
     }
 
+    /// The monitors (RandR), by their names: where they are and whether
+    /// one is the primary; and the size of all.
+    #[allow(clippy::type_complexity)]
+    pub fn monitors(&self) -> Option<(Vec<(u32, (i32, i32, i32, i32), bool)>, (i32, i32))> {
+        let version = self.conn.randr_query_version(1, 5).ok()?.reply().ok()?;
+        if (version.major_version, version.minor_version) < (1, 5) {
+            return None;
+        }
+        let root = self.conn.get_geometry(self.root).ok()?.reply().ok()?;
+        let all = self.conn.randr_get_monitors(self.root, true).ok()?;
+        let mut found: Vec<(u32, (i32, i32, i32, i32), bool)> = Vec::new();
+        for m in all.reply().ok()?.monitors {
+            let at = (m.x.into(), m.y.into(), m.width.into(), m.height.into());
+            // Two may show the same.
+            if !found.iter().any(|(_, known, _)| *known == at) {
+                found.push((m.name, at, m.primary));
+            }
+        }
+        // Nobody has to say which is the primary.
+        if !found.iter().any(|m| m.2)
+            && let Some(first) = found.first_mut()
+        {
+            first.2 = true;
+        }
+        Some((found, (root.width.into(), root.height.into())))
+    }
+
+    /// The middle of a window (root coordinates, physical px).
+    pub fn window_middle(&self, window: Window) -> Option<(i32, i32)> {
+        let size = self.conn.get_geometry(window).ok()?;
+        let at = self.conn.translate_coordinates(window, self.root, 0, 0);
+        let (at, size) = (at.ok()?.reply().ok()?, size.reply().ok()?);
+        let middle = |start: i16, length: u16| i32::from(start) + i32::from(length) / 2;
+        Some((middle(at.dst_x, size.width), middle(at.dst_y, size.height)))
+    }
+
     /// The keyboard layouts set up (`_XKB_RULES_NAMES`: "us,ru") and the
     /// index of the one in use.
     fn layouts(&self) -> Option<(Vec<String>, usize)> {
@@ -280,46 +317,81 @@ impl RoleClient {
         let _ = self.conn.flush();
     }
 
-    /// The active window's place (root coordinates, physical px) if it is
-    /// full screen (`_NET_WM_STATE_FULLSCREEN`): docks step aside for it.
-    pub fn fullscreen_active(&self) -> anyhow::Result<Option<(i32, i32, i32, i32)>> {
+    /// The places (root coordinates, physical px) of full-screen windows
+    /// (`_NET_WM_STATE_FULLSCREEN`) on top of their monitors: docks step
+    /// aside for them. Where the active window is, it decides; on the other
+    /// monitors the topmost window does.
+    pub fn fullscreen(&self) -> anyhow::Result<Vec<(i32, i32, i32, i32)>> {
         let a = &self.atoms;
-        let active = self
-            .conn
-            .get_property(
-                false,
-                self.root,
-                a._NET_ACTIVE_WINDOW,
-                AtomEnum::WINDOW,
-                0,
-                1,
-            )?
-            .reply()?
-            .value32()
-            .and_then(|mut v| v.next());
-        let Some(window) = active.filter(|w| *w != 0) else {
-            return Ok(None);
+        let windows = |property| -> anyhow::Result<Vec<Window>> {
+            let all = AtomEnum::WINDOW;
+            let get = self
+                .conn
+                .get_property(false, self.root, property, all, 0, 4096)?;
+            let reply = get.reply()?;
+            Ok(reply.value32().map(|v| v.collect()).unwrap_or_default())
         };
-        let full = self
-            .conn
-            .get_property(false, window, a._NET_WM_STATE, AtomEnum::ATOM, 0, 64)?
-            .reply()?
-            .value32()
-            .is_some_and(|mut states| states.any(|s| s == a._NET_WM_STATE_FULLSCREEN));
-        if !full {
-            return Ok(None);
+        let mut found = Vec::new();
+        let active = windows(a._NET_ACTIVE_WINDOW)?.first().copied();
+        let Some(active) = active.filter(|w| *w != 0) else {
+            return Ok(found);
+        };
+        if self.states(active)?.contains(&a._NET_WM_STATE_FULLSCREEN) {
+            found.push(self.place_of(active)?);
         }
-        let geometry = self.conn.get_geometry(window)?.reply()?;
-        let at = self
-            .conn
-            .translate_coordinates(window, self.root, 0, 0)?
-            .reply()?;
-        Ok(Some((
-            at.dst_x as i32,
-            at.dst_y as i32,
-            geometry.width as i32,
-            geometry.height as i32,
-        )))
+        let mut left = self.monitors().map(|m| m.0).unwrap_or_default();
+        if left.len() < 2 {
+            return Ok(found);
+        }
+        let holds = |r: (i32, i32, i32, i32), (x, y): (i32, i32)| {
+            x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
+        };
+        if let Some(at) = self.window_middle(active) {
+            left.retain(|m| !holds(m.1, at));
+        }
+        for window in windows(a._NET_CLIENT_LIST_STACKING)?.into_iter().rev() {
+            if left.is_empty() {
+                break;
+            }
+            // Gone meanwhile, or of another desktop.
+            let shown = self.conn.get_window_attributes(window)?.reply();
+            if !shown.is_ok_and(|w| w.map_state == x11rb::protocol::xproto::MapState::VIEWABLE) {
+                continue;
+            }
+            let on = self.window_middle(window);
+            let Some(i) = on.and_then(|at| left.iter().position(|m| holds(m.1, at))) else {
+                continue;
+            };
+            let Ok(states) = self.states(window) else {
+                continue;
+            };
+            if states.contains(&a._NET_WM_STATE_FULLSCREEN) {
+                found.push(left[i].1);
+            } else if states.contains(&a._NET_WM_STATE_ABOVE)
+                || states.contains(&a._NET_WM_STATE_BELOW)
+                || states.contains(&a._NET_WM_STATE_SKIP_TASKBAR)
+            {
+                // Docks, desktops, small windows kept above others.
+                continue;
+            }
+            left.remove(i);
+        }
+        Ok(found)
+    }
+
+    fn states(&self, window: Window) -> anyhow::Result<Vec<u32>> {
+        let (state, atom) = (self.atoms._NET_WM_STATE, AtomEnum::ATOM);
+        let get = self.conn.get_property(false, window, state, atom, 0, 64)?;
+        let reply = get.reply()?;
+        Ok(reply.value32().map(|v| v.collect()).unwrap_or_default())
+    }
+
+    fn place_of(&self, window: Window) -> anyhow::Result<(i32, i32, i32, i32)> {
+        let size = self.conn.get_geometry(window)?.reply()?;
+        let at = self.conn.translate_coordinates(window, self.root, 0, 0)?;
+        let at = at.reply()?;
+        let (w, h) = (size.width.into(), size.height.into());
+        Ok((at.dst_x.into(), at.dst_y.into(), w, h))
     }
 }
 

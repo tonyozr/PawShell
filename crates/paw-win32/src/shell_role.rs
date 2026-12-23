@@ -15,10 +15,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_TRANSITIONS_FORCEDISABLED,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateRoundRectRgn, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromWindow, SetWindowRgn,
-};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, CreateRoundRectRgn, SetWindowRgn};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
@@ -263,23 +260,12 @@ pub fn raise_dock(raw_hwnd: isize) {
     }
 }
 
-/// Makes the desktop cover its display exactly. GPUI halves the height of
+/// Makes the desktop cover its monitor (physical px) exactly. GPUI halves the height of
 /// the invisible borders between top and bottom, while the window has them
 /// only at the bottom: it came out a few pixels high, with a black strip
 /// under the wallpaper.
-pub fn fill_monitor(raw_hwnd: isize) {
-    let window = HWND(raw_hwnd as *mut _);
-    unsafe {
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
-        if GetMonitorInfoW(monitor, &mut info).as_bool() {
-            let r = info.rcMonitor;
-            place_client(window, r.left, r.top, r.right - r.left, r.bottom - r.top);
-        }
-    }
+pub fn fill_monitor(raw_hwnd: isize, (x, y, w, h): (i32, i32, i32, i32)) {
+    place_client(HWND(raw_hwnd as *mut _), x, y, w, h);
 }
 
 /// Moves and sizes the window so that its client area covers exactly the

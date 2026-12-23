@@ -153,7 +153,7 @@ pub fn show(notification: Notification, cx: &mut App) {
         log::info!("notification from {} held back (Do Not Disturb)", entry.app);
         return;
     }
-    let Some(display) = cx.primary_display() else {
+    let Some(display) = crate::screens::primary(cx) else {
         return;
     };
     let menubar = px(cx.try_global::<MenuBarHeight>().map_or(28., |h| h.0));
@@ -242,7 +242,7 @@ fn dismiss(handle: AnyWindowHandle, cx: &mut App) {
 /// sends them messages synchronously, so it happens in a task of its own,
 /// outside the current update.
 fn restack(cx: &mut App) {
-    let Some(display) = cx.primary_display() else {
+    let Some(display) = crate::screens::primary(cx) else {
         return;
     };
     let menubar = cx.try_global::<MenuBarHeight>().map_or(28., |h| h.0);

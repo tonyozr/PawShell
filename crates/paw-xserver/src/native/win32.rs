@@ -19,8 +19,7 @@ use windows::Win32::Graphics::Gdi::{
     ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateBitmap, CreateRectRgn, EnumDisplayMonitors, GetMonitorInfoW, HBITMAP,
-    HMONITOR, HRGN, MONITORINFO, RGN_OR, SetWindowRgn,
+    CombineRgn, CreateBitmap, CreateRectRgn, HBITMAP, HRGN, RGN_OR, SetWindowRgn,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::DataExchange::{
@@ -38,8 +37,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSORINFO, CreateIconIndirect, CreateWindowExW, DestroyIcon, DestroyWindow, GetClipCursor,
-    GetCursorInfo, HICON, ICON_BIG, ICON_SMALL, ICONINFO, MONITORINFOF_PRIMARY, SM_CXICON,
-    SM_CXSMICON, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETICON,
+    GetCursorInfo, HICON, ICON_BIG, ICON_SMALL, ICONINFO, SM_CXICON, SM_CXSMICON, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, WM_SETICON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetCursorPos,
@@ -505,31 +504,11 @@ impl Native for Win32Windows {
     }
 
     fn monitors(&self) -> Vec<Rect> {
-        unsafe extern "system" fn each(
-            monitor: HMONITOR,
-            _: HDC,
-            _: *mut RECT,
-            list: LPARAM,
-        ) -> BOOL {
-            let list = unsafe { &mut *(list.0 as *mut Vec<(bool, Rect)>) };
-            let mut info = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-                let primary = info.dwFlags & MONITORINFOF_PRIMARY != 0;
-                list.push((primary, rect_of(info.rcMonitor)));
-            }
-            BOOL(1)
-        }
-        let mut list: Vec<(bool, Rect)> = Vec::new();
-        let _ =
-            unsafe { EnumDisplayMonitors(None, None, Some(each), LPARAM(&raw mut list as isize)) };
-        list.sort_by_key(|(primary, _)| !primary);
+        let list = paw_win32::system::monitors();
         if list.is_empty() {
             return vec![self.screen()];
         }
-        list.into_iter().map(|(_, rect)| rect).collect()
+        list.into_iter().map(|m| rect_of(m.rect)).collect()
     }
 
     fn desktops(&self) -> Option<Desktops> {
@@ -537,6 +516,8 @@ impl Native for Win32Windows {
         Some(Desktops {
             current: all.current as u32,
             names: all.names,
+            // Windows has one set of desktops for all monitors.
+            own: None,
         })
     }
 

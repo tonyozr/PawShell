@@ -74,7 +74,7 @@ pub fn show_at(name: &str, state: Entity<ShellState>, cx: &mut App) {
 }
 
 fn open(section: Section, state: Entity<ShellState>, cx: &mut App) {
-    let Some(display) = cx.primary_display() else {
+    let Some(display) = crate::screens::here(cx) else {
         return;
     };
     let screen = display.bounds();

@@ -36,7 +36,7 @@ pub fn toggle(anchor: Bounds<Pixels>, audio: AudioState, cx: &mut App) {
     {
         return;
     }
-    let Some(display) = cx.primary_display() else {
+    let Some(display) = crate::screens::at(anchor.center(), cx) else {
         return;
     };
     let screen = display.bounds();

@@ -7,6 +7,9 @@
 //! there is no Task View (it is Explorer's), and other platforms have each
 //! their own or none.
 //!
+//! There is one on each monitor, with the windows and the desktops there;
+//! they come and go together.
+//!
 //! Its window covers the screen meanwhile, so what the platform does to
 //! change desktops is not seen.
 
@@ -19,8 +22,8 @@ use x11rb::protocol::xproto::{
 };
 
 use crate::album::Album;
-use crate::corners::Area;
-use crate::x::{Shot, Surface, Theme, X, rect, text_on, within};
+use crate::corners::{Area, holder};
+use crate::x::{Desks, Shot, Surface, Theme, X, rect, text_on, within};
 
 /// Where the desktop has no picture.
 const BARE: u32 = 0xff1e_2126;
@@ -76,6 +79,7 @@ struct Entry {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Choice {
     Window(Window),
+    /// By its number among those of all monitors.
     Desktop(usize),
     Nothing,
 }
@@ -128,6 +132,7 @@ struct Slide {
 pub struct Overview {
     pub id: Window,
     area: Area,
+    monitors: Vec<Area>,
     theme: Theme,
     buffer: Pixmap,
     /// Windows of all desktops, bottom to top.
@@ -136,7 +141,8 @@ pub struct Overview {
     backdrop: Option<(Shot, Area)>,
     /// Those whose pictures are still to be taken.
     waiting: VecDeque<usize>,
-    desktops: Vec<String>,
+    /// Those of this monitor. Desktops are known by their place here.
+    desks: Desks,
     current: usize,
     /// They can be added; any can be removed, not only the last.
     adds: bool,
@@ -159,6 +165,11 @@ pub struct Overview {
     /// The keyboard was seen to be ours.
     ours: bool,
     looked: Instant,
+    /// Something is changed in the overview of another monitor: what the
+    /// platform does for that is not looked at.
+    held: bool,
+    /// It goes, for this.
+    left: Option<Choice>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -286,7 +297,7 @@ fn any_hidden(windows: &[Area]) -> bool {
 
 /// Windows as the desktop lists them, bottom to top: those here, and those
 /// of the other virtual desktops. Minimized ones are under the others.
-fn windows(x: &X, app: Option<&str>) -> Vec<Entry> {
+fn windows(x: &X, app: Option<&str>, desks: &Desks, monitors: &[Area], here: Area) -> Vec<Entry> {
     let a = &x.a;
     let mut all = x.words(x.root, a._NET_CLIENT_LIST_STACKING);
     if all.is_empty() {
@@ -310,6 +321,18 @@ fn windows(x: &X, app: Option<&str>) -> Vec<Entry> {
             continue;
         };
         let desktop = x.first(window, a._NET_WM_DESKTOP);
+        let desktop = match desktop.filter(|&d| d != u32::MAX) {
+            Some(d) => match desks.find(d as usize) {
+                Some(d) => Some(d),
+                None => continue,
+            },
+            None => None,
+        };
+        // Its desktop tells the monitor, or its place.
+        let there = desks.own && desktop.is_some();
+        if !there && holder(monitors, at).is_some_and(|m| m != here) {
+            continue;
+        }
         found.push(Entry {
             window,
             // Some terminals pad theirs with spaces.
@@ -317,7 +340,7 @@ fn windows(x: &X, app: Option<&str>) -> Vec<Entry> {
             shown: None,
             at,
             place: at,
-            desktop: desktop.filter(|&d| d != u32::MAX).map(|d| d as usize),
+            desktop,
             minimized: states.contains(&a._NET_WM_STATE_HIDDEN),
             shot: None,
         });
@@ -351,14 +374,20 @@ fn backdrop(x: &X, monitor: Area) -> Result<Option<(Shot, Area)>> {
 }
 
 impl Overview {
-    /// Opens on a monitor: every window, or the active app's.
-    pub fn open(x: &X, area: Area, app: bool, album: &mut Album) -> Result<Overview> {
+    /// Opens on a monitor: every window there, or the active app's.
+    pub fn open(
+        x: &X,
+        area: Area,
+        monitors: &[Area],
+        app: bool,
+        album: &mut Album,
+    ) -> Result<Overview> {
         let before = (x.first(x.root, x.a._NET_ACTIVE_WINDOW)).filter(|&w| w != 0);
         let class = (before.filter(|_| app))
             .map(|active| class(x, active))
             .filter(|c| !c.is_empty());
-        let entries = windows(x, class.as_deref());
-        let (desktops, current) = x.desktops();
+        let desks = x.desks(area);
+        let entries = windows(x, class.as_deref(), &desks, monitors, area);
         let (adds, removes_any) = x.changes_desktops();
         let docks = x.words(x.root, x.a._PAW_DOCK_WINDOWS);
         let bottom = (docks.into_iter())
@@ -375,14 +404,16 @@ impl Overview {
         let mut view = Overview {
             id: s.id,
             area,
+            monitors: monitors.to_vec(),
             theme: x.theme(),
             buffer: x.buffer(area.w, area.h)?.id,
             backdrop: backdrop(x, area)?,
             waiting: VecDeque::new(),
             entries,
-            desktops,
-            current,
-            adds,
+            current: desks.current,
+            // Nobody could say on which monitor.
+            adds: adds && !desks.own,
+            desks,
             removes_any,
             change: None,
             moves_windows: x.moves_windows(),
@@ -396,6 +427,8 @@ impl Overview {
             before,
             ours: false,
             looked: Instant::now(),
+            held: false,
+            left: None,
         };
         view.arrange(x);
         // What moves is all there from the start; the other desktops'
@@ -414,7 +447,6 @@ impl Overview {
         view.paint(x)?;
         s.show()?;
         view.paint(x)?;
-        view.take_keys(x)?;
         x.c.change_window_attributes(
             s.id,
             &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(
@@ -427,24 +459,50 @@ impl Overview {
         Ok(view)
     }
 
-    /// On this monitor, and on the desktop shown.
+    /// All of them set off at once, and one gets the keys.
+    pub fn start(&mut self, x: &X, now: Instant, keys: bool) -> Result<()> {
+        self.phase = Phase::Opening(now);
+        if keys { self.take_keys(x) } else { Ok(()) }
+    }
+
+    /// What it goes for, if it does.
+    pub fn left(&self) -> Option<Choice> {
+        self.left
+    }
+
+    /// The window that had the keyboard is one of these.
+    pub fn had_keys(&self) -> bool {
+        self.before.is_some_and(|w| self.index(w).is_some())
+    }
+
+    /// Something is being changed here.
+    pub fn busy(&self) -> bool {
+        self.change.is_some() || self.moved.is_some() || self.drag.is_some()
+    }
+
+    /// Whether the overview of another monitor is [`busy`](Self::busy).
+    pub fn hold(&mut self, x: &X, held: bool) -> Result<()> {
+        if std::mem::replace(&mut self.held, held) && !held {
+            self.know_keys(x);
+            if matches!(self.phase, Phase::Open) && !self.alone {
+                self.reload(x)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// On the desktop shown.
     fn is_here(&self, entry: usize) -> bool {
         self.is_on(entry, self.current)
     }
 
     fn is_on(&self, entry: usize, desktop: usize) -> bool {
-        let e = &self.entries[entry];
-        let (x, y) = (e.at.x + e.at.w / 2, e.at.y + e.at.h / 2);
-        let a = self.area;
-        // By its middle, brought back within the screens: a window may
-        // reach far out of them.
-        let here = a.contains((x, y)) || (x.clamp(a.x, a.x + a.w - 1), y.max(a.y)) == (x, y);
-        here && e.desktop.is_none_or(|d| d == desktop)
+        self.entries[entry].desktop.is_none_or(|d| d == desktop)
     }
 
     /// The desktops are shown: there is one to go to, or to be made.
     fn has_panel(&self) -> bool {
-        !self.alone && (self.desktops.len() > 1 || self.adds)
+        !self.alone && (self.desks.names.len() > 1 || self.adds)
     }
 
     /// The desktops' pictures, in the panel come down.
@@ -455,7 +513,7 @@ impl Overview {
         let high = (self.area.h / 9).clamp(x.px(70), x.px(190));
         let gap = x.px(MARGIN + 6);
         let across = self.area.w - if self.adds { x.px(ADD) + gap } else { 0 };
-        let mut all = previews(self.desktops.len(), self.area, across, gap, high);
+        let mut all = previews(self.desks.names.len(), self.area, across, gap, high);
         for r in &mut all {
             r.y = x.px(MARGIN);
         }
@@ -474,7 +532,7 @@ impl Overview {
 
     /// The cross of a desktop at `r`, if it can be removed.
     fn cross(&self, x: &X, desktop: usize, r: Area) -> Option<Area> {
-        let count = self.desktops.len();
+        let count = self.desks.names.len();
         let can = self.adds && count > 1 && (self.removes_any || desktop + 1 == count);
         let (size, off) = (x.px(20), x.px(5));
         can.then_some(Area {
@@ -546,7 +604,7 @@ impl Overview {
                 if let Some(next) = self.waiting.pop_front() {
                     self.read(x, next)?;
                     self.paint(x)?;
-                } else if self.looked.elapsed() > Duration::from_millis(100) {
+                } else if !self.held && self.looked.elapsed() > Duration::from_millis(100) {
                     self.looked = Instant::now();
                     if self.change.is_some() {
                         self.watch_change(x)?;
@@ -564,7 +622,8 @@ impl Overview {
                     if self.drag.is_some() {
                         return Ok(true);
                     }
-                    if !self.alone && x.desktops().0 != self.desktops {
+                    let told = |d: Desks| (d.names, d.numbers);
+                    if !self.alone && told(x.desks(self.area)) != told(self.desks.clone()) {
                         // Changed by somebody else.
                         self.reload(x)?;
                     }
@@ -574,6 +633,7 @@ impl Overview {
                         self.ours = true;
                     } else if self.ours || Some(active) != self.before {
                         self.raise(active);
+                        self.left = Some(Choice::Window(active));
                         self.phase = Phase::Closing(Instant::now());
                     }
                 }
@@ -584,7 +644,7 @@ impl Overview {
             }
             Phase::Growing(since, to) => {
                 self.paint(x)?;
-                let there = x.desktops().1 == to;
+                let there = x.desks(self.area).current == to;
                 let time = since.elapsed();
                 return Ok(time < GROW || (!there && time < LATE));
             }
@@ -610,7 +670,7 @@ impl Overview {
 
     /// Adds a desktop (for a window), or removes one.
     fn change(&mut self, x: &X, remove: Option<usize>, window: Option<Window>) -> Result<()> {
-        let count = self.desktops.len();
+        let count = self.desks.names.len();
         let (message, value, change) = match remove {
             Some(gone) => {
                 let (message, value) = if self.removes_any {
@@ -648,7 +708,7 @@ impl Overview {
                 return Ok(());
             }
         } else {
-            let (names, current) = x.desktops();
+            let Desks { names, current, .. } = x.desks(self.area);
             let there = names.len() == change.count
                 && current < names.len()
                 && change.current.is_none_or(|c| c == current);
@@ -672,18 +732,22 @@ impl Overview {
     /// Other windows may have had the keyboard meanwhile.
     fn take_keys_again(&mut self, x: &X) -> Result<()> {
         self.take_keys(x)?;
+        self.know_keys(x);
+        Ok(())
+    }
+
+    fn know_keys(&mut self, x: &X) {
         self.ours = false;
         self.before = (x.first(x.root, x.a._NET_ACTIVE_WINDOW))
             .filter(|&w| w != 0)
             .or(self.before);
-        Ok(())
     }
 
     /// Shows a window where it is: it may not have gone.
     fn watch_moved(&mut self, x: &X, window: Window) -> Result<()> {
         self.take_keys_again(x)?;
         let on = x.first(window, x.a._NET_WM_DESKTOP);
-        let on = on.filter(|&d| d != u32::MAX).map(|d| d as usize);
+        let on = on.and_then(|d| self.desks.find(d as usize));
         if let Some(i) = self.index(window)
             && self.entries[i].desktop != on
         {
@@ -718,8 +782,10 @@ impl Overview {
 
     /// Reads desktops and windows again. Pictures taken are kept.
     fn reload(&mut self, x: &X) -> Result<()> {
-        (self.desktops, self.current) = x.desktops();
-        let mut old = std::mem::replace(&mut self.entries, windows(x, None));
+        self.desks = x.desks(self.area);
+        self.current = self.desks.current;
+        let new = windows(x, None, &self.desks, &self.monitors, self.area);
+        let mut old = std::mem::replace(&mut self.entries, new);
         self.waiting.clear();
         for i in 0..self.entries.len() {
             let window = self.entries[i].window;
@@ -757,17 +823,29 @@ impl Overview {
         self.waiting.clear();
     }
 
-    /// Does what was chosen, and goes the way it came.
-    pub fn leave(&mut self, x: &X, choice: Choice) -> Result<()> {
+    /// Does what was chosen, and goes the way it came. One does it; the
+    /// other monitors' go along (not `lead`).
+    pub fn leave(&mut self, x: &X, choice: Choice, lead: bool) -> Result<()> {
         if !matches!(self.phase, Phase::Opening(_) | Phase::Open) {
             return Ok(());
         }
         let now = Instant::now();
         self.phase = Phase::Closing(now);
+        self.left = Some(choice);
         self.drag = None;
         self.slide = None;
         match choice {
-            Choice::Desktop(to) => {
+            Choice::Desktop(number) => {
+                let Some(to) = self.desks.find(number) else {
+                    // Another monitor's.
+                    self.hover = None;
+                    self.waiting.clear();
+                    return Ok(());
+                };
+                if lead {
+                    let data = [number as u32, x11rb::CURRENT_TIME, 0, 0, 0];
+                    x.ask(x.root, x.a._NET_CURRENT_DESKTOP, data)?;
+                }
                 // Those not read yet come as plates otherwise.
                 while let Some(next) = self.waiting.pop_front() {
                     if self.is_on(next, to) {
@@ -776,18 +854,18 @@ impl Overview {
                 }
                 self.hover = None;
                 self.phase = Phase::Growing(Instant::now(), to);
-                let data = [to as u32, x11rb::CURRENT_TIME, 0, 0, 0];
-                x.ask(x.root, x.a._NET_CURRENT_DESKTOP, data)
+                Ok(())
             }
             Choice::Window(window) => {
                 self.raise(window);
-                x.activate(window)
+                if lead { x.activate(window) } else { Ok(()) }
             }
             // The keyboard goes back.
             Choice::Nothing => {
                 self.hover = None;
                 self.waiting.clear();
-                self.keeper().map_or(Ok(()), |w| x.activate(w))
+                let keeper = self.keeper().filter(|_| lead);
+                keeper.map_or(Ok(()), |w| x.activate(w))
             }
         }
     }
@@ -1006,7 +1084,7 @@ impl Overview {
         }
         s.tint(rect(0, up, self.area.w, high), PANEL)?;
         for (i, (mut r, name)) in (self.previews(x).into_iter())
-            .zip(&self.desktops)
+            .zip(&self.desks.names)
             .enumerate()
         {
             r.y += up;
@@ -1177,7 +1255,7 @@ impl Overview {
                     x.lift(window)?;
                 }
                 self.settle(x, from);
-                send(x, window, to)?;
+                send(x, window, self.desks.numbers[to])?;
                 self.paint(x)
             }
             (Some(Spot::Add), Some(_)) => {
@@ -1251,7 +1329,7 @@ impl Overview {
         }
         let choice = match self.spot(x, px, py) {
             Some(Spot::Entry(i)) => Choice::Window(self.entries[i].window),
-            Some(Spot::Desktop(i)) if i != self.current => Choice::Desktop(i),
+            Some(Spot::Desktop(i)) if i != self.current => Choice::Desktop(self.desks.numbers[i]),
             Some(Spot::Remove(i)) if matches!(self.phase, Phase::Open) => {
                 return self.change(x, Some(i), None);
             }
@@ -1261,7 +1339,7 @@ impl Overview {
             Some(Spot::Remove(_) | Spot::Add) => return Ok(()),
             _ => Choice::Nothing,
         };
-        self.leave(x, choice)
+        self.leave(x, choice, true)
     }
 
     pub fn close(self, x: &X, album: &mut Album) -> Result<()> {

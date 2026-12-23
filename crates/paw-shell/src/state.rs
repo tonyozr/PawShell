@@ -126,6 +126,14 @@ pub struct WindowMarks {
 /// Quiet for this long, a window that asks for attention again hops again.
 const CALL_AGAIN: Duration = Duration::from_secs(4);
 
+/// What a menu bar shows of an app.
+#[derive(Clone, Default)]
+pub struct BarApp {
+    pub window: Option<WindowId>,
+    pub titles: Vec<SharedString>,
+    pub extras: Arc<paw_core::MenuExtras>,
+}
+
 pub struct ShellState {
     pub config: Config,
     pub backends: Backends,
@@ -143,6 +151,10 @@ pub struct ShellState {
     icons: HashMap<AppId, IconSlot>,
     /// Global menu of the active window.
     pub menu_titles: Vec<SharedString>,
+    /// With several monitors: the app active last on each, for the menu
+    /// bar there, and the monitor of the active one.
+    bars: HashMap<u64, BarApp>,
+    active_on: Option<u64>,
     /// What the backend found about the active app besides its menu bar
     /// (window menu commands, jump list, version), read in the background.
     pub menu_extras: Option<(WindowId, Arc<paw_core::MenuExtras>)>,
@@ -204,6 +216,8 @@ impl ShellState {
             last_focused: HashMap::new(),
             icons: HashMap::new(),
             menu_titles: Vec::new(),
+            bars: HashMap::new(),
+            active_on: None,
             menu_extras: None,
             pictures: Board::new(),
             monitors: Vec::new(),
@@ -829,7 +843,51 @@ impl ShellState {
         .then_some(id.raw)
     }
 
+    /// What the menu bar of a monitor (`None`: the primary) is about.
+    pub fn bar_on(&self, monitor: Option<u64>) -> BarApp {
+        let monitor = monitor.or_else(crate::screens::primary_id);
+        if self.active.is_none() || self.active_on.is_none() || monitor == self.active_on {
+            return self.active_bar();
+        }
+        let shown = |bar: &&BarApp| {
+            let info = bar.window.and_then(|id| self.windows.get(&id));
+            info.is_some_and(|w| !w.minimized && !w.elsewhere)
+        };
+        let bar = monitor.and_then(|m| self.bars.get(&m)).filter(shown);
+        bar.cloned().unwrap_or_default()
+    }
+
+    fn active_bar(&self) -> BarApp {
+        BarApp {
+            window: self.active,
+            titles: self.menu_titles.clone(),
+            extras: (self.menu_extras.as_ref())
+                .filter(|(id, _)| Some(*id) == self.active)
+                .map(|(_, extras)| extras.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Keeps up with the monitor the active window is on: apps say nothing
+    /// when their windows are moved.
+    pub fn follow_monitors(&mut self, cx: &mut Context<Self>) {
+        let several = crate::platform::monitors().len() > 1;
+        let on = (self.active.filter(|_| several)).and_then(crate::platform::monitor_with);
+        if let Some(on) = on {
+            self.bars.retain(|_, bar| bar.window != self.active);
+            self.bars.insert(on, self.active_bar());
+        }
+        if std::mem::replace(&mut self.active_on, on) != on {
+            cx.notify();
+        }
+    }
+
     fn refresh_menu(&mut self, cx: &mut Context<Self>) {
+        self.read_menu(cx);
+        self.follow_monitors(cx);
+    }
+
+    fn read_menu(&mut self, cx: &mut Context<Self>) {
         self.menu_titles = match self.active {
             Some(id) if self.config.menubar.global_menu => self
                 .backends
@@ -866,6 +924,7 @@ impl ShellState {
             let _ = this.update(cx, |state, cx| {
                 if state.active == Some(id) {
                     state.menu_extras = Some((id, Arc::new(extras)));
+                    state.follow_monitors(cx);
                     cx.notify();
                 }
             });
@@ -916,7 +975,11 @@ impl ShellState {
 
     /// Name of the focused application, as shown in bold in the menu bar.
     pub fn active_app_name(&self) -> Option<SharedString> {
-        let info = self.active_window()?;
+        self.app_name_of(self.active?)
+    }
+
+    pub fn app_name_of(&self, window: WindowId) -> Option<SharedString> {
+        let info = self.windows.get(&window)?;
         let name = self
             .pin_of(info)
             .map(|i| self.config.dock.pinned[i].name.clone())

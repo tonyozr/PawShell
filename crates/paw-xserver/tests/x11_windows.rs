@@ -29,6 +29,15 @@ impl Native for Display {
         let (w, h) = (800, 600);
         Rect { x: 0, y: 0, w, h }
     }
+    fn monitors(&self) -> Vec<Rect> {
+        let half = |x| Rect {
+            x,
+            y: 0,
+            w: 400,
+            h: 600,
+        };
+        vec![half(0), half(400)]
+    }
     fn windows(&self) -> Vec<NativeWindow> {
         self.windows.lock().unwrap().clone()
     }
@@ -432,4 +441,19 @@ fn a_displays_desktops_are_followed_and_switched() {
         to = if to == 2 { 0 } else { 2 };
     }
     assert_eq!(property(&conn, root, "_NET_CURRENT_DESKTOP").0, [to]);
+
+    // Desktops of single monitors, as i3 has them: known by the corners,
+    // and the current one is shown on its monitor.
+    assert!(property(&conn, root, "_PAW_SHOWN_DESKTOPS").0.is_empty());
+    let (view, kind) = (atom(&wm, "_NET_DESKTOP_VIEWPORT"), AtomEnum::CARDINAL);
+    let corners = [0, 0, 400, 0, 400, 0];
+    wm.change_property32(PropMode::REPLACE, host_root, view, kind, &corners)
+        .unwrap()
+        .check()
+        .unwrap();
+    for (current, shown) in [(2, [0, 2]), (1, [0, 1])] {
+        set("_NET_CURRENT_DESKTOP", current);
+        assert_eq!(property(&conn, root, "_PAW_SHOWN_DESKTOPS").0, shown);
+    }
+    assert_eq!(property(&conn, root, "_NET_DESKTOP_VIEWPORT").0, corners);
 }

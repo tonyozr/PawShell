@@ -20,6 +20,7 @@ x11rb::atom_manager! {
         UTF8_STRING, WM_PROTOCOLS, WM_DELETE_WINDOW,
         _NET_SUPPORTED, _NET_CLIENT_LIST, _NET_CLIENT_LIST_STACKING, _NET_ACTIVE_WINDOW,
         _NET_NUMBER_OF_DESKTOPS, _NET_CURRENT_DESKTOP, _NET_DESKTOP_NAMES, _NET_SHOWING_DESKTOP,
+        _NET_DESKTOP_VIEWPORT, _PAW_SHOWN_DESKTOPS,
         _NET_WM_NAME, _NET_WM_PID, _NET_WM_DESKTOP, _NET_WM_ACTION_CHANGE_DESKTOP,
         _NET_WM_STATE, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_SKIP_TASKBAR,
         _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_NORMAL, _NET_WM_WINDOW_TYPE_DIALOG,
@@ -93,6 +94,26 @@ pub struct X {
     /// RENDER's formats for those depths, where it is there.
     formats: Option<[Pictformat; 2]>,
     pub scale: f32,
+}
+
+/// The virtual desktops of a monitor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Desks {
+    pub names: Vec<String>,
+    /// Their numbers among those of all monitors.
+    pub numbers: Vec<usize>,
+    /// The one shown, by its place here.
+    pub current: usize,
+    /// Other monitors have others. Else they are the same everywhere, and
+    /// change together.
+    pub own: bool,
+}
+
+impl Desks {
+    /// The place here of a desktop of that number.
+    pub fn find(&self, number: usize) -> Option<usize> {
+        self.numbers.iter().position(|&n| n == number)
+    }
 }
 
 /// What a window shows, kept by the server.
@@ -247,7 +268,14 @@ impl X {
                 w: m.width.into(),
                 h: m.height.into(),
             };
-            Ok(all.monitors.iter().map(area).collect())
+            let mut found: Vec<Area> = Vec::new();
+            for area in all.monitors.iter().map(area) {
+                // Two may show the same.
+                if !found.contains(&area) {
+                    found.push(area);
+                }
+            }
+            Ok(found)
         };
         if let Ok(all) = told()
             && !all.is_empty()
@@ -344,6 +372,37 @@ impl X {
             .collect();
         let current = self.first(self.root, a._NET_CURRENT_DESKTOP).unwrap_or(0);
         (names, current as usize)
+    }
+
+    /// The desktops of a monitor. Where monitors have their own, the
+    /// viewport of each is told to be its monitor's corner.
+    pub fn desks(&self, monitor: Area) -> Desks {
+        let a = &self.a;
+        let (names, current) = self.desktops();
+        let corners = self.words(self.root, a._NET_DESKTOP_VIEWPORT);
+        let corners = corners.as_chunks::<2>().0;
+        let own = corners.len() == names.len() && corners.iter().any(|c| *c != corners[0]);
+        let here = |c: &[u32; 2]| (c[0] as i32, c[1] as i32) == (monitor.x, monitor.y);
+        let numbers: Vec<usize> = (0..names.len())
+            .filter(|&n| !own || here(&corners[n]))
+            .collect();
+        if !own || numbers.is_empty() {
+            return Desks {
+                numbers: (0..names.len()).collect(),
+                names,
+                current,
+                own: false,
+            };
+        }
+        let shown = self.words(self.root, a._PAW_SHOWN_DESKTOPS);
+        let shown = std::iter::once(current).chain(shown.into_iter().map(|n| n as usize));
+        let place = |n: usize| numbers.iter().position(|&m| m == n);
+        Desks {
+            names: numbers.iter().map(|&n| names[n].clone()).collect(),
+            current: shown.into_iter().find_map(place).unwrap_or(0),
+            numbers,
+            own,
+        }
     }
 
     /// A window; a popup is placed as asked and has no frame, and is

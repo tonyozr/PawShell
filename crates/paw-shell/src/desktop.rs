@@ -57,6 +57,9 @@ pub struct DesktopView {
     /// The display this desktop is on (platform id): its background may be
     /// its own.
     monitor: Option<String>,
+    /// The same as [`crate::screens`] has it. None: this is the main
+    /// desktop, always on the primary one.
+    screen: Option<u64>,
     /// The frame last fitted to the display (physical px): the window
     /// follows its display's size (a resolution or scale change).
     frame: Option<(i32, i32, i32, i32)>,
@@ -81,9 +84,30 @@ const SLOT_MAIN_MENU: usize = usize::MAX;
 const FIRST_TITLE_SLOT: usize = 2;
 
 impl DesktopView {
-    /// The desktop is on the display `monitor` (platform id).
-    pub fn on_monitor(mut self, monitor: String) -> Self {
-        self.monitor = Some(monitor);
+    /// Learns the name of the monitor the desktop is on. Asked for again and
+    /// again: the main desktop goes to another monitor when that becomes the
+    /// primary one.
+    pub fn follow_monitor(&mut self, cx: &mut Context<Self>) {
+        let id = self.screen.or_else(crate::screens::primary_id);
+        let monitor = id.and_then(platform::monitor_name);
+        if let Some(widgets) = &self.widgets {
+            let monitor = monitor.clone();
+            widgets.update(cx, |w, cx| w.follow_monitor(monitor, cx));
+        }
+        if monitor == self.monitor {
+            return;
+        }
+        self.monitor = monitor.clone();
+        if let Some(monitor) = monitor {
+            self.state
+                .update(cx, |state, cx| state.add_monitor(monitor, cx));
+        }
+        cx.notify();
+    }
+
+    /// It is not the main one, but that of another monitor.
+    pub fn beside(mut self, screen: Option<u64>) -> Self {
+        self.screen = screen;
         self
     }
 
@@ -91,11 +115,9 @@ impl DesktopView {
     /// display is gone), when there are widgets (our X server runs).
     pub fn with_widgets(mut self, primary: bool, cx: &mut Context<Self>) -> Self {
         if let Some(widgets) = crate::widgets::widgets(cx) {
-            let (state, monitor) = (self.state.clone(), self.monitor.clone());
+            let state = self.state.clone();
             self.widgets =
-                Some(cx.new(|cx| {
-                    crate::widgets::WidgetsView::new(widgets, state, monitor, primary, cx)
-                }));
+                Some(cx.new(|cx| crate::widgets::WidgetsView::new(widgets, state, primary, cx)));
         }
         self
     }
@@ -110,6 +132,7 @@ impl DesktopView {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let ticked = this.update(cx, |view, cx| {
                     view.state.update(cx, |state, cx| state.wallpaper_tick(cx));
+                    view.follow_monitor(cx);
                     cx.notify();
                 });
                 if ticked.is_err() {
@@ -181,6 +204,7 @@ impl DesktopView {
             _clock: clock,
             _keyboard_poll: keyboard_poll,
             monitor: None,
+            screen: None,
             frame: None,
             widgets: None,
             x_desktop: Default::default(),
@@ -291,7 +315,7 @@ impl DesktopView {
             menu.close(cx);
         }
         // With no app active it is the Desktop's menu (and the paw's).
-        let ctx = AppMenus::of(&self.state, cx);
+        let ctx = AppMenus::of(&self.state, self.screen, cx);
         let items = ctx.as_one_menu();
         let origin = window.bounds().origin;
         let (runner, loader, finder) = (ctx.clone(), ctx.clone(), ctx.clone());
@@ -425,7 +449,7 @@ impl DesktopView {
     fn show_menu(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
         let anchor = self.menu_anchor(slot, window);
         let state = self.state.clone();
-        let ctx = AppMenus::of(&state, cx);
+        let ctx = AppMenus::of(&state, self.screen, cx);
         let (active, backend) = (ctx.active, ctx.backend.clone());
         let bar = bar_titles(&ctx.titles);
 
@@ -540,10 +564,11 @@ const CMD_ABOUT: u64 = 7;
 const CMD_TASK_MANAGER: u64 = 8;
 const CMD_SETTINGS_FILE: u64 = 9;
 const CMD_DISCOVER: u64 = 14;
+const CMD_SPLIT_SCREEN: u64 = 15;
 
 /// The paw menu.
 fn shell_menu() -> Vec<MenuItem> {
-    vec![
+    let mut items = vec![
         MenuItem::command("Apps…", CMD_APPS).shortcut(APPS_SHORTCUT),
         MenuItem::separator(),
         MenuItem::command("System Settings…", CMD_SYSTEM_SETTINGS),
@@ -567,7 +592,24 @@ fn shell_menu() -> Vec<MenuItem> {
         MenuItem::separator(),
         MenuItem::command("Discover PawShell…", CMD_DISCOVER),
         MenuItem::command("About PawShell", CMD_ABOUT),
-    ]
+    ];
+    if split_screen().is_some() {
+        // A group of its own, after Reload Settings.
+        let reload = paw_core::MenuItemKind::Command(CMD_RELOAD);
+        let after = items.iter().position(|i| i.kind == reload);
+        let at = after.map_or(0, |i| i + 1);
+        items.insert(at, MenuItem::separator());
+        items.insert(at + 1, MenuItem::command("Split Screen…", CMD_SPLIT_SCREEN));
+    }
+    items
+}
+
+/// The program that splits the screen into several monitors, if it is
+/// installed: it is built apart (experiments/split-screen).
+fn split_screen() -> Option<std::path::PathBuf> {
+    let name = format!("pawsplit{}", std::env::consts::EXE_SUFFIX);
+    let path = std::env::current_exe().ok()?.with_file_name(name);
+    path.exists().then_some(path)
 }
 
 /// Shown next to "Apps…"; the key only works in shell mode (otherwise
@@ -577,14 +619,16 @@ const APPS_SHORTCUT: &str = "⊞";
 const TASK_MANAGER_SHORTCUT: &str = "⌃⇧⎋";
 
 thread_local! {
-    /// The menu bar's clock, on the screen.
-    static CLOCK: Cell<Option<Bounds<Pixels>>> = const { Cell::new(None) };
+    /// The menu bars' clocks, on the screen, by their desktops' `screen`.
+    static CLOCKS: RefCell<HashMap<Option<u64>, Bounds<Pixels>>> = RefCell::default();
 }
 
-/// Notification Center, under the clock.
+/// Notification Center, under the clock of the monitor with the pointer.
 pub fn toggle_center(cx: &mut App) {
     menu::close_all(cx);
-    if let Some(anchor) = CLOCK.get() {
+    let here = platform::cursor_position().and_then(crate::screens::under);
+    let anchor = CLOCKS.with_borrow(|all| all.get(&here).or(all.get(&None)).copied());
+    if let Some(anchor) = anchor {
         crate::center::toggle(anchor, cx);
     }
 }
@@ -600,6 +644,13 @@ fn run_shell_command(id: u64, state: &Entity<ShellState>, cx: &mut App) {
             platform::open_system_settings();
         }
         CMD_TASK_MANAGER => platform::open_task_manager(),
+        CMD_SPLIT_SCREEN => {
+            if let Some(path) = split_screen()
+                && let Err(err) = std::process::Command::new(&path).spawn()
+            {
+                log::error!("{}: {err}", path.display());
+            }
+        }
         CMD_RELOAD => {
             state.update(cx, |s, cx| s.reload_config(cx));
             crate::desktop_files::start(state.clone(), cx);
@@ -726,21 +777,17 @@ struct AppMenus {
 }
 
 impl AppMenus {
-    /// The menus of the app that has the focus.
-    fn of(state: &Entity<ShellState>, cx: &App) -> Rc<Self> {
+    /// The menus of the app that has the focus, or had it last on this
+    /// monitor.
+    fn of(state: &Entity<ShellState>, screen: Option<u64>, cx: &App) -> Rc<Self> {
         let s = state.read(cx);
-        let active = s.active_window().map(|w| w.id);
+        let bar = s.bar_on(screen);
+        let active = bar.window.filter(|id| s.window_info(*id).is_some());
         let backend = active.and_then(|id| s.backends.get(id.backend).cloned());
-        let extras = s
-            .menu_extras
-            .as_ref()
-            .filter(|(w, _)| Some(*w) == active)
-            .map(|(_, e)| e.clone())
-            .unwrap_or_default();
         let windows: Vec<(WindowId, String)> = s
             .dock_items()
             .into_iter()
-            .find(|item| item.active)
+            .find(|item| active.is_some_and(|id| item.windows.contains(&id)))
             .map(|item| item.windows)
             .unwrap_or_default()
             .into_iter()
@@ -750,12 +797,12 @@ impl AppMenus {
             state: state.clone(),
             active,
             backend,
-            name: s
-                .active_app_name()
+            name: active
+                .and_then(|id| s.app_name_of(id))
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| DESKTOP_NAME.into()),
-            titles: s.menu_titles.clone(),
-            extras,
+            titles: bar.titles,
+            extras: bar.extras,
             windows,
         })
     }
@@ -1200,6 +1247,9 @@ impl DesktopView {
 impl DesktopView {
     /// The whole display this desktop is on, in physical px.
     fn display_frame(&self, window: &Window, cx: &App) -> Option<(i32, i32, i32, i32)> {
+        if let Some(frame) = crate::screens::frame(self.screen) {
+            return Some(frame);
+        }
         let screen = window.display(cx)?.bounds();
         let scale = window.scale_factor();
         Some((
@@ -1213,7 +1263,7 @@ impl DesktopView {
     /// The menu bar's colours go by the primary display, if this is on it.
     fn tell_primary_display(&self, window: &Window, cx: &mut Context<Self>) {
         let here = window.display(cx).map(|d| d.id());
-        if here == cx.primary_display().map(|d| d.id()) {
+        if self.screen.is_none() && here == cx.primary_display().map(|d| d.id()) {
             let scale = window.scale_factor();
             self.state
                 .update(cx, |state, cx| state.primary_display_changed(scale, cx));
@@ -1254,6 +1304,7 @@ impl Render for DesktopView {
             self.x_desktop.layer(&ids, origin, window, cx)
         };
         let unseen = crate::notify::history(cx).read(cx).unseen > 0;
+        let screen = self.screen;
         let state = self.state.read(cx);
         let bar_colors = MenuBarColors::over(state.bright_menubar);
         let config = &state.config.menubar;
@@ -1311,13 +1362,13 @@ impl Render for DesktopView {
             ));
 
         // No app active: the Desktop's own menu, as the Finder's on the Mac.
-        let desktop = state.active_app_name().is_none();
-        let name = state
-            .active_app_name()
-            .unwrap_or_else(|| DESKTOP_NAME.into());
+        let app = state.bar_on(self.screen);
+        let name = app.window.and_then(|id| state.app_name_of(id));
+        let desktop = name.is_none();
+        let name = name.unwrap_or_else(|| DESKTOP_NAME.into());
         bar = bar.child(menu_item(SLOT_APP, name.into_any_element(), true));
         if !desktop {
-            for (i, (title, _)) in bar_titles(&state.menu_titles).into_iter().enumerate() {
+            for (i, (title, _)) in bar_titles(&app.titles).into_iter().enumerate() {
                 bar = bar.child(menu_item(
                     FIRST_TITLE_SLOT + i,
                     title.into_any_element(),
@@ -1704,7 +1755,8 @@ impl Render for DesktopView {
                     canvas(
                         move |b, window, _| {
                             let origin = window.bounds().origin + b.origin;
-                            CLOCK.set(Some(Bounds { origin, ..b }));
+                            let clock = Bounds { origin, ..b };
+                            CLOCKS.with_borrow_mut(|all| all.insert(screen, clock));
                         },
                         |_, _, _, _| {},
                     )

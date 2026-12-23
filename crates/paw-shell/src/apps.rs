@@ -140,7 +140,7 @@ fn open(cx: &mut App) {
 pub fn open_with_query(query: String, cx: &mut App) {
     let catalog = catalog(cx);
     refresh(cx);
-    let Some(display) = cx.primary_display() else {
+    let Some(display) = crate::screens::here(cx) else {
         return;
     };
     let screen = display.bounds();

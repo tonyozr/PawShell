@@ -15,6 +15,7 @@ x11rb::atom_manager! {
         _NET_SUPPORTED,
         _NET_CLIENT_LIST,
         _NET_ACTIVE_WINDOW,
+        _NET_CLIENT_LIST_STACKING,
         _NET_CLOSE_WINDOW,
         _NET_WM_NAME,
         _NET_WM_ICON,

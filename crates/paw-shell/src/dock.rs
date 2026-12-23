@@ -212,6 +212,12 @@ type ShapeKey = (
 pub struct DockView {
     state: Entity<ShellState>,
     handle: NativeHandle,
+    /// The monitor it is on; `None` for the primary.
+    screen: Option<u64>,
+    /// It was called to another one: it slides away, and out there.
+    jump: Option<u64>,
+    /// The pointer was at the lower edge of that one.
+    edge: Option<u64>,
     /// Last frame given to the window (physical px, screen coordinates).
     frame: Option<(i32, i32, i32, i32)>,
     /// Last shape given to the window.
@@ -307,6 +313,9 @@ impl DockView {
         DockView {
             state,
             handle,
+            screen: None,
+            jump: None,
+            edge: None,
             frame: None,
             shape: None,
             origin: (0., 0.),
@@ -377,29 +386,31 @@ impl DockView {
                 }
             }),
             _fullscreen_poll: cx.spawn(async move |this, cx| {
-                let mut screen = None;
+                let mut screens = Vec::new();
                 let mut checked = Instant::now();
                 loop {
-                    let interval = if screen.is_some() {
+                    let interval = if !screens.is_empty() || platform::monitors().len() > 1 {
                         Duration::from_millis(50)
                     } else {
                         FULLSCREEN_POLL
                     };
                     cx.background_executor().timer(interval).await;
-                    if screen.is_none() || checked.elapsed() >= FULLSCREEN_POLL {
-                        screen = platform::fullscreen_screen();
+                    if screens.is_empty() || checked.elapsed() >= FULLSCREEN_POLL {
+                        screens = platform::fullscreen_screens();
                         checked = Instant::now();
                     }
                     let cursor = platform::cursor_position();
                     let alive = this.update(cx, |this, cx| {
-                        let covered = match (screen, this.frame) {
-                            (Some((x, y, w, h)), Some((fx, fy, fw, fh))) => {
-                                // The bottom shadow can extend past the display at zero margin.
-                                let (px_, py) = (fx + fw / 2, fy + fh / 2);
-                                px_ >= x && px_ < x + w && py >= y && py < y + h
-                            }
-                            _ => false,
-                        };
+                        this.follow_calls(cursor, cx);
+                        // The bottom shadow can extend past the display at zero margin.
+                        let middle = this.frame.map(|(x, y, w, h)| (x + w / 2, y + h / 2));
+                        let screen = middle.and_then(|(mx, my)| {
+                            let holds = |s: &&platform::Frame| {
+                                mx >= s.0 && mx < s.0 + s.2 && my >= s.1 && my < s.1 + s.3
+                            };
+                            screens.iter().find(holds).copied()
+                        });
+                        let covered = screen.is_some();
                         // Keep the dock open across the bottom margin and
                         // the space used by magnified icons.
                         let revealed = covered
@@ -436,15 +447,66 @@ impl DockView {
         }
     }
 
+    /// Whether the pointer calls the dock to another monitor, by the place
+    /// where a hidden dock comes out.
+    fn follow_calls(&mut self, cursor: Option<(i32, i32)>, cx: &mut Context<Self>) {
+        let monitors = platform::monitors();
+        if let Some(id) = self.screen
+            && !monitors.is_empty()
+            && !monitors.iter().any(|m| m.id == id)
+        {
+            // Its monitor is gone.
+            (self.screen, self.jump) = (None, None);
+            cx.notify();
+        }
+        let here = self.screen.or_else(crate::screens::primary_id);
+        let called = cursor.zip(self.frame).and_then(|((x, y), dock)| {
+            let id = crate::screens::under((x, y))?;
+            let (mx, my, mw, mh) = crate::screens::frame(Some(id))?;
+            let off = (x - (mx + mw / 2)).abs();
+            (Some(id) != here && y >= my + mh - 3 && off <= dock.2 / 2).then_some(id)
+        });
+        let called = called.filter(|_| self.jump.is_none() && !self.dragged);
+        // Seen there twice: not on the way to a monitor below.
+        if called.is_some() && called == self.edge {
+            self.jump = called;
+            self.edge = None;
+            cx.notify();
+        } else {
+            self.edge = called;
+        }
+    }
+
+    /// Out of sight on the old monitor: over to the new one.
+    fn land(&mut self) {
+        let Some(id) = self.jump.take() else {
+            return;
+        };
+        self.screen = (Some(id) != crate::screens::primary_id()).then_some(id);
+        (self.fullscreen, self.edge_revealed) = (false, false);
+        let handle = self.handle;
+        #[cfg(windows)]
+        if let platform::NativeHandle::Win32(hwnd) = handle {
+            paw_win32::shell_role::raise_dock(hwnd);
+        }
+        let _ = handle;
+    }
+
     /// Places the window (centred at the bottom of the display) and cuts
     /// its shape down to `shape`. Both outside of rendering: moving a
     /// window sends it messages.
     fn place(&mut self, w: f32, h: f32, shape: ShapeKey, window: &Window, cx: &mut Context<Self>) {
-        let Some(display) = window.display(cx) else {
-            return;
-        };
-        let screen = display.bounds();
         let scale = window.scale_factor();
+        let screen = match crate::screens::frame(self.screen) {
+            Some((x, y, w, h)) => gpui::Bounds {
+                origin: point(px(x as f32 / scale), px(y as f32 / scale)),
+                size: gpui::size(px(w as f32 / scale), px(h as f32 / scale)),
+            },
+            None => match window.display(cx) {
+                Some(display) => display.bounds(),
+                None => return,
+            },
+        };
         let margin = self.state.read(cx).config.dock.bottom_margin - SHADOW_PAD;
         let x = (f32::from(screen.origin.x) + (f32::from(screen.size.width) - w) / 2.).round();
         let y = f32::from(screen.origin.y) + f32::from(screen.size.height) - margin - h;
@@ -2184,17 +2246,20 @@ impl Render for DockView {
             if self.pointer.is_some() { 1. } else { 0. },
             MAGNIFY,
         );
-        let hide_target = if self.fullscreen && !self.edge_revealed && !self.dragged {
-            1.
-        } else {
-            0.
-        };
+        if self.slide_phase >= 1. {
+            self.land();
+        }
+        let away = self.fullscreen && !self.edge_revealed && !self.dragged;
+        let hide_target = if away || self.jump.is_some() { 1. } else { 0. };
         // Reverse along the same curve if the pointer leaves mid-slide.
         if let Some(last) = self.slide_frame {
-            let step = now.saturating_duration_since(last).as_secs_f32() / SLIDE.as_secs_f32();
+            let haste = if self.jump.is_some() { 2. } else { 1. };
+            let step =
+                haste * now.saturating_duration_since(last).as_secs_f32() / SLIDE.as_secs_f32();
             self.slide_phase += (hide_target - self.slide_phase).clamp(-step, step);
         }
-        self.slide_frame = (self.slide_phase != hide_target).then_some(now);
+        let going = self.slide_phase != hide_target || self.jump.is_some();
+        self.slide_frame = going.then_some(now);
         let hide = self.slide_offset();
         let busy =
             self.tip_hidden || self.pressed.is_some() || self.dragged || self.drop_at.is_some();

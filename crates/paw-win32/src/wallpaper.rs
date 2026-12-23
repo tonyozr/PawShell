@@ -252,15 +252,9 @@ pub fn monitors() -> Vec<(String, windows::Win32::Foundation::RECT)> {
     list.into_iter().map(|(id, rect, _)| (id, rect)).collect()
 }
 
-/// The display a window is on, named as in [`monitors`].
-pub fn monitor_of(hwnd: isize) -> Option<String> {
-    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
-    let monitor = unsafe {
-        MonitorFromWindow(
-            windows::Win32::Foundation::HWND(hwnd as *mut _),
-            MONITOR_DEFAULTTONEAREST,
-        )
-    };
+/// A display by its handle, named as in [`monitors`].
+pub fn name_of(monitor: u64) -> Option<String> {
+    let monitor = windows::Win32::Graphics::Gdi::HMONITOR(monitor as usize as *mut _);
     describe(monitor).map(|(id, _, _)| id)
 }
 

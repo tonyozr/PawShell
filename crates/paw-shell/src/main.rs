@@ -17,6 +17,7 @@ mod motion;
 mod notify;
 mod pictures;
 mod platform;
+mod screens;
 mod settings;
 mod sound;
 mod state;
@@ -414,57 +415,17 @@ fn open_surfaces(state: gpui::Entity<ShellState>, cx: &mut App) -> anyhow::Resul
     } else {
         watch_launcher_key(cx);
     }
-    let primary = cx.primary_display().map(|d| d.id());
     let immersive = state.read(cx).config.windows.immersive_shell;
 
-    // A desktop (wallpaper + menu bar) on every display.
-    for display in cx.displays() {
-        let bounds = display.bounds();
-        let is_primary = Some(display.id()) == primary;
-        let state = state.clone();
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: None,
-                focus: false,
-                show: true,
-                kind: WindowKind::PopUp,
-                is_movable: false,
-                is_resizable: false,
-                is_minimizable: false,
-                display_id: Some(display.id()),
-                app_id: Some("pawshell".into()),
-                ..Default::default()
-            },
-            move |window, cx| {
-                let handle = platform::native_handle(window);
-                platform::apply_role(handle, ShellRole::Desktop);
-                // Not from in here: moving a window sends it messages.
-                cx.spawn(async move |_| platform::fill_monitor(handle))
-                    .detach();
-                if is_primary && !companion {
-                    platform::enter_shell_mode(handle, immersive);
-                }
-                if let Some(monitor) = platform::monitor_of(handle) {
-                    state.update(cx, |state, cx| state.add_monitor(monitor.clone(), cx));
-                    cx.new(|cx| {
-                        DesktopView::new(state, window, cx)
-                            .on_monitor(monitor)
-                            .with_widgets(is_primary, cx)
-                    })
-                } else {
-                    cx.new(|cx| DesktopView::new(state, window, cx).with_widgets(is_primary, cx))
-                }
-            },
-        )
-        .detach_and_log_err(cx);
-    }
+    // A desktop (wallpaper + menu bar) on every monitor.
+    let all = screens::all(cx);
+    let main = *all.first().ok_or_else(|| anyhow::anyhow!("no display"))?;
+    let shell = (!companion).then_some(immersive);
+    open_desktop(main, None, shell, state.clone(), cx).detach_and_log_err(cx);
+    follow_monitors(state.clone(), cx);
 
-    // The dock, on the primary display.
-    let display = cx
-        .primary_display()
-        .ok_or_else(|| anyhow::anyhow!("no display"))?;
-    let screen = display.bounds();
+    // The dock, on the primary monitor first.
+    let screen = main.bounds();
     let (icon, margin) = {
         let config = &state.read(cx).config.dock;
         (config.icon_size, config.bottom_margin)
@@ -489,7 +450,7 @@ fn open_surfaces(state: gpui::Entity<ShellState>, cx: &mut App) -> anyhow::Resul
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,
-            display_id: Some(display.id()),
+            display_id: Some(main.id()),
             // Drawn glass: the system blur cannot follow the dock's rounded shape.
             window_background: WindowBackgroundAppearance::Transparent,
             app_id: Some("pawshell".into()),
@@ -503,6 +464,88 @@ fn open_surfaces(state: gpui::Entity<ShellState>, cx: &mut App) -> anyhow::Resul
     )
     .detach_and_log_err(cx);
     Ok(())
+}
+
+/// A monitor's desktop. The main one (`beside` is none) is the shell's
+/// window for the platform (`shell`: whether with the immersive one), and
+/// stays on the primary monitor whichever that is.
+fn open_desktop(
+    screen: screens::Screen,
+    beside: Option<u64>,
+    shell: Option<bool>,
+    state: gpui::Entity<ShellState>,
+    cx: &mut App,
+) -> gpui::Task<anyhow::Result<gpui::WindowHandle<DesktopView>>> {
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(screen.bounds())),
+            titlebar: None,
+            focus: false,
+            show: true,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            display_id: Some(screen.id()),
+            app_id: Some("pawshell".into()),
+            ..Default::default()
+        },
+        move |window, cx| {
+            let handle = platform::native_handle(window);
+            platform::apply_role(handle, ShellRole::Desktop);
+            // Not from in here: moving a window sends it messages.
+            if let Some(frame) = screens::frame(beside) {
+                cx.spawn(async move |_| platform::fill_monitor(handle, frame))
+                    .detach();
+            }
+            if let Some(immersive) = shell {
+                platform::enter_shell_mode(handle, immersive);
+            }
+            cx.new(|cx| {
+                let view = DesktopView::new(state, window, cx).beside(beside);
+                let mut view = view.with_widgets(beside.is_none(), cx);
+                view.follow_monitor(cx);
+                view
+            })
+        },
+    )
+}
+
+/// The other monitors' desktops come and go with them, and each menu bar
+/// keeps to the app on its monitor.
+fn follow_monitors(state: gpui::Entity<ShellState>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let mut open: Vec<(u64, gpui::WindowHandle<DesktopView>)> = Vec::new();
+        loop {
+            let all = cx.update(|cx| screens::all(cx));
+            let others = all.get(1..).unwrap_or_default();
+            open.retain(|(id, window)| {
+                let there = others.iter().any(|s| s.monitor == *id);
+                if !there {
+                    log::info!("a monitor is gone: its desktop is closed");
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                }
+                there
+            });
+            for screen in others {
+                let id = screen.monitor;
+                if open.iter().any(|(known, _)| *known == id) {
+                    continue;
+                }
+                let state = state.clone();
+                let task = cx.update(|cx| open_desktop(*screen, Some(id), None, state, cx));
+                match task.await {
+                    Ok(window) => open.push((id, window)),
+                    Err(err) => log::error!("another monitor's desktop: {err:#}"),
+                }
+            }
+            cx.update(|cx| state.update(cx, |state, cx| state.follow_monitors(cx)));
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(1))
+                .await;
+        }
+    })
+    .detach();
 }
 
 thread_local! {

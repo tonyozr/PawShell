@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use paw_xserver::draw::Op;
-use paw_xserver::native::{Action, Desktops, Native, NativeWindow, Rect};
+use paw_xserver::native::{Action, Desktops, Native, NativeWindow, OwnDesktops, Rect};
 use paw_xserver::{HostEvent, Pointer, Server};
 
 struct Platform {
@@ -19,6 +19,10 @@ struct Platform {
     desktops: Mutex<Vec<String>>,
     bare: Mutex<bool>,
     acted: Mutex<Vec<(u64, String)>>,
+    /// The screen is two monitors, 500 wide each; window 1 is on the left
+    /// one, window 2 on the right one.
+    two: bool,
+    own: Mutex<Option<OwnDesktops>>,
 }
 
 impl Default for Platform {
@@ -31,6 +35,8 @@ impl Default for Platform {
             desktops: Mutex::new(vec!["Desktop 1".into(), "Desktop 2".into()]),
             bare: Mutex::default(),
             acted: Mutex::default(),
+            two: false,
+            own: Mutex::default(),
         }
     }
 }
@@ -44,6 +50,18 @@ impl Native for Platform {
             h: 600,
         }
     }
+    fn monitors(&self) -> Vec<Rect> {
+        let half = |x| Rect {
+            x,
+            y: 0,
+            w: 500,
+            h: 600,
+        };
+        match self.two {
+            true => vec![half(0), half(500)],
+            false => vec![self.screen()],
+        }
+    }
     fn windows(&self) -> Vec<NativeWindow> {
         let window = |id: u64, app: &str| NativeWindow {
             id,
@@ -51,7 +69,11 @@ impl Native for Platform {
             app: app.into(),
             pid: 7,
             rect: Rect {
-                x: 100 * id as i32,
+                x: if self.two {
+                    500 * id as i32 - 400
+                } else {
+                    100 * id as i32
+                },
                 y: 50,
                 w: 300,
                 h: 200,
@@ -97,6 +119,7 @@ impl Native for Platform {
         Some(Desktops {
             current: *self.current.lock().unwrap(),
             names: self.desktops.lock().unwrap().clone(),
+            own: self.own.lock().unwrap().clone(),
         })
     }
     fn set_desktop_count(&self, count: u32) {
@@ -446,5 +469,102 @@ fn windows_are_dragged_between_desktops() {
     assert!(server.toplevel(view).is_some());
     let acted = platform.acted.lock().unwrap().clone();
     assert!(acted.iter().all(|(_, what)| what == "Raise"), "{acted:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Two monitors: an overview on each, with the windows and the desktops
+/// there; they go together.
+#[test]
+fn every_monitor_has_its_overview() {
+    let platform = Arc::new(Platform {
+        two: true,
+        on: Mutex::new([0, 0]),
+        // They are short: the pictures are small.
+        desktops: Mutex::new(vec!["One".into(), "Two".into()]),
+        ..Platform::default()
+    });
+    let move_to = |x, y| *platform.pointer.lock().unwrap() = (x, y);
+    move_to(300, 300);
+    let server = paw_xserver::start(platform.clone()).expect("server");
+    let events = server.host_events();
+    let dir = config("monitors");
+    std::fs::write(dir.join("hot-corners.toml"), "enabled = true\n").unwrap();
+    let _program = Program(
+        Command::new(env!("CARGO_BIN_EXE_paw-corners"))
+            .env("DISPLAY", &server.env)
+            .env("XAUTHORITY", &server.xauthority)
+            .env("PAWSHELL_CONFIG", dir.join("config.toml"))
+            .spawn()
+            .unwrap(),
+    );
+    until("a tray icon", || match events.try_recv() {
+        Ok(HostEvent::Tray(id)) => Some(id),
+        _ => None,
+    });
+    let open = || {
+        move_to(300, 300);
+        std::thread::sleep(Duration::from_millis(300));
+        move_to(0, 599);
+        let mut views = Vec::new();
+        until("two overviews", || {
+            if let Ok(HostEvent::Mapped(id)) = events.try_recv()
+                && let Some(top) = server.toplevel(id)
+                && top.title == "Hot Corners overview"
+            {
+                assert_eq!((top.width, top.height), (500, 600));
+                views.push(id);
+            }
+            (views.len() == 2).then_some(())
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        let texts = [views[0], views[1]].map(|v| shown(&server, v).0);
+        // First the one asked for.
+        ([views[0], views[1]], texts)
+    };
+    let gone = |views: [u32; 2]| {
+        until("both gone", || {
+            (views.iter().all(|&v| server.toplevel(v).is_none())).then_some(())
+        });
+    };
+    // Desktops of all monitors: both show them, each its own windows.
+    let (views, [left, right]) = open();
+    assert!(
+        left.contains("Окно 1") && !left.contains("Окно 2"),
+        "{left}"
+    );
+    assert!(
+        right.contains("Окно 2") && !right.contains("Окно 1"),
+        "{right}"
+    );
+    for text in [&left, &right] {
+        assert!(text.contains("One") && text.contains("Two"));
+    }
+    // Something chosen in one is it for both.
+    click(&server, views[1], 1, 250, 330);
+    gone(views);
+    let acted = platform.acted.lock().unwrap().clone();
+    assert!(acted.contains(&(2, "Focus".to_string())), "{acted:?}");
+
+    // Monitors with desktops of their own: 1 and 3 on the left, 2 right.
+    platform.desktops.lock().unwrap().push("Tri".into());
+    *platform.own.lock().unwrap() = Some(OwnDesktops {
+        monitors: vec![0, 1, 0],
+        shown: vec![0, 1],
+    });
+    *platform.on.lock().unwrap() = [2, 1];
+    let (views, [left, right]) = open();
+    assert!(left.contains("One") && left.contains("Tri"), "{left}");
+    assert!(!left.contains("Two") && left.contains("No open windows"));
+    assert!(
+        !right.contains("One") && right.contains("Окно 2"),
+        "{right}"
+    );
+    // The left one's second picture is the third desktop.
+    click(&server, views[0], 1, 290, 50);
+    until("the third desktop", || {
+        (*platform.current.lock().unwrap() == 2).then_some(())
+    });
+    platform.own.lock().unwrap().as_mut().unwrap().shown[0] = 2;
+    gone(views);
     let _ = std::fs::remove_dir_all(dir);
 }

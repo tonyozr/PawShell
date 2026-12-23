@@ -16,6 +16,107 @@ unsafe extern "system" {
     fn SetShellWindow(hwnd: HWND) -> windows::core::BOOL;
 }
 
+/// A monitor, in physical px.
+#[derive(Clone, Copy, Debug)]
+pub struct Monitor {
+    pub handle: u64,
+    /// Its place, or a part of it.
+    pub rect: RECT,
+    pub whole: RECT,
+    pub primary: bool,
+}
+
+/// The monitors, the primary first. Development aid: with
+/// `PAWSHELL_DEMO_MONITORS` set the primary one is told as two, its halves.
+pub fn monitors() -> Vec<Monitor> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    };
+    unsafe extern "system" fn each(
+        monitor: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        list: LPARAM,
+    ) -> windows::core::BOOL {
+        let list = unsafe { &mut *(list.0 as *mut Vec<Monitor>) };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            list.push(Monitor {
+                handle: monitor.0 as u64,
+                rect: info.rcMonitor,
+                whole: info.rcMonitor,
+                primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
+            });
+        }
+        true.into()
+    }
+    let mut list: Vec<Monitor> = Vec::new();
+    let _ = unsafe { EnumDisplayMonitors(None, None, Some(each), LPARAM(&raw mut list as isize)) };
+    if let Some(hidden) = split_panel() {
+        list.retain(|m| m.rect != hidden);
+    }
+    list.sort_by_key(|m| !m.primary);
+    if std::env::var_os("PAWSHELL_DEMO_MONITORS").is_some()
+        && let Some(first) = list.first_mut()
+    {
+        let middle = (first.rect.left + first.rect.right) / 2;
+        let mut second = *first;
+        second.primary = false;
+        first.rect.right = middle;
+        second.rect.left = middle;
+        list.insert(1, second);
+    }
+    list
+}
+
+/// Where the panel is while Split Screen (experiments/split-screen) shows its
+/// monitors on it: a monitor still, but nobody sees what is there. The window
+/// of the split has the areas as its name, "x,y,w,h;…", and the panel begins
+/// where they end.
+fn split_panel() -> Option<RECT> {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowTextW};
+    let mut name = [0; 400];
+    let n = unsafe {
+        let window = FindWindowW(windows::core::w!("PawSplitSession"), None).ok()?;
+        GetWindowTextW(window, &mut name)
+    };
+    panel_of(&String::from_utf16_lossy(&name[..n as usize]))
+}
+
+fn panel_of(areas: &str) -> Option<RECT> {
+    let (mut w, mut h) = (0, 0);
+    for area in areas.split(';') {
+        let numbers: Vec<i32> = area.split(',').filter_map(|n| n.parse().ok()).collect();
+        if let [x, y, width, height] = numbers[..] {
+            w = w.max(x.checked_add(width)?);
+            h = h.max(y.checked_add(height)?);
+        }
+    }
+    (w > 0 && h > 0).then_some(RECT {
+        left: w,
+        top: h,
+        right: w.checked_mul(2)?,
+        bottom: h.checked_mul(2)?,
+    })
+}
+
+/// The middle of a window that is on the screen.
+pub fn window_middle(raw: u64) -> Option<(i32, i32)> {
+    let window = HWND(raw as usize as *mut _);
+    let mut r = RECT::default();
+    unsafe {
+        if IsIconic(window).as_bool() {
+            return None;
+        }
+        GetWindowRect(window, &mut r).ok()?;
+    }
+    Some(((r.left + r.right) / 2, (r.top + r.bottom) / 2))
+}
+
 /// The wallpaper Windows is configured to show, if it is an image file.
 pub fn wallpaper_path() -> Option<PathBuf> {
     let mut buf = [0u16; 1024];
@@ -233,6 +334,82 @@ pub fn next_keyboard_layout() {
     }
 }
 
+/// The monitors (physical px) with a full-screen app on top. Where the
+/// active window is, it decides; on the others the topmost app window does:
+/// a film goes on there while something else is worked with.
+pub fn fullscreen_monitors() -> Vec<RECT> {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    let active = unsafe { GetForegroundWindow() };
+    let mut found: Vec<RECT> = fullscreen_monitor().into_iter().collect();
+    let all = monitors();
+    if all.len() < 2 || active.0.is_null() {
+        return found;
+    }
+    let on = |window| unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST).0 as u64 };
+    let mut left: Vec<Monitor> = all;
+    left.retain(|m| m.handle != on(active));
+    // From the top down.
+    let mut next = unsafe { GetTopWindow(None) }.ok();
+    while let Some(window) = next.filter(|_| !left.is_empty()) {
+        next = unsafe { GetWindow(window, GW_HWNDNEXT) }.ok();
+        if !is_app_window(window) {
+            continue;
+        }
+        let handle = on(window);
+        let Some(i) = left.iter().position(|m| m.handle == handle) else {
+            continue;
+        };
+        let covers = covers_untitled(window, &left[i].rect);
+        let style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32;
+        if covers {
+            found.push(left[i].rect);
+        } else if style & WS_EX_TOPMOST.0 != 0 {
+            // A small window kept above others says nothing of them.
+            continue;
+        }
+        left.remove(i);
+    }
+    found
+}
+
+/// Seen, of another program, and not an overlay or a helper.
+fn is_app_window(window: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    unsafe {
+        if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() {
+            return false;
+        }
+        let style = GetWindowLongW(window, GWL_EXSTYLE) as u32;
+        let aside = WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0;
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        if style & aside != 0 || pid == std::process::id() {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        cloaked == 0
+    }
+}
+
+fn covers_untitled(window: HWND, screen: &RECT) -> bool {
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(window, &mut rect) }.is_err() {
+        return false;
+    }
+    let covers = rect.left <= screen.left
+        && rect.top <= screen.top
+        && rect.right >= screen.right
+        && rect.bottom >= screen.bottom;
+    let style = unsafe { GetWindowLongW(window, GWL_STYLE) } as u32;
+    covers && style & WS_CAPTION.0 != WS_CAPTION.0
+}
+
 /// The monitor (its rectangle, physical px) a full-screen app is in front
 /// on: a game, a video, a browser in full screen, a presentation. The
 /// taskbar steps aside for these, and so does the dock.
@@ -291,15 +468,7 @@ pub fn fullscreen_monitor() -> Option<RECT> {
         if exclusive {
             return Some(screen);
         }
-        let mut rect = RECT::default();
-        GetWindowRect(window, &mut rect).ok()?;
-        let covers = rect.left <= screen.left
-            && rect.top <= screen.top
-            && rect.right >= screen.right
-            && rect.bottom >= screen.bottom;
-        let style = GetWindowLongW(window, GWL_STYLE) as u32;
-        let titled = style & WS_CAPTION.0 == WS_CAPTION.0;
-        (covers && !titled).then_some(screen)
+        covers_untitled(window, &screen).then_some(screen)
     }
 }
 
@@ -439,5 +608,21 @@ pub(crate) fn split_command_line(line: &str) -> Vec<String> {
             .collect();
         let _ = LocalFree(Some(HLOCAL(argv as *mut _)));
         out
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    #[test]
+    fn the_split_panel_begins_where_the_areas_end() {
+        let r = panel_of("0,0,2560,1440;2560,0,2560,720;2560,720,2560,720;tear").unwrap();
+        assert_eq!(
+            (r.left, r.top, r.right, r.bottom),
+            (5120, 1440, 10240, 2880)
+        );
+        assert!(panel_of("PawSplitSession").is_none());
+        assert!(panel_of("2147483647,0,2147483647,5").is_none());
     }
 }

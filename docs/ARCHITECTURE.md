@@ -332,6 +332,12 @@ dragged out of the panel.
   would switch to it at once. `_PAW_ACTIONS` on the root lists places of the
   shell's own (apps, notifications, lock) and a `_PAW_ACTION` message opens
   one.
+- **Desktops of single monitors**: `Native::desktops` may say which monitor
+  each desktop is of (`OwnDesktops`). Clients are told the way i3 does it, by
+  `_NET_DESKTOP_VIEWPORT` (the corner of each desktop's monitor), and by
+  `_PAW_SHOWN_DESKTOPS`, the one each monitor shows. Without these a desktop
+  spans all monitors, as on Windows. Hot corners and XStage go by that and by
+  RandR's monitors only; they know nothing of the platform.
 - **Hot corners** (`paw-corners`): a plain X client. It draws its overview
   itself, from window pictures (RENDER): Task View is Explorer's and does
   not open without it. Each frame is drawn into a pixmap and copied at
@@ -828,7 +834,12 @@ Near term
 - [ ] Global menu for non-HMENU apps via UI Automation (menu bars of
       WinForms/WPF/WinUI/UWP, Office); jump lists of packaged apps; recent
       documents (AutomaticDestinations) by AppUserModelID.
-- [ ] Multi-monitor polish, display hot-plug, DPI changes.
+- [x] Several monitors, the basics: a desktop on each (they come and go with
+      the monitors), one dock that goes where it is called, panels where they
+      are opened, an overview and scenes per monitor. PawShell is designed for
+      a single display; `PAWSHELL_DEMO_MONITORS=1` (Windows) has one display
+      told as two, its halves, to try this without a second one.
+- [ ] Multi-monitor polish; monitors of different scales are not tested.
 - [ ] Session menu: lock, sign out, restart, shut down.
 - [x] Freedesktop `.desktop` + icon theme lookup for pins on Unix.
 

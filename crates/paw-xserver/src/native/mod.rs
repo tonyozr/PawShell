@@ -55,6 +55,29 @@ pub struct Desktops {
     pub current: u32,
     /// In the user's order; as many as there are.
     pub names: Vec<String>,
+    /// Where every monitor has desktops of its own.
+    pub own: Option<OwnDesktops>,
+}
+
+/// Desktops that are of one monitor each. All are in one list still, as
+/// EWMH has them; `Desktops::current` is the one used last. Without this
+/// (as on Windows) a desktop spans all monitors, and they change together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnDesktops {
+    /// The monitor of each desktop, by its place in `Native::monitors`.
+    pub monitors: Vec<usize>,
+    /// The desktop each monitor shows.
+    pub shown: Vec<u32>,
+}
+
+impl Desktops {
+    /// Whether a desktop is on some monitor now.
+    pub fn is_shown(&self, desktop: u32) -> bool {
+        match &self.own {
+            Some(own) => own.shown.contains(&desktop),
+            None => desktop == self.current,
+        }
+    }
 }
 
 /// What X requests do to a native window.

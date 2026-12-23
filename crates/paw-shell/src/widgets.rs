@@ -61,7 +61,7 @@ pub struct Widgets {
     /// Programs started to add a widget, not known yet: known by their pid
     /// when their dockapp comes up.
     adding: Vec<Child>,
-    /// Displays that have a desktop (platform ids).
+    /// The displays there are (platform names).
     monitors: HashSet<String>,
     _watch: Option<Task<()>>,
 }
@@ -1285,15 +1285,9 @@ impl WidgetsView {
     pub fn new(
         widgets: Entity<Widgets>,
         state: Entity<ShellState>,
-        monitor: Option<String>,
         primary: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        if let Some(m) = &monitor {
-            widgets.update(cx, |w, _| {
-                w.monitors.insert(m.clone());
-            });
-        }
         cx.observe(&widgets, |_, _, cx| cx.notify()).detach();
         // A widget dragged out of the dock: where it would land here.
         let drags = crate::drag::drags(cx);
@@ -1323,7 +1317,7 @@ impl WidgetsView {
         WidgetsView {
             widgets,
             state,
-            monitor,
+            monitor: None,
             files: Default::default(),
             primary,
             painters: HashMap::new(),
@@ -1336,6 +1330,26 @@ impl WidgetsView {
             fade: if windows_shown { 1. } else { 0. },
             fade_at: None,
             emptied: None,
+        }
+    }
+
+    /// The desktop is on the display `monitor` now. The main one also keeps
+    /// the list of those there are.
+    pub fn follow_monitor(&mut self, monitor: Option<String>, cx: &mut Context<Self>) {
+        if self.primary {
+            let all = crate::platform::monitors().into_iter();
+            let all = all.filter_map(|m| crate::platform::monitor_name(m.id));
+            let all: HashSet<String> = all.collect();
+            if self.widgets.read(cx).monitors != all {
+                self.widgets.update(cx, |w, cx| {
+                    w.monitors = all;
+                    cx.notify();
+                });
+            }
+        }
+        if self.monitor != monitor {
+            self.monitor = monitor;
+            cx.notify();
         }
     }
 

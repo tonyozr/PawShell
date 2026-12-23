@@ -57,7 +57,8 @@ struct App {
     tray_owner: Window,
     menu: Option<(Menu, About)>,
     panel: Option<Panel>,
-    overview: Option<Overview>,
+    /// One on each monitor, while they are open.
+    overviews: Vec<Overview>,
     album: Album,
 }
 
@@ -114,7 +115,7 @@ fn run() -> Result<()> {
         tray_owner: 0,
         menu: None,
         panel: None,
-        overview: None,
+        overviews: Vec::new(),
         album: Album::new(),
         x,
     };
@@ -142,8 +143,8 @@ fn run() -> Result<()> {
             checked = Instant::now();
         }
         app.x.c.flush()?;
-        let following = app.menu.is_some() || app.overview.is_some();
-        let moving = app.overview.as_ref().is_some_and(Overview::moves);
+        let following = app.menu.is_some() || !app.overviews.is_empty();
+        let moving = app.overviews.iter().any(Overview::moves);
         std::thread::sleep(match (moving, following) {
             (true, _) => FRAME,
             (_, true) => FOLLOW,
@@ -371,16 +372,14 @@ impl App {
                     && panel.id == e.window
                 {
                     panel.paint(x, &self.settings)?;
-                } else if let Some(view) = &mut self.overview
-                    && view.id == e.window
-                {
+                } else if let Some(view) = (self.overviews.iter_mut()).find(|v| v.id == e.window) {
                     view.paint(x)?;
                 } else if e.window == self.icon {
                     self.paint_icon()?;
                 }
             }
             Event::ButtonPress(e) if e.detail == 1 => {
-                if let Some(view) = self.overview.as_mut().filter(|v| v.id == e.event) {
+                if let Some(view) = self.overviews.iter_mut().find(|v| v.id == e.event) {
                     view.press(x, e.event_x.into(), e.event_y.into());
                 }
             }
@@ -399,7 +398,7 @@ impl App {
             }
             Event::ButtonRelease(e) if e.detail == 1 => {
                 let (px, py) = (e.event_x.into(), e.event_y.into());
-                if let Some(view) = self.overview.as_mut().filter(|v| v.id == e.event) {
+                if let Some(view) = self.overviews.iter_mut().find(|v| v.id == e.event) {
                     view.release(x, px, py)?;
                 } else if let Some(panel) = &self.panel
                     && panel.id == e.event
@@ -412,12 +411,14 @@ impl App {
                 }
             }
             Event::KeyPress(e) if e.detail == self.escape => {
-                if let Some(view) = &mut self.overview {
-                    if !view.put_back(x)? {
-                        view.leave(x, Choice::Nothing)?;
-                    }
-                } else {
+                let mut dragged = false;
+                for view in &mut self.overviews {
+                    dragged |= view.put_back(x)?;
+                }
+                if self.overviews.is_empty() {
                     self.close_menu()?;
+                } else if !dragged {
+                    self.leave_overviews()?;
                 }
             }
             Event::ClientMessage(m)
@@ -445,9 +446,43 @@ impl App {
         x.ask(x.root, x.a._NET_CURRENT_DESKTOP, data)
     }
 
+    /// Nothing is chosen in them.
+    fn leave_overviews(&mut self) -> Result<()> {
+        // Who gives the keyboard back.
+        let lead = self.overviews.iter().position(Overview::had_keys);
+        for (i, view) in self.overviews.iter_mut().enumerate() {
+            view.leave(&self.x, Choice::Nothing, i == lead.unwrap_or(0))?;
+        }
+        Ok(())
+    }
+
+    /// The overviews go on, all together.
+    fn follow_overviews(&mut self, at: (i32, i32), buttons: u16) -> Result<()> {
+        let x = &self.x;
+        for i in 0..self.overviews.len() {
+            let mut others = self.overviews.iter().enumerate();
+            let held = others.any(|(n, v)| n != i && v.busy());
+            self.overviews[i].hold(x, held)?;
+        }
+        for mut view in std::mem::take(&mut self.overviews) {
+            view.follow(x, at, buttons)?;
+            if view.tick(x)? {
+                self.overviews.push(view);
+            } else {
+                view.close(x, &mut self.album)?;
+            }
+        }
+        if let Some(choice) = self.overviews.iter().find_map(Overview::left) {
+            for view in &mut self.overviews {
+                view.leave(x, choice, false)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Where the pointer is now, and what comes of it.
     fn look(&mut self) -> Result<()> {
-        if !self.settings.enabled && self.menu.is_none() && self.overview.is_none() {
+        if !self.settings.enabled && self.menu.is_none() && self.overviews.is_empty() {
             return Ok(());
         }
         let (at, buttons) = self.x.pointer()?;
@@ -456,18 +491,11 @@ impl App {
         {
             self.close_menu()?;
         }
-        if let Some(view) = &mut self.overview {
-            view.follow(&self.x, at, buttons)?;
-            if !view.tick(&self.x)?
-                && let Some(view) = self.overview.take()
-            {
-                view.close(&self.x, &mut self.album)?;
-            }
-        }
+        self.follow_overviews(at, buttons)?;
         if !self.settings.enabled {
             return Ok(());
         }
-        if self.overview.is_none() && buttons == 0 {
+        if self.overviews.is_empty() && buttons == 0 {
             self.album.tend(&self.x)?;
         }
         if let Some((monitor, corner)) = self.watch.look(&self.monitors, at, buttons != 0) {
@@ -481,12 +509,12 @@ impl App {
             return Ok(());
         }
         // A corner also takes the overview away.
-        if let Some(view) = &mut self.overview {
-            view.leave(&self.x, Choice::Nothing)?;
+        if !self.overviews.is_empty() {
+            self.leave_overviews()?;
             if matches!(action, Action::Overview | Action::AppWindows) {
                 return Ok(());
             }
-            if let Some(view) = self.overview.take() {
+            for view in self.overviews.drain(..) {
                 view.close(&self.x, &mut self.album)?;
             }
         }
@@ -500,7 +528,17 @@ impl App {
             Action::None => Ok(()),
             Action::Overview | Action::AppWindows => {
                 let app = action == Action::AppWindows;
-                self.overview = Some(Overview::open(x, monitor, app, &mut self.album)?);
+                // First where it was asked for.
+                let mut all = self.monitors.clone();
+                all.sort_by_key(|m| *m != monitor);
+                for &area in &all {
+                    let view = Overview::open(x, area, &all, app, &mut self.album)?;
+                    self.overviews.push(view);
+                }
+                let now = Instant::now();
+                for (i, view) in self.overviews.iter_mut().enumerate() {
+                    view.start(x, now, i == 0)?;
+                }
                 Ok(())
             }
             Action::Desktop => {
@@ -509,13 +547,14 @@ impl App {
                 x.ask(x.root, x.a._NET_SHOWING_DESKTOP, data)
             }
             Action::PreviousDesktop | Action::NextDesktop => {
-                let (names, current) = x.desktops();
+                let desks = x.desks(monitor);
                 let to = if action == Action::NextDesktop {
-                    Some(current + 1).filter(|&n| n < names.len())
+                    Some(desks.current + 1)
                 } else {
-                    current.checked_sub(1)
+                    desks.current.checked_sub(1)
                 };
-                to.map_or(Ok(()), |n| self.switch(n as u32))
+                let to = to.and_then(|n| desks.numbers.get(n));
+                to.map_or(Ok(()), |&n| self.switch(n as u32))
             }
             Action::Apps => host(x.a._PAW_ACTION_APPS),
             Action::Notifications => host(x.a._PAW_ACTION_NOTIFICATIONS),

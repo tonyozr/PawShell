@@ -318,6 +318,26 @@ xsettings = "auto"
 Not every feature exists on every platform yet: see *Platform support* in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+## Several monitors
+
+PawShell is designed for a single display. Setups with several monitors work in
+a basic way, but they were never a goal: they got little attention and have
+hardly been tested on real hardware.
+
+- Every monitor has a wallpaper and a menu bar. The bar shows the app that is,
+  or last was, active on that monitor; the status items are the same on all.
+- There is one dock. Bring the pointer to the place at the bottom edge of
+  another monitor where a hidden dock would come out, and it moves there.
+- The overview of a hot corner opens on all monitors at once, each with its own
+  windows and virtual desktops.
+- XStage keeps scenes of its own for each monitor.
+- Notifications come on the primary monitor.
+
+Known limitation: on Windows a virtual desktop spans all monitors, so they
+change desktops together. That is how Windows does it, and PawShell does not
+work around it. On X11 it is up to the window manager: where each monitor has
+desktops of its own (i3, for one), PawShell keeps them apart.
+
 ## Layout
 
 | crate             | what |

@@ -89,7 +89,7 @@ pub fn start(payload: Payload, icon: Option<Arc<RenderImage>>, at: Point<Pixels>
         d.generation += 1;
         d.generation
     });
-    let Some(display) = cx.primary_display() else {
+    let Some(display) = crate::screens::at(at, cx) else {
         return;
     };
     let bounds = Bounds {

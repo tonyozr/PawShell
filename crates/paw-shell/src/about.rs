@@ -31,7 +31,7 @@ pub fn toggle(cx: &mut App) {
     {
         return;
     }
-    let Some(display) = cx.primary_display() else {
+    let Some(display) = crate::screens::here(cx) else {
         return;
     };
     let screen = display.bounds();

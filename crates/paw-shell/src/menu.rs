@@ -365,14 +365,10 @@ fn open_level(
     }
     let anchor = match placement {
         Placement::Below(p) | Placement::Above(p) => p,
-        Placement::Beside { right, top, .. } => point(right, top),
+        Placement::Beside { left, right, top } => point((left + right) / 2., top),
     };
-    let screen = cx
-        .displays()
-        .into_iter()
-        .map(|d| d.bounds())
-        .find(|b| b.contains(&anchor))
-        .or_else(|| cx.primary_display().map(|d| d.bounds()));
+    let on = crate::screens::at(anchor, cx);
+    let screen = on.map(|s| s.bounds());
     if let Some(s) = screen {
         menu_size.height = menu_size.height.min(s.size.height - px(8.));
     }
@@ -413,6 +409,9 @@ fn open_level(
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,
+            // Without it GPUI takes the primary one, and a place that is not
+            // on that for a mistake.
+            display_id: on.map(|s| s.id()),
             window_background: WindowBackgroundAppearance::Transparent,
             app_id: Some("pawshell".into()),
             ..Default::default()

@@ -22,13 +22,13 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::{Action, Desktops, Native, NativeWindow, Rect};
+use super::{Action, Desktops, Native, NativeWindow, OwnDesktops, Rect};
 use crate::xsettings::{self, Look};
 
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
         _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST, _NET_CLIENT_LIST_STACKING,
-        _NET_CURRENT_DESKTOP, _NET_DESKTOP_NAMES, _NET_MOVERESIZE_WINDOW,
+        _NET_CURRENT_DESKTOP, _NET_DESKTOP_NAMES, _NET_DESKTOP_VIEWPORT, _NET_MOVERESIZE_WINDOW,
         _NET_NUMBER_OF_DESKTOPS, _NET_SHOWING_DESKTOP, _NET_SUPPORTED, _NET_RESTACK_WINDOW,
         _NET_WM_ACTION_CHANGE_DESKTOP, _NET_WM_DESKTOP, _NET_WM_ICON, _NET_WM_ICON_GEOMETRY, _NET_WM_NAME, _NET_WM_PID, _NET_WM_STATE,
         _NET_WM_STATE_HIDDEN, _NET_WM_STATE_SKIP_TASKBAR, _NET_WM_WINDOW_TYPE,
@@ -183,6 +183,43 @@ impl X11Display {
         }))
     }
 
+    /// Window managers whose monitors have desktops of their own (i3, sway
+    /// and others) tell where each desktop is by its viewport: the corner
+    /// of its monitor. Which ones are shown besides the current is not
+    /// told: it is seen by their windows.
+    fn own_desktops(&self, count: u32, current: u32) -> Option<OwnDesktops> {
+        let corners = self.root_words(self.atoms._NET_DESKTOP_VIEWPORT);
+        let corners = corners.as_chunks::<2>().0;
+        if corners.len() != count as usize || corners.iter().all(|c| *c == corners[0]) {
+            return None;
+        }
+        let list = self.monitors();
+        let at = |c: &[u32; 2]| {
+            let corner = (c[0] as i32, c[1] as i32);
+            list.iter().position(|m| (m.x, m.y) == corner)
+        };
+        let monitors: Vec<usize> = corners.iter().map(at).collect::<Option<_>>()?;
+        let windows = self.root_words(self.atoms._NET_CLIENT_LIST);
+        let mapped = |&&id: &&Window| {
+            let asked = self.conn.get_window_attributes(id).ok();
+            (asked.and_then(|c| c.reply().ok())).is_some_and(|a| a.map_state == MapState::VIEWABLE)
+        };
+        let seen: Vec<u32> = (windows.iter().filter(mapped))
+            .filter_map(|&id| self.desktop_of(id.into()))
+            .collect();
+        let shown = |monitor: usize| {
+            let here = |d: &u32| monitors[*d as usize] == monitor;
+            Some(current)
+                .filter(|&d| d < count && here(&d))
+                .or_else(|| seen.iter().copied().find(|&d| d < count && here(&d)))
+                .or_else(|| (0..count).find(here))
+        };
+        Some(OwnDesktops {
+            shown: (0..list.len()).filter_map(shown).collect(),
+            monitors,
+        })
+    }
+
     fn root_words(&self, property: u32) -> Vec<u32> {
         self.conn
             .get_property(false, self.root, property, AtomEnum::ANY, 0, 1 << 16)
@@ -197,17 +234,9 @@ impl X11Display {
     /// are.
     fn describe(&self, ids: &[Window], any: bool) -> Vec<NativeWindow> {
         let a = &self.atoms;
-        let desktop = self
-            .conn
-            .get_property(
-                false,
-                self.root,
-                a._NET_CURRENT_DESKTOP,
-                AtomEnum::ANY,
-                0,
-                1,
-            )
-            .ok();
+        let desktops = if any { None } else { self.desktops() };
+        // Known even where their number is not told.
+        let current = self.root_words(a._NET_CURRENT_DESKTOP).first().copied();
         let asked: Vec<_> = ids
             .iter()
             .filter_map(|&id| {
@@ -236,9 +265,6 @@ impl X11Display {
                 ))
             })
             .collect();
-        let desktop = desktop
-            .and_then(|c| c.reply().ok())
-            .and_then(|r| words(&r).first().copied());
         let mut windows = Vec::new();
         for (id, geometry, corner, properties) in asked {
             // Every reply is taken, also of a window that is gone.
@@ -263,8 +289,10 @@ impl X11Display {
             let application = first(&kind).is_none_or(|k| {
                 k == a._NET_WM_WINDOW_TYPE_NORMAL || k == a._NET_WM_WINDOW_TYPE_DIALOG
             });
-            let here = match (first(&on), desktop) {
-                (Some(on), Some(current)) => any || on == current || on == u32::MAX,
+            let here = match (first(&on), &desktops, current) {
+                (Some(on), _, _) if any || on == u32::MAX => true,
+                (Some(on), Some(all), _) => all.is_shown(on),
+                (Some(on), None, Some(current)) => on == current,
                 _ => true,
             };
             let title = [name, old_name]
@@ -438,14 +466,16 @@ impl Native for X11Display {
         self.describe(&ids, false)
     }
     fn elsewhere(&self) -> Vec<NativeWindow> {
-        let current = self.desktops().map(|d| d.current);
+        let Some(desktops) = self.desktops() else {
+            return Vec::new();
+        };
         let mut ids = self.root_words(self.atoms._NET_CLIENT_LIST_STACKING);
         if ids.is_empty() {
             ids = self.root_words(self.atoms._NET_CLIENT_LIST);
         }
         ids.retain(|&id| {
             let on = self.desktop_of(id.into());
-            on.is_some() && current.is_some() && on != current
+            on.is_some_and(|on| !desktops.is_shown(on))
         });
         self.describe(&ids, true)
     }
@@ -498,6 +528,7 @@ impl Native for X11Display {
         Some(Desktops {
             current,
             names: names.collect(),
+            own: self.own_desktops(count, current),
         })
     }
     fn desktop_of(&self, id: u64) -> Option<u32> {
@@ -548,6 +579,7 @@ impl Native for X11Display {
                 a._NET_CURRENT_DESKTOP,
                 a._NET_NUMBER_OF_DESKTOPS,
                 a._NET_DESKTOP_NAMES,
+                a._NET_DESKTOP_VIEWPORT,
             ];
             loop {
                 if let Event::PropertyNotify(e) = conn.wait_for_event()?

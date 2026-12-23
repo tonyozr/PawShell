@@ -132,13 +132,88 @@ pub fn set_frame(handle: NativeHandle, x: i32, y: i32, w: i32, h: i32, radius: i
     let _ = radius;
 }
 
-/// Makes a desktop window cover its display exactly (X11's does already).
-pub fn fill_monitor(handle: NativeHandle) {
-    #[cfg(windows)]
-    if let NativeHandle::Win32(hwnd) = handle {
-        paw_win32::shell_role::fill_monitor(hwnd);
+/// Makes a desktop window cover its monitor exactly.
+pub fn fill_monitor(handle: NativeHandle, frame: Frame) {
+    match handle {
+        #[cfg(windows)]
+        NativeHandle::Win32(hwnd) => paw_win32::shell_role::fill_monitor(hwnd, frame),
+        _ => set_frame(handle, frame.0, frame.1, frame.2, frame.3, 0),
     }
-    let _ = handle;
+}
+
+/// x, y, width and height in physical px of the whole screen.
+pub type Frame = (i32, i32, i32, i32);
+
+/// A monitor as the platform has it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Monitor {
+    pub id: u64,
+    pub rect: Frame,
+    pub primary: bool,
+    /// GPUI's display it is on, and that one's size: on X11 all are on one.
+    pub display: u64,
+    pub whole: Frame,
+}
+
+/// The monitors; none if the platform does not say. Asked for at every
+/// frame drawn, so what was found is good for a moment.
+pub fn monitors() -> Vec<Monitor> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static KNOWN: Mutex<Option<(Instant, Vec<Monitor>)>> = Mutex::new(None);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((since, all)) = &*known
+        && since.elapsed() < Duration::from_millis(250)
+    {
+        return all.clone();
+    }
+    let all = read_monitors();
+    *known = Some((Instant::now(), all.clone()));
+    all
+}
+
+#[cfg(windows)]
+fn read_monitors() -> Vec<Monitor> {
+    let frame =
+        |r: windows::Win32::Foundation::RECT| (r.left, r.top, r.right - r.left, r.bottom - r.top);
+    let all = paw_win32::system::monitors().into_iter();
+    all.map(|m| {
+        let half = m.rect != m.whole && !m.primary;
+        Monitor {
+            id: m.handle + u64::from(half),
+            rect: frame(m.rect),
+            primary: m.primary,
+            display: m.handle,
+            whole: frame(m.whole),
+        }
+    })
+    .collect()
+}
+
+#[cfg(not(windows))]
+fn read_monitors() -> Vec<Monitor> {
+    let Some((all, (w, h))) = x11_roles().and_then(|client| client.monitors()) else {
+        return Vec::new();
+    };
+    let all = all.into_iter();
+    all.map(|(name, rect, primary)| Monitor {
+        id: name.into(),
+        rect,
+        primary,
+        display: 0,
+        whole: (0, 0, w, h),
+    })
+    .collect()
+}
+
+/// The monitor an app's window is on, by its middle.
+pub fn monitor_with(window: paw_core::WindowId) -> Option<u64> {
+    #[cfg(windows)]
+    let middle = (window.backend == paw_core::BackendKind::Win32)
+        .then(|| paw_win32::system::window_middle(window.raw))??;
+    #[cfg(not(windows))]
+    let middle = x11_roles()?.window_middle(window.raw as u32)?;
+    crate::screens::under(middle)
 }
 
 /// Limits where a shell window is hit and drawn: a rounded rectangle in
@@ -652,14 +727,16 @@ pub fn share_wallpapers(
     let _ = of;
 }
 
-/// The platform's id of the display a window is on.
-pub fn monitor_of(window: NativeHandle) -> Option<String> {
+/// The name of a monitor ([`Monitor::id`]), the same after a restart, if
+/// the platform has such.
+pub fn monitor_name(id: u64) -> Option<String> {
     #[cfg(windows)]
-    if let NativeHandle::Win32(hwnd) = window {
-        return paw_win32::wallpaper::monitor_of(hwnd);
+    return paw_win32::wallpaper::name_of(id);
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        None
     }
-    let _ = window;
-    None
 }
 
 /// The family of the platform's interface font, when GPUI's own
@@ -1294,20 +1371,25 @@ pub fn configure_home(setting: paw_core::config::HomeDesktop) {
     paw_freedesktop::home::configure(setting);
 }
 
-/// The screen rectangle (physical px: x, y, width, height) a full-screen
-/// app is in front on, if any: the dock steps aside there. Windows: the
-/// taskbar's own rule (see `paw_win32::system::fullscreen_monitor`);
-/// freedesktop: the active window's `_NET_WM_STATE_FULLSCREEN` (EWMH also
-/// lets the window manager raise such windows above docks).
-pub fn fullscreen_screen() -> Option<(i32, i32, i32, i32)> {
+/// Where (physical px) full-screen apps are on top, a place for each
+/// monitor that has one: the dock steps aside there. Windows: the taskbar's
+/// own rule (see `paw_win32::system::fullscreen_monitors`); freedesktop:
+/// `_NET_WM_STATE_FULLSCREEN` (EWMH also lets the window manager raise such
+/// windows above docks).
+pub fn fullscreen_screens() -> Vec<Frame> {
     #[cfg(windows)]
     {
-        paw_win32::system::fullscreen_monitor()
+        paw_win32::system::fullscreen_monitors()
+            .into_iter()
             .map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top))
+            .collect()
     }
     #[cfg(not(windows))]
     {
-        x11_roles().and_then(|client| client.fullscreen_active().ok().flatten())
+        let client = x11_roles();
+        client
+            .and_then(|client| client.fullscreen().ok())
+            .unwrap_or_default()
     }
 }
 

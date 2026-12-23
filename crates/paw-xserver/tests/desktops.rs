@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use paw_xserver::native::{Action, Desktops, Native, NativeWindow, Rect};
+use paw_xserver::native::{Action, Desktops, Native, NativeWindow, OwnDesktops, Rect};
 use paw_xserver::{HostAction, HostEvent};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
@@ -22,6 +22,7 @@ type Changed = Box<dyn Fn() + Send + Sync>;
 struct Platform {
     current: Mutex<u32>,
     bare: Mutex<bool>,
+    own: Mutex<Option<OwnDesktops>>,
     /// What was asked about their number, and of removing one.
     asked: Mutex<Vec<(&'static str, u32)>>,
     changed: Mutex<Option<Changed>>,
@@ -92,6 +93,7 @@ impl Native for Platform {
         Some(Desktops {
             current: *self.current.lock().unwrap(),
             names: vec!["Work".into(), "Дом".into()],
+            own: self.own.lock().unwrap().clone(),
         })
     }
     fn desktop_of(&self, id: u64) -> Option<u32> {
@@ -217,6 +219,17 @@ fn desktops_are_told_and_switched() {
     assert_eq!(c.words(root, "_NET_CURRENT_DESKTOP"), [0]);
     let names = String::from_utf8(c.bytes(root, "_NET_DESKTOP_NAMES")).unwrap();
     assert_eq!(names, "Work\0Дом\0");
+
+    // They span the monitors, or are of one each: told as i3 does.
+    assert!(!supported.contains(&c.atom("_NET_DESKTOP_VIEWPORT")));
+    assert!(c.words(root, "_NET_DESKTOP_VIEWPORT").is_empty());
+    *platform.own.lock().unwrap() = Some(OwnDesktops {
+        monitors: vec![0, 1],
+        shown: vec![0, 1],
+    });
+    assert_eq!(c.words(root, "_NET_DESKTOP_VIEWPORT"), [800, 0, 0, 0]);
+    assert_eq!(c.words(root, "_PAW_SHOWN_DESKTOPS"), [0, 1]);
+    *platform.own.lock().unwrap() = None;
 
     // The list is of the desktop shown; the others' windows stay.
     let [first, both] = c.words(root, "_NET_CLIENT_LIST")[..] else {

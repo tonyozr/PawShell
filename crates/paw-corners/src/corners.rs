@@ -165,6 +165,17 @@ impl Area {
     }
 }
 
+/// The monitor something is on, by its middle; the nearest if it is on none.
+pub fn holder(monitors: &[Area], at: Area) -> Option<Area> {
+    let (x, y) = (at.x + at.w / 2, at.y + at.h / 2);
+    let off = |m: &&Area| {
+        let dx = i64::from(x - x.clamp(m.x, m.x + (m.w - 1).max(0)));
+        let dy = i64::from(y - y.clamp(m.y, m.y + (m.h - 1).max(0)));
+        dx * dx + dy * dy
+    };
+    monitors.iter().min_by_key(off).copied()
+}
+
 /// How far from the very corner still is it.
 const REACH: i32 = 1;
 /// How far the pointer goes before a corner works again.

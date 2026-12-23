@@ -57,7 +57,7 @@ pub fn toggle(anchor: Bounds<Pixels>, cx: &mut App) {
     {
         return;
     }
-    let Some(display) = cx.primary_display() else {
+    let Some(display) = crate::screens::at(anchor.center(), cx) else {
         return;
     };
     let history = crate::notify::history(cx);
