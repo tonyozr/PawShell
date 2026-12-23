@@ -33,18 +33,18 @@ pub const END: &str = "end";
 const FILES: [(&str, &[u8]); 3] = [
     (
         "PawSplit.inf",
-        include_bytes!("../out/package/PawSplit.inf"),
+        include_bytes!("../../out/package/PawSplit.inf"),
     ),
     (
         "PawSplit.dll",
-        include_bytes!("../out/package/PawSplit.dll"),
+        include_bytes!("../../out/package/PawSplit.dll"),
     ),
     (
         "PawSplit.cat",
-        include_bytes!("../out/package/PawSplit.cat"),
+        include_bytes!("../../out/package/PawSplit.cat"),
     ),
 ];
-const CERTIFICATE: &[u8] = include_bytes!("../out/PawSplit.cer");
+const CERTIFICATE: &[u8] = include_bytes!("../../out/PawSplit.cer");
 
 fn error(text: impl Into<String>) -> Error {
     Error::new(E_FAIL, text.into())

@@ -16,18 +16,12 @@ use windows::Win32::{
 use windows_numerics::Vector2;
 
 use super::*;
-use layout::{Area, Layout, Node, snap};
-
-/// Of the length: 1/2 is (1, 2).
-type Share = Option<(i32, i32)>;
+use knife::Knife;
+use layout::{Area, Layout, Node};
 
 struct State {
-    node: Node,
+    knife: Knife,
     tear: bool,
-    pointer: (i32, i32),
-    vertical: bool,
-    /// How far the pointer went lately, each way.
-    gone: (f32, f32),
     changed: bool,
     /// Enter, or Escape.
     done: Option<bool>,
@@ -35,36 +29,6 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
-}
-
-impl State {
-    fn moved(&mut self, to: (i32, i32)) {
-        let went = |a: i32, b: i32| (a - b).abs() as f32;
-        self.gone.0 = self.gone.0 * 0.9 + went(to.0, self.pointer.0);
-        self.gone.1 = self.gone.1 * 0.9 + went(to.1, self.pointer.1);
-        // Not at once, for the line not to jump at a slanting move.
-        let (one, other) = if self.vertical {
-            self.gone
-        } else {
-            (self.gone.1, self.gone.0)
-        };
-        if other > one * 1.5 && other > 4.0 {
-            self.vertical = !self.vertical;
-        }
-        self.pointer = to;
-    }
-
-    /// The area under the pointer, where the cut goes, and its share.
-    fn cut(&self) -> Option<(Area, i32, Share)> {
-        let (x, y) = self.pointer;
-        let area = self.node.areas().into_iter().find(|a| a.has(x, y))?;
-        let (at, share) = if self.vertical {
-            snap(area.x, area.w, x)
-        } else {
-            snap(area.y, area.h, y)
-        };
-        Some((area, at, share))
-    }
 }
 
 unsafe extern "system" fn proc(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -79,14 +43,9 @@ unsafe extern "system" fn proc(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             return false;
         };
         match m {
-            WM_MOUSEMOVE => s.moved(point()),
-            WM_LBUTTONDOWN => {
-                s.pointer = point();
-                if let Some((_, at, _)) = s.cut() {
-                    s.node.cut(s.pointer, s.vertical, at);
-                }
-            }
-            WM_RBUTTONDOWN => s.node.join(point()),
+            WM_MOUSEMOVE => s.knife.moved(point()),
+            WM_LBUTTONDOWN => s.knife.cut(point()),
+            WM_RBUTTONDOWN => s.knife.join(point()),
             WM_KEYDOWN => match VIRTUAL_KEY(wp.0 as u16) {
                 VK_RETURN => s.done = Some(true),
                 VK_ESCAPE => s.done = Some(false),
@@ -250,8 +209,10 @@ impl Canvas {
             self.context.BeginDraw();
             self.context.Clear(Some(&colour(DARK, 0.6)));
         }
+        let tear = if s.tear { "on" } else { "off" };
+        let s = &s.knife;
         let areas = s.node.areas();
-        let cut = s.cut();
+        let cut = s.place();
         let sides = cut.and_then(|(area, at, _)| {
             area.cut(s.vertical, at)
                 .filter(|_| areas.len() < layout::MOST)
@@ -304,7 +265,6 @@ impl Canvas {
                 self.plate("Too small", &self.small, near, STEEL)?;
             }
         }
-        let tear = if s.tear { "on" } else { "off" };
         let hint = format!(
             "Move left and right for a vertical cut, up and down for a horizontal one\n\
              Click: cut     Right click: remove the cut     Enter: apply     Esc: no split\n\
@@ -369,11 +329,8 @@ fn edit(whole: Area, node: Node, tear: bool) -> Result<Layout> {
         let mut pointer = POINT::default();
         _ = GetCursorPos(&mut pointer);
         STATE.set(Some(State {
-            node,
+            knife: Knife::new(node, (pointer.x, pointer.y)),
             tear,
-            pointer: (pointer.x, pointer.y),
-            vertical: true,
-            gone: (0.0, 0.0),
             changed: true,
             done: None,
         }));
@@ -406,7 +363,11 @@ fn edit(whole: Area, node: Node, tear: bool) -> Result<Layout> {
                     canvas.draw(s)?;
                 }
                 Ok::<_, Error>(s.done.map(|apply| {
-                    let areas = if apply { s.node.areas() } else { vec![whole] };
+                    let areas = if apply {
+                        s.knife.node.areas()
+                    } else {
+                        vec![whole]
+                    };
                     Layout {
                         areas,
                         tear: s.tear,

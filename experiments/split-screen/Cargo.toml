@@ -6,7 +6,7 @@ publish = false
 
 [workspace]
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Devices_DeviceAndDriverInstallation", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectComposition", "Win32_Graphics_DirectWrite", "Win32_Security_Authorization",
@@ -21,3 +21,12 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
 ] }
 windows-numerics = "0.3"
+
+[target.'cfg(not(windows))'.dependencies]
+anyhow = "1"
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash", "fontconfig"] }
+x11rb = { version = "0.13.1", features = ["randr"] }
+
+# The editor paints the whole screen by itself.
+[profile.dev]
+opt-level = 2

@@ -33,6 +33,29 @@ impl Area {
     }
 }
 
+/// The areas of a panel that was of size `from` and is `to` now: each edge
+/// at the same share of the length. None if one gets too small.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn fit(areas: &[Area], from: (i32, i32), to: (i32, i32)) -> Option<Vec<Area>> {
+    let edge = |v: i32, from: i32, to: i32| {
+        if v == from {
+            return to;
+        }
+        (i64::from(v) * i64::from(to) / i64::from(from.max(1))) as i32 / 2 * 2
+    };
+    let one = |a: &Area| {
+        let (x, y) = (edge(a.x, from.0, to.0), edge(a.y, from.1, to.1));
+        Area {
+            x,
+            y,
+            w: edge(a.x + a.w, from.0, to.0) - x,
+            h: edge(a.y + a.h, from.1, to.1) - y,
+        }
+    };
+    let new: Vec<Area> = areas.iter().map(one).collect();
+    (new.iter().all(|a| a.w >= LEAST.0 && a.h >= LEAST.1)).then_some(new)
+}
+
 /// How near a share is for the cut to stick to it.
 const NEAR: i32 = 28;
 
@@ -172,10 +195,11 @@ impl Layout {
     }
 }
 
-/// What a monitor says of itself. `mm` is the size of the area; the colours
+/// What a monitor of the Windows driver says of itself. `mm` is the size of the area; the colours
 /// and brightness are those of the panel it was made for (Odyssey Neo G9),
 /// for programs to fit HDR to it. The number is also of the area's size, so
 /// that Windows does not take it for one of another size it knew.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn edid(index: usize, area: &Area, hz: u32, mm: (i32, i32)) -> [u8; 256] {
     fn check(block: &mut [u8]) {
         let sum = block[..127].iter().fold(0u8, |s, b| s.wrapping_add(*b));
@@ -297,6 +321,24 @@ mod tests {
         assert_eq!(snap(2560, 2560, 3190), (3200, Some((1, 4))));
         assert_eq!(snap(0, 1440, 963), (960, Some((2, 3))));
         assert_eq!(snap(0, 5120, 2101), (2100, None));
+    }
+
+    #[test]
+    fn fits_another_size_of_the_panel() {
+        let areas = three().areas();
+        let fitted = fit(&areas, (5120, 1440), (3841, 1081)).unwrap();
+        let a = |x, y, w, h| Area { x, y, w, h };
+        let want = [
+            a(0, 0, 1920, 1081),
+            a(1920, 0, 1921, 540),
+            a(1920, 540, 1921, 541),
+        ];
+        assert_eq!(fitted, want);
+        assert_eq!(fit(&areas, (5120, 1440), (5120, 1440)), Some(areas.clone()));
+        assert_eq!(fit(&areas, (5120, 1440), (1024, 768)), None);
+        // Still cuts of the whole.
+        let whole = a(0, 0, 3841, 1081);
+        assert!(Node::from(whole, &fitted).is_some());
     }
 
     #[test]
