@@ -383,6 +383,7 @@ fn dist(root: &Path) -> anyhow::Result<()> {
         "-p",
         "paw-xstage",
     ]))?;
+    build_split_screen(root)?;
     let dist = root.join("target").join("dist");
     let stage = dist.join("linux");
     fresh_dir(&stage)?;
@@ -395,6 +396,7 @@ fn dist(root: &Path) -> anyhow::Result<()> {
         "paw-corners",
         "paw-desktopfiles",
         "xstage",
+        "pawsplit",
     ] {
         std::fs::copy(
             root.join("target/release").join(program),
@@ -429,6 +431,19 @@ fn dist(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Split Screen (`pawsplit`), a project of its own with its own lock file
+/// (experiments/split-screen), into target/release beside the others.
+#[cfg(unix)]
+fn build_split_screen(root: &Path) -> anyhow::Result<()> {
+    run_cmd(
+        Command::new(env!("CARGO"))
+            .args(["build", "--release", "--manifest-path"])
+            .arg(root.join("experiments/split-screen/Cargo.toml"))
+            .arg("--target-dir")
+            .arg(root.join("target")),
+    )
+}
+
 /// FreeBSD: a pkg(8) package, `PawShell-<version>-freebsd<major>-<arch>.pkg`,
 /// with what the port
 /// (`packaging/freebsd`) puts in it: `install.sh` stages the files under
@@ -457,6 +472,7 @@ fn dist(root: &Path) -> anyhow::Result<()> {
         "-p",
         "paw-xstage",
     ]))?;
+    build_split_screen(root)?;
     let dist = root.join("target").join("dist");
     let work = dist.join("freebsd");
     fresh_dir(&work)?;

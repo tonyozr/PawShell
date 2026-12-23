@@ -5,6 +5,7 @@ bin/paw-theme
 bin/paw-corners
 bin/paw-desktopfiles
 bin/xstage
+bin/pawsplit
 %%DATADIR%%/openbox/rc.xml
 %%DATADIR%%/picom.conf
 share/xdg-desktop-portal/pawshell-portals.conf

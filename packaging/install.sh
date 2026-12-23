@@ -89,6 +89,9 @@ if [ "$action" = install ] && [ -z "$prebuilt" ]; then
     # As the user: target/ stays theirs.
     cargo build --release -p paw-shell -p paw-widgets -p paw-theme \
         -p paw-corners -p paw-desktopfiles -p paw-xstage
+    # Split Screen, a project of its own; built into target/ as well.
+    cargo build --release --manifest-path experiments/split-screen/Cargo.toml \
+        --target-dir target
 fi
 
 # The folders written to, and whether any is not the user's to write.
@@ -184,7 +187,7 @@ case "$action" in
     uninstall)
         gone "$PREFIX/bin/pawshell" "$PREFIX/bin/pawshell-session" \
             "$PREFIX/bin/paw-widgets" "$PREFIX/bin/paw-theme" "$PREFIX/bin/paw-desktopfiles" \
-            "$PREFIX/bin/paw-corners" "$PREFIX/bin/xstage" "$share" \
+            "$PREFIX/bin/paw-corners" "$PREFIX/bin/xstage" "$PREFIX/bin/pawsplit" "$share" \
             "$PREFIX/share/xdg-desktop-portal/pawshell-portals.conf" \
             "$SESSIONS/pawshell.desktop"
         [ -n "$units" ] && gone "$units/pawshell-session.target"
@@ -203,6 +206,8 @@ put 755 target/release/paw-desktopfiles "$PREFIX/bin/paw-desktopfiles"
 put 755 target/release/paw-corners "$PREFIX/bin/paw-corners"
 # The stage manager, a tile in Control Center.
 put 755 target/release/xstage "$PREFIX/bin/xstage"
+# Split Screen: the paw menu has it when it is beside the shell.
+put 755 target/release/pawsplit "$PREFIX/bin/pawsplit"
 put 755 packaging/pawshell-session "$PREFIX/bin/pawshell-session"
 # What the session gives the window manager and the compositor.
 put 644 packaging/picom.conf "$share/picom.conf"
