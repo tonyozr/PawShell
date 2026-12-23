@@ -26,4 +26,6 @@ pub use icon::IconData;
 pub use menu::{AppInfo, MenuExtras, MenuIcon, MenuItem, MenuItemKind, MenuOpen, MenuSearchEntry};
 pub use model::*;
 pub use tray::{BuiltInTray, THEME_DEMO, TrayCompanion, TrayCompanionsFile};
-pub use wallpaper::{Wallpaper, WallpaperFit};
+pub use wallpaper::{
+    Location, ReducedPicture, Wallpaper, WallpaperFit, WallpaperMode, WallpaperVersion,
+};

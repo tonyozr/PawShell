@@ -1,0 +1,27 @@
+[package]
+name = "paw-wallpaper"
+description = "Reads wallpaper files for PawShell: ordinary pictures, HEIC, and Apple's dynamic wallpapers."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+paw-core.workspace = true
+anyhow.workspace = true
+log.workspace = true
+image.workspace = true
+jiff.workspace = true
+# HEIF containers and HEVC pictures, in Rust alone (MIT or Apache-2.0): no C
+# library to build or ship. Decoding only.
+heifer = { version = "1.9", default-features = false, features = ["heic"] }
+heifer-isobmff = "1.9"
+# The metadata: XMP (XML), Base64, binary property lists.
+roxmltree = "0.21"
+base64 = "0.23"
+plist = { version = "1", default-features = false }
+
+[dev-dependencies]
+# The tests make their own wallpapers.
+heifer = { version = "1.9", default-features = false, features = ["heic", "encoder"] }

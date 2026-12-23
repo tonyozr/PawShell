@@ -12,23 +12,23 @@
 //! ([`SURFACES`]) gives. Found by reading shell32 and dwmapi of Windows 11
 //! 26300; where any of it is missing, Mica stays grey.
 //!
-//! The picture is blurred here, on the processor and at 1/16 of its size:
-//! it changes only with the background. The blur's strength is a guess, not
+//! The picture is the one the desktop shows, as the shell decoded it (this
+//! never opens the file). It is blurred here, on the processor and at 1/16
+//! of the screen's size: it changes only with the background. The blur's strength is a guess, not
 //! Explorer's number.
 
 use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
-use paw_core::{Wallpaper, WallpaperFit};
+use paw_core::wallpaper::{Area, place};
+use paw_core::{ReducedPicture, Wallpaper, WallpaperFit};
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::Graphics::SizeInt32;
 use windows::UI::Composition::{CompositionVisualSurface, Compositor};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::WinRT::Composition::{
@@ -54,8 +54,17 @@ const BLUR: f32 = 120.;
 
 const WM_CHANGED: u32 = WM_APP + 1;
 
+/// A display, its background, and that one's picture made small (none:
+/// only the colour shows).
+#[derive(Clone)]
+pub struct Display {
+    pub rect: RECT,
+    pub wallpaper: Wallpaper,
+    pub picture: Option<Arc<ReducedPicture>>,
+}
+
 /// The displays and their backgrounds, as last told.
-static SHOWN: Mutex<Vec<(RECT, Wallpaper)>> = Mutex::new(Vec::new());
+static SHOWN: Mutex<Vec<Display>> = Mutex::new(Vec::new());
 /// The thread that hands them over; 0 while there is none.
 static THREAD: AtomicU32 = AtomicU32::new(0);
 
@@ -75,7 +84,7 @@ pub fn start() {
 
 /// Tells what each display shows now; nothing takes the background back, and
 /// Mica is plain again.
-pub fn show(displays: Vec<(RECT, Wallpaper)>) {
+pub fn show(displays: Vec<Display>) {
     *SHOWN.lock().unwrap() = displays;
     let thread = THREAD.load(Ordering::SeqCst);
     if thread != 0 {
@@ -142,9 +151,9 @@ fn run() -> Result<()> {
 unsafe fn hand_over(
     compositor: &Compositor,
     set: SetBlurredWallpaper,
-    displays: &[(RECT, Wallpaper)],
+    displays: &[Display],
 ) -> Result<CompositionVisualSurface> {
-    let all = union(displays.iter().map(|(rect, _)| *rect));
+    let all = union(displays.iter().map(|d| d.rect));
     let picture = Picture::of(displays, all);
     let size = SizeInt32 {
         Width: picture.width,
@@ -257,7 +266,7 @@ struct Picture {
 }
 
 impl Picture {
-    fn of(displays: &[(RECT, Wallpaper)], all: RECT) -> Self {
+    fn of(displays: &[Display], all: RECT) -> Self {
         let width = ((all.right - all.left) / REDUCE).max(1);
         let height = ((all.bottom - all.top) / REDUCE).max(1);
         let mut picture = Self {
@@ -265,15 +274,20 @@ impl Picture {
             height,
             pixels: vec![[0.; 3]; (width * height) as usize],
         };
-        for (rect, wallpaper) in displays {
-            picture.paint(*rect, wallpaper, all);
+        for display in displays {
+            picture.paint(display, all);
         }
         picture
     }
 
     /// Paints one display. Each is blurred by itself: the neighbour's
     /// colours do not run into it.
-    fn paint(&mut self, rect: RECT, wallpaper: &Wallpaper, all: RECT) {
+    fn paint(&mut self, display: &Display, all: RECT) {
+        let Display {
+            rect,
+            wallpaper,
+            picture,
+        } = display;
         let left = (rect.left - all.left) / REDUCE;
         let top = (rect.top - all.top) / REDUCE;
         let w = ((rect.right - all.left) / REDUCE).min(self.width) - left;
@@ -284,31 +298,26 @@ impl Picture {
         let [_, r, g, b] = wallpaper.color.to_be_bytes();
         let color = [b as f32, g as f32, r as f32];
         let mut part = vec![color; (w * h) as usize];
-        if let Some(path) = &wallpaper.image {
-            match Scaled::load(&HSTRING::from(path.as_path()), |size| {
-                place(wallpaper.fit, rect, all, size)
-            }) {
-                Ok(image) => {
-                    for y in 0..h {
-                        for x in 0..w {
-                            let at = (
-                                (rect.left + x * REDUCE + REDUCE / 2) as f32,
-                                (rect.top + y * REDUCE + REDUCE / 2) as f32,
-                            );
-                            let tiled = wallpaper.fit == WallpaperFit::Tile;
-                            if let Some([b, g, r, a]) = image.at(at, tiled) {
-                                let under = 1. - a / 255.;
-                                let pixel = &mut part[(y * w + x) as usize];
-                                *pixel = [
-                                    b + pixel[0] * under,
-                                    g + pixel[1] * under,
-                                    r + pixel[2] * under,
-                                ];
-                            }
-                        }
+        if let Some(picture) = picture {
+            let size = (picture.original.0 as f32, picture.original.1 as f32);
+            let at = place(wallpaper.fit, area(rect), area(&all), size);
+            let tiled = wallpaper.fit == WallpaperFit::Tile;
+            for y in 0..h {
+                for x in 0..w {
+                    let point = (
+                        (rect.left + x * REDUCE + REDUCE / 2) as f32,
+                        (rect.top + y * REDUCE + REDUCE / 2) as f32,
+                    );
+                    if let Some([r, g, b, a]) = picture.color_at(at, point, tiled) {
+                        let over = a / 255.;
+                        let pixel = &mut part[(y * w + x) as usize];
+                        *pixel = [
+                            b * over + pixel[0] * (1. - over),
+                            g * over + pixel[1] * (1. - over),
+                            r * over + pixel[2] * (1. - over),
+                        ];
                     }
                 }
-                Err(err) => log::warn!("Mica: reading {}: {err}", path.display()),
             }
         }
         blur(&mut part, w as usize, h as usize, BLUR / REDUCE as f32);
@@ -320,94 +329,13 @@ impl Picture {
     }
 }
 
-/// Where a picture goes on the screen, in its px: x, y, width, height.
-type Place = (f32, f32, f32, f32);
-
-/// Places a picture on a display as the desktop does.
-fn place(fit: WallpaperFit, display: RECT, all: RECT, (iw, ih): (f32, f32)) -> Place {
-    let on = if fit == WallpaperFit::Span {
-        all
-    } else {
-        display
-    };
-    let (x, y) = (on.left as f32, on.top as f32);
-    let (w, h) = ((on.right - on.left) as f32, (on.bottom - on.top) as f32);
-    let scale = match fit {
-        WallpaperFit::Stretch => return (x, y, w, h),
-        WallpaperFit::Tile => return (x, y, iw, ih),
-        WallpaperFit::Fill | WallpaperFit::Span => (w / iw).max(h / ih),
-        WallpaperFit::Fit => (w / iw).min(h / ih),
-        WallpaperFit::Center => 1.,
-    };
-    let (pw, ph) = (iw * scale, ih * scale);
-    (x + (w - pw) / 2., y + (h - ph) / 2., pw, ph)
-}
-
-/// A picture reduced to where it goes.
-struct Scaled {
-    place: Place,
-    width: u32,
-    height: u32,
-    /// Premultiplied BGRA.
-    bytes: Vec<u8>,
-}
-
-impl Scaled {
-    fn load(path: &HSTRING, place: impl Fn((f32, f32)) -> Place) -> Result<Self> {
-        unsafe {
-            let factory: IWICImagingFactory =
-                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-            let frame = factory
-                .CreateDecoderFromFilename(
-                    path,
-                    None,
-                    GENERIC_READ,
-                    WICDecodeMetadataCacheOnDemand,
-                )?
-                .GetFrame(0)?;
-            let (mut w, mut h) = (0, 0);
-            frame.GetSize(&mut w, &mut h)?;
-            let place = place((w.max(1) as f32, h.max(1) as f32));
-            let reduced = |length: f32| ((length / REDUCE as f32).round() as u32).max(1);
-            let (width, height) = (reduced(place.2), reduced(place.3));
-            let converter = factory.CreateFormatConverter()?;
-            converter.Initialize(
-                &frame,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.,
-                WICBitmapPaletteTypeCustom,
-            )?;
-            let scaler = factory.CreateBitmapScaler()?;
-            scaler.Initialize(&converter, width, height, WICBitmapInterpolationModeFant)?;
-            let mut bytes = vec![0; (width * height * 4) as usize];
-            scaler.CopyPixels(std::ptr::null(), width * 4, &mut bytes)?;
-            Ok(Self {
-                place,
-                width,
-                height,
-                bytes,
-            })
-        }
-    }
-
-    /// Its colour at a point of the screen, if it is there.
-    fn at(&self, (x, y): (f32, f32), tiled: bool) -> Option<[f32; 4]> {
-        let (left, top, w, h) = self.place;
-        let (mut u, mut v) = ((x - left) / w, (y - top) / h);
-        if tiled {
-            (u, v) = (u.rem_euclid(1.), v.rem_euclid(1.));
-        }
-        if !(0. ..1.).contains(&u) || !(0. ..1.).contains(&v) {
-            return None;
-        }
-        let column = ((u * self.width as f32) as u32).min(self.width - 1);
-        let row = ((v * self.height as f32) as u32).min(self.height - 1);
-        let from = ((row * self.width + column) * 4) as usize;
-        let pixel = &self.bytes[from..from + 4];
-        Some([0, 1, 2, 3].map(|i| pixel[i] as f32))
-    }
+fn area(rect: &RECT) -> Area {
+    (
+        rect.left as f32,
+        rect.top as f32,
+        (rect.right - rect.left) as f32,
+        (rect.bottom - rect.top) as f32,
+    )
 }
 
 /// Gaussian blur; beyond the edges the outermost pixels go on.
@@ -454,25 +382,28 @@ mod tests {
     };
 
     #[test]
-    fn places_the_picture_as_the_desktop_does() {
-        let at = |fit| place(fit, LEFT, BOTH, (800., 800.));
-        assert_eq!(at(WallpaperFit::Fill), (0., -400., 1600., 1600.));
-        assert_eq!(at(WallpaperFit::Fit), (400., 0., 800., 800.));
-        assert_eq!(at(WallpaperFit::Stretch), (0., 0., 1600., 800.));
-        assert_eq!(at(WallpaperFit::Center), (400., 0., 800., 800.));
-        assert_eq!(at(WallpaperFit::Tile), (0., 0., 800., 800.));
-        assert_eq!(at(WallpaperFit::Span), (0., -1200., 3200., 3200.));
-    }
-
-    #[test]
     fn displays_keep_their_colours_to_themselves() {
-        let plain = |color| Wallpaper {
-            image: None,
-            fit: WallpaperFit::Fill,
-            color,
+        let show = |rect, color, picture| Display {
+            rect,
+            wallpaper: Wallpaper {
+                image: None,
+                fit: WallpaperFit::Fill,
+                color,
+            },
+            picture,
+        };
+        let red = ReducedPicture {
+            original: (3000, 3000),
+            width: 1,
+            height: 1,
+            rgba: vec![255, 0, 0, 255],
         };
         let right = RECT { left: 1600, ..BOTH };
-        let picture = Picture::of(&[(LEFT, plain(0xff0000)), (right, plain(0x0000ff))], BOTH);
+        let displays = [
+            show(LEFT, 0x00ff00, Some(Arc::new(red))),
+            show(right, 0x0000ff, None),
+        ];
+        let picture = Picture::of(&displays, BOTH);
         assert_eq!((picture.width, picture.height), (200, 50));
         let near = |a: Pixel, b: Pixel| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.1);
         assert!(near(picture.pixels[99], [0., 0., 255.]));

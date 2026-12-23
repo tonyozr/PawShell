@@ -16,6 +16,7 @@ paw-core.workspace = true
 paw-x11.workspace = true
 paw-xserver.workspace = true
 paw-ui.workspace = true
+paw-wallpaper.workspace = true
 gpui.workspace = true
 raw-window-handle.workspace = true
 image.workspace = true

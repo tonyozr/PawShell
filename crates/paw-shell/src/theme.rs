@@ -45,6 +45,18 @@ pub fn appearance(window: &Window) -> WindowAppearance {
     }
 }
 
+/// Whether [`appearance`] is a dark one, asked for no window in particular.
+pub fn is_dark(cx: &gpui::App) -> bool {
+    match DARK.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => matches!(
+            cx.window_appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        ),
+    }
+}
+
 /// The platform's accent colour.
 pub fn accent() -> Hsla {
     rgb(ACCENT.load(Ordering::Relaxed)).into()

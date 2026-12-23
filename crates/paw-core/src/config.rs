@@ -222,6 +222,15 @@ pub struct DesktopConfig {
     pub wallpaper: Option<PathBuf>,
     /// How the explicit wallpaper covers the display.
     pub wallpaper_fit: crate::WallpaperFit,
+    /// Which picture of a dynamic wallpaper shows, the platform's own
+    /// included. When absent, or not among what the file offers: what suits
+    /// the file (its schedule, else light or dark as the system is).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wallpaper_mode: Option<crate::WallpaperMode>,
+    /// Where the computer is, for wallpapers that follow the sun. Used here
+    /// only, sent nowhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<crate::Location>,
     /// Freedesktop systems: the desktop environment whose settings PawShell
     /// follows where no standard says (background, font) and whose tools
     /// it opens. `auto`: the installed one whose session ran last.
@@ -437,6 +446,23 @@ mod dock_tests {
             XServer::Auto
         };
         assert_eq!(parse(""), default);
+    }
+
+    #[test]
+    fn wallpaper_mode_round_trips() {
+        let old: Config = toml::from_str("[desktop]\nwallpaper_fit = \"fit\"\n").unwrap();
+        assert_eq!(old.desktop.wallpaper_mode, None);
+        assert_eq!(old.desktop.location, None);
+        assert!(!toml::to_string(&old).unwrap().contains("wallpaper_mode"));
+        let text = "[desktop]\nwallpaper_mode = \"dynamic\"\n\
+                    location = { latitude = 52.5, longitude = 13.4 }\n";
+        let config: Config = toml::from_str(text).unwrap();
+        let back: Config = toml::from_str(&toml::to_string_pretty(&config).unwrap()).unwrap();
+        assert_eq!(
+            back.desktop.wallpaper_mode,
+            Some(crate::WallpaperMode::Dynamic)
+        );
+        assert_eq!(back.desktop.location.unwrap().longitude, 13.4);
     }
 
     #[test]

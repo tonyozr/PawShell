@@ -9,8 +9,12 @@ use std::time::{Duration, Instant};
 use gpui::{AppContext as _, Context, RenderImage, SharedString};
 use paw_core::config::{Config, MenuBarConfig, PinnedApp};
 use paw_core::tiles::{Group, Place};
-use paw_core::{AppId, BackendKind, IconData, ShellEvent, WindowBackend, WindowId, WindowInfo};
+use paw_core::{
+    AppId, BackendKind, IconData, ShellEvent, WallpaperMode, WallpaperVersion, WindowBackend,
+    WindowId, WindowInfo,
+};
 
+use crate::pictures::{Board, Job, Picture};
 use crate::platform::{self, PinMatch};
 
 /// Icon size requested from the platform, in physical pixels. Larger than
@@ -142,24 +146,18 @@ pub struct ShellState {
     /// What the backend found about the active app besides its menu bar
     /// (window menu commands, jump list, version), read in the background.
     pub menu_extras: Option<(WindowId, Arc<paw_core::MenuExtras>)>,
-    /// What the desktop shows, and its picture decoded (with its size in
-    /// pixels) once read.
-    /// The common background (the primary display's), which the menu bar
-    /// and the glass follow.
-    pub wallpaper: paw_core::Wallpaper,
-    /// Backgrounds of displays (by platform display id) that have their
-    /// own; the others show the common one.
-    monitor_wallpapers: HashMap<String, paw_core::Wallpaper>,
+    /// What the desktops show. The common background (the primary
+    /// display's) is the one the menu bar and the glass follow.
+    pictures: Board,
     /// Displays the desktops are on, by platform display id.
     monitors: Vec<String>,
-    /// Decoded pictures (and their size in pixels), by file and its
-    /// modification time; `None` while being read or if unreadable.
-    wallpaper_images: HashMap<WallpaperVersion, Option<WallpaperImage>>,
-    /// The common picture the glass and menu bar colours were taken from.
-    wallpaper_sampled: Option<WallpaperVersion>,
-    pub desktop_color: u32,
-    /// Luminance of the wallpaper where the menu bar is: the top strip of
-    /// the picture, else the colour.
+    /// When the wallpapers' pictures were last chosen by the clock, and
+    /// when they are to be next.
+    wallpaper_clock: WallpaperClock,
+    /// Pixels to a logical pixel on the primary display.
+    primary_scale: f32,
+    /// Luminance of the wallpaper where the menu bar is: what shows there
+    /// of the picture, else the colour.
     wallpaper_luminance: f32,
     /// What lies under the menu bar is bright: use dark text. What the
     /// desktop composites there counts, the wallpaper and our X server's
@@ -207,12 +205,10 @@ impl ShellState {
             icons: HashMap::new(),
             menu_titles: Vec::new(),
             menu_extras: None,
-            wallpaper: paw_core::Wallpaper::default(),
-            monitor_wallpapers: HashMap::new(),
+            pictures: Board::new(),
             monitors: Vec::new(),
-            wallpaper_images: HashMap::new(),
-            wallpaper_sampled: None,
-            desktop_color: 0,
+            wallpaper_clock: WallpaperClock::default(),
+            primary_scale: 1.,
             tray: Vec::new(),
             group_icons: HashMap::new(),
             trash_lit: false,
@@ -221,6 +217,7 @@ impl ShellState {
             bright_menubar: false,
         };
         state.reload_appearance(cx);
+        Self::watch_wallpaper_files(cx);
         state.load_group_icons(cx);
         state.ensure_icons(cx);
         state
@@ -391,24 +388,18 @@ impl ShellState {
         }
     }
 
-    /// The background of a display, and its picture once decoded.
-    pub fn wallpaper_for(
-        &self,
-        monitor: Option<&str>,
-    ) -> (&paw_core::Wallpaper, Option<WallpaperImage>) {
-        let wallpaper = monitor
-            .and_then(|m| self.monitor_wallpapers.get(m))
-            .unwrap_or(&self.wallpaper);
-        let image = wallpaper
-            .version()
-            .and_then(|v| self.wallpaper_images.get(&v).cloned().flatten());
-        (wallpaper, image)
+    /// The background a display shows, and its picture once decoded.
+    pub fn wallpaper_for(&self, monitor: Option<&str>) -> (&paw_core::Wallpaper, Option<&Picture>) {
+        self.pictures.shown(monitor)
     }
 
     /// Tells the platform what is shown where: after a change of either.
     pub fn share_wallpapers(&self) {
         let mica = self.config.windows.mica;
-        platform::share_wallpapers(|m| mica.then(|| self.wallpaper_for(Some(m)).0.clone()));
+        platform::share_wallpapers(|m| {
+            let (wallpaper, picture) = self.wallpaper_for(Some(m));
+            mica.then(|| (wallpaper.clone(), picture.map(|p| p.reduced.clone())))
+        });
     }
 
     fn reload_appearance(&mut self, cx: &mut Context<Self>) {
@@ -426,87 +417,187 @@ impl ShellState {
             },
             None => system,
         };
-        self.wallpaper = pick(platform::system_wallpaper(None));
-        self.monitor_wallpapers = self
+        let common = pick(platform::system_wallpaper(None));
+        // Only those of their own.
+        let mut wanted: Vec<_> = self
             .monitors
             .iter()
-            .map(|m| (m.clone(), pick(platform::system_wallpaper(Some(m)))))
-            .filter(|(_, w)| *w != self.wallpaper)
+            .map(|m| (Some(m.clone()), pick(platform::system_wallpaper(Some(m)))))
+            .filter(|(_, w)| *w != common)
             .collect();
-        self.share_wallpapers();
-        self.desktop_color = self.wallpaper.color;
-        let color = self.desktop_color;
+        wanted.push((None, common));
+        self.pictures.set(wanted);
+        self.update_wallpapers(cx);
+        cx.notify();
+    }
 
-        // Decode the pictures shown now; forget the others.
-        let wanted: Vec<WallpaperVersion> = std::iter::once(&self.wallpaper)
-            .chain(self.monitor_wallpapers.values())
-            .filter_map(|w| w.version())
-            .collect();
-        self.wallpaper_images.retain(|v, _| wanted.contains(v));
-        for version in &wanted {
-            if self.wallpaper_images.contains_key(version) {
-                continue;
-            }
-            self.wallpaper_images.insert(version.clone(), None);
-            let version = version.clone();
-            cx.spawn(async move |this, cx| {
-                let path = version.0.clone();
-                let image = cx
-                    .background_spawn(async move {
-                        image::open(&path)
-                            .map_err(|err| {
-                                log::warn!("reading wallpaper {}: {err}", path.display())
-                            })
-                            .ok()
-                            .and_then(full_image)
-                    })
-                    .await;
-                let _ = this.update(cx, |state, cx| {
-                    if let Some(slot) = state.wallpaper_images.get_mut(&version) {
-                        *slot = image;
-                        cx.notify();
+    fn wallpaper_location(&self) -> Option<paw_core::Location> {
+        self.config.desktop.location.and_then(|l| l.valid())
+    }
+
+    /// Chooses the wallpapers' pictures for now, reads what is missing and
+    /// shows what is ready. Cheap when nothing changed.
+    pub fn update_wallpapers(&mut self, cx: &mut Context<Self>) {
+        let conditions =
+            paw_wallpaper::Conditions::now(crate::theme::is_dark(cx), self.config.desktop.location);
+        let mode = self.config.desktop.wallpaper_mode;
+        let choose = |source: &paw_wallpaper::Source| {
+            source.dynamic().map(|dynamic| {
+                let choice = dynamic.choose(mode, source.primary(), &conditions);
+                (choice.picture, choice.until)
+            })
+        };
+        let until = self
+            .pictures
+            .files()
+            .into_iter()
+            .filter_map(|source| choose(source)?.1)
+            .min();
+        self.wallpaper_clock.chosen(&conditions.now, until);
+        let settled = self.pictures.settle(|source| {
+            let primary = source.primary();
+            (choose(source).map_or(primary, |(p, _)| p), primary)
+        });
+        if !settled.dropped.is_empty() {
+            // Off the graphics card too, once every window is drawn anew.
+            cx.spawn(async move |_, cx| {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                cx.update(|cx| {
+                    for picture in settled.dropped {
+                        cx.drop_image(picture.image, None);
+                        if let Some(frost) = picture.frost {
+                            cx.drop_image(frost, None);
+                        }
                     }
                 });
             })
             .detach();
         }
-
-        // The menu bar has no backdrop of its own: its text colour follows
-        // what lies under it, the top strip of the common picture. Menus
-        // and panels get a blurred copy of it as their glass.
-        let common = self.wallpaper.version();
-        if common != self.wallpaper_sampled || common.is_none() {
-            self.wallpaper_sampled = common.clone();
-            self.wallpaper_luminance = luminance_of_color(color);
-            self.tone_menubar(cx);
-            crate::frost::set(None, color);
-            if let Some((path, _)) = common.clone() {
-                cx.spawn(async move |this, cx| {
-                    let sampled = cx
-                        .background_spawn(async move {
-                            let image = image::open(&path).ok()?;
-                            Some((top_strip_luminance(&image), crate::frost::prepare(&image)))
-                        })
-                        .await;
-                    let _ = this.update(cx, |state, cx| {
-                        // A newer picture may have been chosen meanwhile.
-                        if state.wallpaper_sampled != common {
-                            return;
-                        }
-                        if let Some((luminance, frost)) = sampled {
-                            crate::frost::set(paw_ui::render_image(frost), color);
-                            if let Some(luminance) = luminance {
-                                state.wallpaper_luminance = luminance;
-                                state.tone_menubar(cx);
-                            }
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
-            }
+        for job in settled.jobs {
+            self.read_wallpaper(job, cx);
         }
-        cx.notify();
+        if settled.changed {
+            self.share_wallpapers();
+            // Menus and panels get a blurred copy of the common picture as
+            // their glass.
+            let (wallpaper, picture) = self.wallpaper_for(None);
+            crate::frost::set(picture.and_then(|p| p.frost.clone()), wallpaper.color);
+            self.tone_menubar(cx);
+            cx.notify();
+            cx.refresh_windows();
+        }
+    }
+
+    /// Opens a wallpaper's file or decodes a picture of it, in the
+    /// background.
+    fn read_wallpaper(&mut self, job: Job<Arc<paw_wallpaper::Source>>, cx: &mut Context<Self>) {
+        fn logged<T>(what: &std::path::Path, result: anyhow::Result<T>) -> Option<T> {
+            result
+                .inspect_err(|err| log::warn!("reading wallpaper {}: {err:#}", what.display()))
+                .ok()
+        }
+        cx.spawn(async move |this, cx| match job {
+            Job::Open(version) => {
+                let path = version.path.clone();
+                let source = cx
+                    .background_spawn(async move {
+                        logged(&path, paw_wallpaper::Source::open(&path)).map(Arc::new)
+                    })
+                    .await;
+                let _ = this.update(cx, |state, cx| {
+                    state.pictures.opened(&version, source);
+                    state.update_wallpapers(cx);
+                });
+            }
+            Job::Decode(source, key) => {
+                let file = key.file.clone();
+                let number = key.picture;
+                let (picture, replaced) = cx
+                    .background_spawn(async move {
+                        let picture = logged(&file.path, source.decode(number)).map(Picture::new);
+                        let replaced = WallpaperVersion::of(file.path.clone()) != file;
+                        (picture, replaced)
+                    })
+                    .await;
+                let _ = this.update(cx, |state, cx| {
+                    // Written to meanwhile: this may be half of the one and
+                    // half of the other.
+                    if replaced && state.pictures.versions().contains(&key.file) {
+                        state.reload_appearance(cx);
+                    } else {
+                        state.pictures.decoded(&key, picture);
+                        state.update_wallpapers(cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Every second, with the menu bar's clock: is another picture due?
+    /// The clock may have been set, the time zone changed, or the computer
+    /// slept, none of which a timer would notice.
+    pub fn wallpaper_tick(&mut self, cx: &mut Context<Self>) {
+        if self.wallpaper_clock.due(&jiff::Zoned::now()) {
+            self.update_wallpapers(cx);
+        }
+    }
+
+    /// Looks whether the wallpapers' files were written to, for as long as
+    /// the shell runs: not every platform tells, and none about a picture
+    /// chosen in the config.
+    fn watch_wallpaper_files(cx: &mut Context<Self>) {
+        const EVERY: Duration = Duration::from_secs(2);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(EVERY).await;
+                let Ok(known) = this.update(cx, |state, _| state.pictures.versions()) else {
+                    return;
+                };
+                let written = cx
+                    .background_spawn(async move {
+                        known
+                            .into_iter()
+                            .any(|v| WallpaperVersion::of(v.path.clone()) != v)
+                    })
+                    .await;
+                if written {
+                    let _ = this.update(cx, |state, cx| state.reload_appearance(cx));
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The modes to choose from for the wallpapers shown, the one in force,
+    /// and whether one follows the sun but does not know from where. None
+    /// for ordinary pictures.
+    pub fn wallpaper_modes(&self) -> Option<(Vec<WallpaperMode>, WallpaperMode, bool)> {
+        let location = self.wallpaper_location();
+        let files = self.pictures.files();
+        let mut dynamic = files.iter().filter_map(|s| s.dynamic()).peekable();
+        let first = dynamic
+            .peek()?
+            .mode(self.config.desktop.wallpaper_mode, location);
+        let (mut offered, mut lost) = (Vec::new(), false);
+        for file in dynamic {
+            offered.extend(file.modes());
+            lost |= file.lacks_location(location);
+        }
+        let modes = [
+            WallpaperMode::Automatic,
+            WallpaperMode::Dynamic,
+            WallpaperMode::Light,
+            WallpaperMode::Dark,
+        ];
+        let modes = modes.into_iter().filter(|m| offered.contains(m)).collect();
+        Some((modes, first, lost))
+    }
+
+    /// The primary display's size or scale is another now.
+    pub fn primary_display_changed(&mut self, scale: f32, cx: &mut Context<Self>) {
+        self.primary_scale = scale;
+        self.tone_menubar(cx);
     }
 
     /// Our X server's desktop windows now, bottom to top. Called on every
@@ -521,14 +612,45 @@ impl ShellState {
     /// primary display: the wallpaper, and the desktop windows laid over
     /// it there, measured where the bar is.
     fn tone_menubar(&mut self, cx: &gpui::App) {
-        let under = match cx.primary_display() {
+        let (wallpaper, picture) = self.wallpaper_for(None);
+        let color = wallpaper.color;
+        let display = cx.primary_display();
+        let height = self.config.menubar.height.max(1.);
+        self.wallpaper_luminance = match (picture, &display) {
+            (Some(picture), Some(display)) => {
+                // In the display's pixels, as a picture not scaled is.
+                let area = |b: gpui::Bounds<gpui::Pixels>| {
+                    let px = |v| f32::from(v) * self.primary_scale;
+                    (
+                        px(b.origin.x),
+                        px(b.origin.y),
+                        px(b.size.width),
+                        px(b.size.height),
+                    )
+                };
+                let here = display.bounds();
+                let all = cx
+                    .displays()
+                    .iter()
+                    .map(|d| d.bounds())
+                    .reduce(|a, b| a.union(&b))
+                    .unwrap_or(here);
+                let here = area(here);
+                let strip = (here.0, here.1, here.2, height * self.primary_scale);
+                picture
+                    .reduced
+                    .luminance_in(strip, wallpaper.fit, here, area(all), color)
+            }
+            _ => luminance_of_color(color),
+        };
+        let under = match display {
             Some(display) if !self.x_desktop.is_empty() => {
                 let b = display.bounds();
                 let strip = (
                     f32::from(b.origin.x) as i32,
                     f32::from(b.origin.y) as i32,
                     f32::from(b.size.width).max(1.) as u32,
-                    self.config.menubar.height.max(1.) as u32,
+                    height as u32,
                 );
                 crate::xdesktop::luminance_under(&self.x_desktop, self.wallpaper_luminance, strip)
             }
@@ -1370,7 +1492,9 @@ impl ShellState {
     /// lighter than a reload, the pins and their icons stay.
     pub fn set_config(&mut self, config: Config, cx: &mut Context<Self>) {
         let desktop_changed = self.config.desktop.wallpaper != config.desktop.wallpaper
-            || self.config.desktop.wallpaper_fit != config.desktop.wallpaper_fit;
+            || self.config.desktop.wallpaper_fit != config.desktop.wallpaper_fit
+            || self.config.desktop.wallpaper_mode != config.desktop.wallpaper_mode
+            || self.config.desktop.location != config.desktop.location;
         let mica_changed = self.config.windows.mica != config.windows.mica;
         self.config = config;
         if desktop_changed {
@@ -1466,51 +1590,39 @@ fn reorder(
     order
 }
 
-/// Mean luminance of the top 4% of an image (what the menu bar covers).
-/// A wallpaper picture: its file and that file's modification time.
-pub type WallpaperVersion = (PathBuf, Option<std::time::SystemTime>);
-/// A decoded wallpaper and its size in pixels.
-pub type WallpaperImage = (Arc<RenderImage>, (u32, u32));
-
-/// The wallpaper as GPUI draws it (BGRA), no larger than any display
-/// needs.
-fn full_image(image: image::DynamicImage) -> Option<WallpaperImage> {
-    const MAX: u32 = 8192;
-    let image = if image.width() > MAX || image.height() > MAX {
-        image.resize(MAX, MAX, image::imageops::FilterType::Triangle)
-    } else {
-        image
-    };
-    let mut rgba = image.to_rgba8();
-    for pixel in rgba.pixels_mut() {
-        pixel.0.swap(0, 2);
-    }
-    let size = rgba.dimensions();
-    Some((
-        Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])),
-        size,
-    ))
+/// When the pictures of dynamic wallpapers are chosen again: at the time
+/// the last choice named, and whenever the clock did something else than go
+/// on.
+#[derive(Default)]
+struct WallpaperClock {
+    /// None: no wallpaper goes by the clock.
+    until: Option<jiff::Timestamp>,
+    /// The time and the offset from UTC when last looked at.
+    seen: Option<(jiff::Timestamp, jiff::tz::Offset)>,
 }
 
-fn top_strip_luminance(image: &image::DynamicImage) -> Option<f32> {
-    // Small is plenty for an average and keeps this fast.
-    let small = image.thumbnail(256, 256).to_rgb8();
-    let rows = (small.height() / 25).max(1);
-    let mut sum = 0.;
-    let mut count = 0.;
-    for y in 0..rows {
-        for x in 0..small.width() {
-            let [r, g, b] = small.get_pixel(x, y).0;
-            sum += luminance_of_color((r as u32) << 16 | (g as u32) << 8 | b as u32);
-            count += 1.;
-        }
+impl WallpaperClock {
+    fn chosen(&mut self, now: &jiff::Zoned, until: Option<jiff::Timestamp>) {
+        self.until = until;
+        self.seen = Some((now.timestamp(), now.offset()));
     }
-    (count > 0.).then(|| sum / count)
+
+    fn due(&mut self, now: &jiff::Zoned) -> bool {
+        let Some(until) = self.until else {
+            return false;
+        };
+        let (time, offset) = (now.timestamp(), now.offset());
+        let jumped = self.seen.is_some_and(|(before, there)| {
+            there != offset || time < before || time.duration_since(before).as_secs() > 60
+        });
+        self.seen = Some((time, offset));
+        jumped || time >= until
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::reorder;
+    use super::{WallpaperClock, reorder};
 
     fn v(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
@@ -1545,5 +1657,31 @@ mod tests {
                 "tray:steam.exe#1"
             ])
         );
+    }
+
+    #[test]
+    fn wallpapers_go_by_the_clock() {
+        let at = |time: &str| -> jiff::Zoned { time.parse().unwrap() };
+        let mut clock = WallpaperClock::default();
+        let start = at("2026-03-01T10:00[Europe/Berlin]");
+        clock.chosen(&start, None);
+        assert!(!clock.due(&at("2026-03-02T10:00[Europe/Berlin]")));
+        let until = at("2026-03-01T10:00:02[Europe/Berlin]").timestamp();
+        clock.chosen(&start, Some(until));
+        assert!(!clock.due(&at("2026-03-01T10:00:01[Europe/Berlin]")));
+        assert!(clock.due(&at("2026-03-01T10:00:02[Europe/Berlin]")));
+        // Set back, set forward (or slept), another time zone: each once.
+        let far = at("2027-01-01T00:00[UTC]").timestamp();
+        clock.chosen(&start, Some(far));
+        for (time, due) in [
+            ("2026-03-01T09:00[Europe/Berlin]", true),
+            ("2026-03-01T09:00:01[Europe/Berlin]", false),
+            ("2026-03-01T17:00[Europe/Berlin]", true),
+            ("2026-03-01T17:00:01[Europe/Berlin]", false),
+            ("2026-03-01T16:00:02[UTC]", true),
+            ("2026-03-01T16:00:03[UTC]", false),
+        ] {
+            assert_eq!(clock.due(&at(time)), due, "{time}");
+        }
     }
 }

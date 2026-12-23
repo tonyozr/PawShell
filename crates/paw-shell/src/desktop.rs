@@ -110,11 +110,22 @@ impl DesktopView {
         let clock = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                let ticked = this.update(cx, |view, cx| {
+                    view.state.update(cx, |state, cx| state.wallpaper_tick(cx));
+                    cx.notify();
+                });
+                if ticked.is_err() {
                     break;
                 }
             }
         });
+        // Light or dark as the toolkit sees it, where the platform does not
+        // say: a dynamic wallpaper follows.
+        cx.observe_window_appearance(window, |view, _, cx| {
+            view.state
+                .update(cx, |state, cx| state.update_wallpapers(cx));
+        })
+        .detach();
         // There is no event for layout switches in other apps: poll, cheaply.
         let keyboard_poll = cx.spawn(async move |this, cx| {
             loop {
@@ -178,6 +189,7 @@ impl DesktopView {
             x_desktop: Default::default(),
         };
         view.frame = view.display_frame(window, cx);
+        view.tell_primary_display(window, cx);
         // Every frame resampled before the first knead: none is drawn late.
         let pixels = (PAW_SIZE * window.scale_factor()).round() as u32;
         cx.background_spawn(async move {
@@ -1187,6 +1199,16 @@ impl DesktopView {
         ))
     }
 
+    /// The menu bar's colours go by the primary display, if this is on it.
+    fn tell_primary_display(&self, window: &Window, cx: &mut Context<Self>) {
+        let here = window.display(cx).map(|d| d.id());
+        if here == cx.primary_display().map(|d| d.id()) {
+            let scale = window.scale_factor();
+            self.state
+                .update(cx, |state, cx| state.primary_display_changed(scale, cx));
+        }
+    }
+
     /// Opened at its display's size, the window keeps covering it when the
     /// size changes; otherwise the menu bar's right end (tray, clock) is
     /// left beyond a smaller screen. Moved outside of rendering: moving a
@@ -1201,6 +1223,7 @@ impl DesktopView {
         log::info!("desktop: display is now {frame:?}; fitting the window");
         self.frame = Some(frame);
         self.state.read(cx).share_wallpapers();
+        self.tell_primary_display(window, cx);
         let handle = platform::native_handle(window);
         cx.spawn(async move |_, cx| {
             platform::set_frame(handle, frame.0, frame.1, frame.2, frame.3, 0);
@@ -1843,7 +1866,12 @@ fn wallpaper_layer(
     cx: &App,
 ) -> Option<AnyElement> {
     let (wallpaper, image) = state.wallpaper_for(monitor);
-    let (image, (width, height)) = image?;
+    let crate::pictures::Picture {
+        image,
+        size: (width, height),
+        ..
+    } = image?;
+    let (width, height) = (*width, *height);
     let scale = window.scale_factor();
     // The picture's own size, in this display's logical pixels.
     let (w, h) = (px(width as f32 / scale), px(height as f32 / scale));

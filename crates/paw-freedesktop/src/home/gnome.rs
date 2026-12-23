@@ -156,12 +156,16 @@ pub(super) fn file_of_uri(uri: &str) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-/// A picture the desktop can decode: PNG, JPEG, WebP and BMP as they are;
+/// A picture the desktop can decode: PNG, JPEG, WebP, BMP and HEIC (Apple's
+/// dynamic wallpapers too, whatever GNOME makes of them) as they are;
 /// GNOME's timed backgrounds (XML) by their first picture; JPEG XL and SVG
 /// (what GNOME and Fedora ship) converted once to a PNG in the cache, as
 /// Windows keeps a transcoded copy of its wallpaper.
 pub(super) fn displayable(path: &Path, dark: bool) -> Option<PathBuf> {
-    let ext = path.extension()?.to_str()?.to_lowercase();
+    let ext = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
     match ext.as_str() {
         "xml" => {
             let text = std::fs::read_to_string(path).ok()?;
@@ -348,6 +352,16 @@ mod tests {
         assert_eq!(super::family_of("Inter").as_deref(), Some("Inter"));
     }
     use super::*;
+
+    #[test]
+    fn heic_files_stay_as_they_are() {
+        let path = std::env::temp_dir().join(format!("paw day {}.HEIC", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        let uri = format!("file://{}", path.display()).replace(' ', "%20");
+        let found = file_of_uri(&uri).and_then(|p| displayable(&p, true));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(found, Some(path));
+    }
 
     #[test]
     fn uris_and_xml() {

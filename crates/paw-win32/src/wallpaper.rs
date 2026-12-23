@@ -18,16 +18,23 @@ pub(crate) const COLORS_KEY: PCWSTR = w!("Control Panel\\Colors");
 
 /// The background Windows is set to show.
 pub fn current() -> Wallpaper {
-    let image = registry_string(DESKTOP_KEY, w!("WallPaper"))
+    let image = common_value()
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .and_then(|path| {
+            // Windows may name its own copy, a still JPEG: the file it was
+            // made from may have more to show.
+            let copy = transcoded();
+            if path.as_os_str().eq_ignore_ascii_case(&copy)
+                && let Some(original) = transcoded_from()
+            {
+                return Some(original);
+            }
             if path.is_file() {
                 return Some(path);
             }
             // The picture was moved or deleted: Windows still shows its
             // own copy.
-            let copy = transcoded();
             copy.is_file().then_some(copy)
         });
     let style = registry_string(DESKTOP_KEY, w!("WallpaperStyle")).unwrap_or_default();
@@ -37,6 +44,38 @@ pub fn current() -> Wallpaper {
         fit: fit_from(style.trim(), tile.trim()),
         color: crate::system::desktop_color(),
     }
+}
+
+/// The common picture's path, as Windows has it.
+pub(crate) fn common_value() -> Option<String> {
+    registry_string(DESKTOP_KEY, w!("WallPaper"))
+}
+
+/// The file Windows made its copy from, if it is still there and is what
+/// it was then.
+fn transcoded_from() -> Option<PathBuf> {
+    let record = registry_bytes(DESKTOP_KEY, w!("TranscodedImageCache"))?;
+    let (path, size) = transcoded_record(&record)?;
+    let now = std::fs::metadata(&path).ok()?;
+    (now.is_file() && now.len() as u32 == size).then_some(path)
+}
+
+/// What `TranscodedImageCache` says of the original: its path and size (the
+/// lower 32 bits). Not documented: a signature, the size, width and height
+/// (32 bits each), the time it was modified (64), then the path in UTF-16
+/// up to a zero.
+fn transcoded_record(record: &[u8]) -> Option<(PathBuf, u32)> {
+    let size = u32::from_le_bytes(record.get(4..8)?.try_into().ok()?);
+    let wide: Vec<u16> = record
+        .get(24..)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .take_while(|c| *c != 0)
+        .collect();
+    let path = PathBuf::from(String::from_utf16(&wide).ok()?);
+    path.is_absolute().then_some((path, size))
 }
 
 /// Windows' own copy of the current picture.
@@ -136,19 +175,53 @@ pub(crate) fn registry_string(key: PCWSTR, value: PCWSTR) -> Option<String> {
     }
 }
 
+fn registry_bytes(key: PCWSTR, value: PCWSTR) -> Option<Vec<u8>> {
+    use windows::Win32::System::Registry::RRF_RT_REG_BINARY;
+    let read = |data: Option<*mut core::ffi::c_void>, size: &mut u32| unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            value,
+            RRF_RT_REG_BINARY,
+            None,
+            data,
+            Some(size),
+        )
+        .ok()
+        .ok()
+    };
+    let mut size = 0u32;
+    read(None, &mut size)?;
+    let mut bytes = vec![0u8; size as usize];
+    read(Some(bytes.as_mut_ptr() as *mut _), &mut size)?;
+    bytes.truncate(size as usize);
+    Some(bytes)
+}
+
 /// Where PawShell keeps the pictures chosen for single displays (through
 /// `IDesktopWallpaper`): one value per display, named by its device path.
 pub(crate) const PER_MONITOR_KEY: PCWSTR = w!("Software\\PawShell\\Wallpapers");
+/// The value there that holds what the common picture was when they were
+/// chosen. Whoever sets the background without `IDesktopWallpaper` sets it
+/// for every display: with another common picture they are over.
+pub(crate) const CHOSEN_BESIDE: PCWSTR = w!("Common");
+
+/// The picture chosen for one display alone, if that still holds.
+pub(crate) fn own_picture(monitor: &str) -> Option<PathBuf> {
+    // Not recorded by older versions: then it holds.
+    let hold = registry_string(PER_MONITOR_KEY, CHOSEN_BESIDE)
+        .is_none_or(|common| common == common_value().unwrap_or_default());
+    registry_string(PER_MONITOR_KEY, PCWSTR(HSTRING::from(monitor).as_ptr()))
+        .filter(|_| hold)
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+}
 
 /// The background of one display: its own picture if one was chosen for
 /// it, otherwise the common one.
 pub fn current_for(monitor: Option<&str>) -> Wallpaper {
     let mut wallpaper = current();
-    if let Some(image) = monitor
-        .and_then(|id| registry_string(PER_MONITOR_KEY, PCWSTR(HSTRING::from(id).as_ptr())))
-        .map(PathBuf::from)
-        .filter(|path| path.is_file())
-    {
+    if let Some(image) = monitor.and_then(own_picture) {
         wallpaper.image = Some(image);
     }
     wallpaper
@@ -222,5 +295,28 @@ fn describe(
         let id = crate::from_wide(&device.DeviceID);
         let primary = info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0;
         (!id.is_empty()).then_some((id, info.monitorInfo.rcMonitor, primary))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_where_the_copy_comes_from() {
+        let mut record = vec![0x7a, 0xc3, 0x01, 0x00];
+        record.extend(1234u32.to_le_bytes());
+        record.extend([0; 16]);
+        record.extend(
+            "C:\\Pictures\\Sonoma.heic\0rest"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        assert_eq!(
+            transcoded_record(&record),
+            Some((PathBuf::from("C:\\Pictures\\Sonoma.heic"), 1234))
+        );
+        assert_eq!(transcoded_record(&record[..20]), None);
+        assert_eq!(transcoded_record(&record[..24]), None);
     }
 }

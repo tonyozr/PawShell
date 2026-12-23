@@ -19,8 +19,8 @@ use gpui::{
     WindowHandle, WindowKind, WindowOptions, div, hsla, img, point, prelude::FluentBuilder, px,
     size, svg,
 };
-use paw_core::WallpaperFit;
 use paw_core::config::{Config, HomeDesktop, SessionKind, Toggle, XServer};
+use paw_core::{WallpaperFit, WallpaperMode};
 
 use crate::platform;
 use crate::state::ShellState;
@@ -219,6 +219,8 @@ impl SettingsView {
         .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // The wallpaper's choices show once its file is read.
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
         if let Some(widgets) = crate::widgets::widgets(cx) {
             cx.observe(&widgets, |_, _, cx| cx.notify()).detach();
         }
@@ -972,7 +974,42 @@ impl SettingsView {
                             .into_any_element(),
                     )),
                 }
+                // Only for dynamic wallpapers, the system's too.
+                let modes = self.state.read(cx).wallpaper_modes();
+                let mut lost = false;
+                if let Some((modes, current, no_location)) = modes
+                    && modes.len() > 1
+                {
+                    lost = no_location;
+                    let name = |mode| match mode {
+                        WallpaperMode::Automatic => "Automatic",
+                        WallpaperMode::Dynamic => "Dynamic",
+                        WallpaperMode::Light => "Light",
+                        WallpaperMode::Dark => "Dark",
+                    };
+                    rows.push(row(
+                        p,
+                        "Appearance",
+                        None,
+                        self.segmented(
+                            p,
+                            "wallpaper-mode",
+                            modes.into_iter().map(|m| (name(m), m)).collect(),
+                            current,
+                            |c, v| c.desktop.wallpaper_mode = Some(v),
+                            false,
+                            cx,
+                        ),
+                    ));
+                }
                 let mut page = vec![group(p, rows)];
+                if lost {
+                    page.push(footnote(
+                        p,
+                        "Dynamic follows the sun where you are: set desktop.location in \
+                         config.toml. Until then it is light or dark, as the system is.",
+                    ));
+                }
                 page.extend(self.widgets_groups(p, cx));
                 if !cfg!(windows) {
                     page.push(group(
