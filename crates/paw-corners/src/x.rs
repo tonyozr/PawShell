@@ -26,7 +26,7 @@ x11rb::atom_manager! {
         _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_NORMAL, _NET_WM_WINDOW_TYPE_DIALOG,
         _NET_WM_WINDOW_TYPE_DOCK, _NET_WM_WINDOW_TYPE_DESKTOP, _NET_WM_STATE_BELOW, _NET_WM_ICON,
         _NET_SYSTEM_TRAY_OPCODE, _XEMBED_INFO, _XSETTINGS_SETTINGS,
-        _PAW_ACTIONS, _PAW_ACTION, _PAW_REMOVE_DESKTOP,
+        _PAW_ACTIONS, _PAW_ACTION, _PAW_REMOVE_DESKTOP, _PAW_ADD_DESKTOP,
         _PAW_CLIENT_LIST_ELSEWHERE, _PAW_DESKTOP_WINDOWS, _PAW_DOCK_WINDOWS,
         _PAW_ACTION_APPS, _PAW_ACTION_NOTIFICATIONS, _PAW_ACTION_LOCK,
     }
@@ -326,6 +326,11 @@ impl X {
         )
     }
 
+    /// Whether one can be added to a monitor that has its own.
+    pub fn adds_to_monitors(&self) -> bool {
+        (self.words(self.root, self.a._NET_SUPPORTED)).contains(&self.a._PAW_ADD_DESKTOP)
+    }
+
     /// Whether windows can be moved to other desktops.
     pub fn moves_windows(&self) -> bool {
         (self.words(self.root, self.a._NET_SUPPORTED))
@@ -609,6 +614,38 @@ impl X {
             h,
             small: true,
         })
+    }
+
+    /// Another of the same, to be forgotten by itself.
+    pub fn copy(&self, shot: &Shot) -> Result<Option<Shot>> {
+        let Some([rgb, _]) = self.formats else {
+            return Ok(None);
+        };
+        let (w, h) = (shot.w, shot.h);
+        let pixmap = self.c.generate_id()?;
+        self.c.create_pixmap(24, pixmap, self.root, w, h)?;
+        let picture = self.c.generate_id()?;
+        let none = render::CreatePictureAux::new();
+        self.c.render_create_picture(picture, pixmap, rgb, &none)?;
+        (self.c).copy_area(shot.pixmap, pixmap, self.gcs[0], 0, 0, 0, 0, w, h)?;
+        Ok(Some(Shot {
+            pixmap,
+            picture,
+            w,
+            h,
+            small: shot.small,
+        }))
+    }
+
+    /// Asks for a window to be at a place, and of its size. It goes over the
+    /// others where that is ours to say (as [`X::lift`]).
+    pub fn put(&self, window: Window, to: Area, sized: bool) -> Result<()> {
+        let mut aux = ConfigureWindowAux::new().x(to.x).y(to.y);
+        if sized {
+            aux = aux.width(to.w as u32).height(to.h as u32);
+        }
+        self.c.configure_window(window, &aux)?;
+        Ok(())
     }
 
     pub fn forget(&self, shot: Shot) -> Result<()> {

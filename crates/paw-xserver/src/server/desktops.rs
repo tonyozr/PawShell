@@ -47,6 +47,9 @@ const SHOWING: &str = "_NET_SHOWING_DESKTOP";
 /// A message to the root: removes the desktop its first word tells. By
 /// EWMH there can only be fewer, which takes the last ones.
 const REMOVE: &str = "_PAW_REMOVE_DESKTOP";
+/// A message to the root, where monitors have desktops of their own: adds
+/// one to the monitor whose corner its first two words are.
+const ADD: &str = "_PAW_ADD_DESKTOP";
 /// EWMH's word for a window that can go to another desktop. Listed as
 /// supported where a `_NET_WM_DESKTOP` message moves windows.
 const MOVES: &str = "_NET_WM_ACTION_CHANGE_DESKTOP";
@@ -77,6 +80,7 @@ pub(super) fn root_messages(shared: &Shared) -> Vec<&'static str> {
     let native = &shared.native;
     let mut names = Vec::new();
     if native.desktops().is_some() {
+        names.extend(native.adds_to_monitors().then_some(ADD));
         names.extend(native.removes_any_desktop().then_some(REMOVE));
         names.extend(native.moves_windows().then_some(MOVES));
     }
@@ -225,6 +229,14 @@ pub(super) fn message(shared: &Shared, event: &[u8; 32], out: &mut Outbox) {
         // None at all is nothing a desktop can be.
         NUMBER if first > 0 => shared.native.set_desktop_count(first),
         REMOVE => shared.native.remove_desktop(first),
+        ADD => {
+            let corner = (first as i32, word(16) as i32);
+            let (screen, monitors) = (shared.native.screen(), shared.native.monitors());
+            let at = |m: &crate::native::Rect| (m.x - screen.x, m.y - screen.y) == corner;
+            if let Some(monitor) = monitors.iter().position(at) {
+                shared.native.add_desktop(monitor);
+            }
+        }
         SHOWING => {
             shared.native.show_desktop(first != 0);
             notify(shared, &mut shared.state(), SHOWING, out);

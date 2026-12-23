@@ -22,6 +22,8 @@ struct Platform {
     /// The screen is two monitors, 500 wide each; window 1 is on the left
     /// one, window 2 on the right one.
     two: bool,
+    /// How far window 1 was moved from its place.
+    off: Mutex<i32>,
     own: Mutex<Option<OwnDesktops>>,
 }
 
@@ -36,6 +38,7 @@ impl Default for Platform {
             bare: Mutex::default(),
             acted: Mutex::default(),
             two: false,
+            off: Mutex::default(),
             own: Mutex::default(),
         }
     }
@@ -70,7 +73,12 @@ impl Native for Platform {
             pid: 7,
             rect: Rect {
                 x: if self.two {
-                    500 * id as i32 - 400
+                    let off = if id == 1 {
+                        *self.off.lock().unwrap()
+                    } else {
+                        0
+                    };
+                    500 * id as i32 - 400 + off
                 } else {
                     100 * id as i32
                 },
@@ -158,6 +166,9 @@ impl Native for Platform {
         Some(vec![0x80; r.w as usize * r.h as usize * 4])
     }
     fn act(&self, id: u64, action: Action) {
+        if let (1, Action::Configure { x: Some(x), .. }) = (id, &action) {
+            *self.off.lock().unwrap() = x - 100;
+        }
         self.acted.lock().unwrap().push((id, format!("{action:?}")));
     }
 }
@@ -566,5 +577,41 @@ fn every_monitor_has_its_overview() {
     });
     platform.own.lock().unwrap().as_mut().unwrap().shown[0] = 2;
     gone(views);
+
+    // The left window is dragged to the right monitor: it goes there, and
+    // to the desktop shown there.
+    let (views, [left, _]) = open();
+    assert!(left.contains("Окно 1"), "{left}");
+    // Settled.
+    std::thread::sleep(Duration::from_millis(500));
+    let root = |x, y| {
+        move_to(x, y);
+        server.pointer(views[0], Pointer::Move, x, y, 0);
+    };
+    root(250, 330);
+    *platform.buttons.lock().unwrap() = 0x100;
+    server.pointer(views[0], Pointer::Press(1), 250, 330, 0);
+    std::thread::sleep(Duration::from_millis(100));
+    let before = shown(&server, views[1]).1;
+    root(760, 400);
+    // On the way it is seen on both.
+    until("the window over the other monitor", || {
+        (shown(&server, views[1]).1 > before).then_some(())
+    });
+    *platform.buttons.lock().unwrap() = 0;
+    server.pointer(views[0], Pointer::Release(1), 760, 400, 0);
+    until("the window on the other monitor", || {
+        (*platform.on.lock().unwrap() == [1, 1] && *platform.off.lock().unwrap() == 500)
+            .then_some(())
+    });
+    until("both overviews to show it", || {
+        let texts = [views[0], views[1]].map(|v| shown(&server, v).0);
+        (texts[0].contains("No open windows") && texts[1].contains("Окно 1")).then_some(())
+    });
+    // It stays so.
+    std::thread::sleep(Duration::from_millis(900));
+    let texts = [views[0], views[1]].map(|v| shown(&server, v).0);
+    assert!(texts[1].contains("Окно 1") && texts[1].contains("Окно 2"));
+    assert!(texts[0].contains("No open windows"), "{}", texts[0]);
     let _ = std::fs::remove_dir_all(dir);
 }

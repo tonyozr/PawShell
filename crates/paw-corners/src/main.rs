@@ -398,8 +398,20 @@ impl App {
             }
             Event::ButtonRelease(e) if e.detail == 1 => {
                 let (px, py) = (e.event_x.into(), e.event_y.into());
-                if let Some(view) = self.overviews.iter_mut().find(|v| v.id == e.event) {
-                    view.release(x, px, py)?;
+                if let Some(i) = self.overviews.iter().position(|v| v.id == e.event) {
+                    let at = (e.root_x.into(), e.root_y.into());
+                    let views = &mut self.overviews;
+                    // A window dragged may be let go of over another monitor.
+                    let other = (views.iter()).position(|v| v.is_at(at) && v.takes(x, at));
+                    let other = other.filter(|&n| n != i && views[i].is_dragged());
+                    let handed = match other {
+                        Some(n) => views[i].hand_over(x, (px, py))?.map(|h| (n, h)),
+                        None => None,
+                    };
+                    match handed {
+                        Some((n, handed)) => views[n].receive(x, handed)?,
+                        None => views[i].release(x, px, py)?,
+                    }
                 } else if let Some(panel) = &self.panel
                     && panel.id == e.event
                 {
@@ -471,6 +483,15 @@ impl App {
             } else {
                 view.close(x, &mut self.album)?;
             }
+        }
+        // A window dragged is seen on every monitor it is over.
+        let source = self.overviews.iter().position(Overview::is_dragged);
+        let source = source.map(|i| (i, self.overviews.remove(i)));
+        for view in &mut self.overviews {
+            view.visit(x, source.as_ref().map(|s| &s.1))?;
+        }
+        if let Some((i, view)) = source {
+            self.overviews.insert(i, view);
         }
         if let Some(choice) = self.overviews.iter().find_map(Overview::left) {
             for view in &mut self.overviews {

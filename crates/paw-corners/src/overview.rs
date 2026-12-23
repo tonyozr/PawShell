@@ -107,6 +107,7 @@ struct Change {
 }
 
 /// A window under the pointer with the button down.
+#[derive(Clone, Copy)]
 struct Drag {
     window: Window,
     /// Where it was pressed, and the pointer now.
@@ -121,6 +122,22 @@ struct Drag {
     going: bool,
     /// Seen last with the button down.
     down: Instant,
+}
+
+/// A window dragged here from the overview of another monitor, drawn here
+/// too as far as it is over this one.
+struct Guest {
+    /// As [`Overview::drag`], seen from here.
+    drag: Drag,
+    shot: Option<Shot>,
+}
+
+/// A window let go of over another monitor than its own.
+pub struct Handed {
+    entry: Entry,
+    drag: Drag,
+    /// The monitor it leaves.
+    from: Area,
 }
 
 /// Windows on the way to other places here, from where they were.
@@ -151,9 +168,12 @@ pub struct Overview {
     /// Windows can be moved between them.
     moves_windows: bool,
     drag: Option<Drag>,
+    guest: Option<Guest>,
     slide: Option<Slide>,
     /// A window was moved then: whether it went is seen a little later.
     moved: Option<(Instant, Window)>,
+    /// It came from another monitor.
+    received: bool,
     /// Only windows here are shown, no panel.
     alone: bool,
     /// Below it is the dock.
@@ -209,6 +229,18 @@ fn mapped(at: Area, from: Area, to: Area) -> Area {
         y: y(at.y),
         w: x(at.x + at.w) - x(at.x),
         h: y(at.y + at.h) - y(at.y),
+    }
+}
+
+/// Where a window at `at` on the monitor `from` goes on the monitor `to`:
+/// as it was there, as far as there is room.
+fn carried_over(at: Area, from: Area, to: Area) -> Area {
+    let (w, h) = (at.w.min(to.w), at.h.min(to.h));
+    Area {
+        x: to.x + (at.x - from.x).clamp(0, to.w - w),
+        y: to.y + (at.y - from.y).clamp(0, to.h - h),
+        w,
+        h,
     }
 }
 
@@ -411,15 +443,17 @@ impl Overview {
             waiting: VecDeque::new(),
             entries,
             current: desks.current,
-            // Nobody could say on which monitor.
-            adds: adds && !desks.own,
+            // Else nobody could say on which monitor.
+            adds: adds && (!desks.own || x.adds_to_monitors()),
             desks,
             removes_any,
             change: None,
             moves_windows: x.moves_windows(),
             drag: None,
+            guest: None,
             slide: None,
             moved: None,
+            received: false,
             alone: app,
             bottom: bottom.unwrap_or(area.h),
             hover: None,
@@ -674,17 +708,25 @@ impl Overview {
         let (message, value, change) = match remove {
             Some(gone) => {
                 let (message, value) = if self.removes_any {
-                    (x.a._PAW_REMOVE_DESKTOP, gone)
+                    (
+                        x.a._PAW_REMOVE_DESKTOP,
+                        [self.desks.numbers[gone] as u32, 0],
+                    )
                 } else {
-                    (x.a._NET_NUMBER_OF_DESKTOPS, count - 1)
+                    (x.a._NET_NUMBER_OF_DESKTOPS, [count as u32 - 1, 0])
                 };
                 let stays = gone != self.current;
                 let current = stays.then(|| self.current - usize::from(gone < self.current));
                 (message, value, (count - 1, current))
             }
             None => {
-                let message = x.a._NET_NUMBER_OF_DESKTOPS;
-                (message, count + 1, (count + 1, Some(self.current)))
+                let (message, value) = if self.desks.own {
+                    let corner = [self.area.x as u32, self.area.y as u32];
+                    (x.a._PAW_ADD_DESKTOP, corner)
+                } else {
+                    (x.a._NET_NUMBER_OF_DESKTOPS, [count as u32 + 1, 0])
+                };
+                (message, value, (count + 1, Some(self.current)))
             }
         };
         self.change = Some(Change {
@@ -696,7 +738,7 @@ impl Overview {
         });
         self.hover = None;
         self.waiting.clear();
-        x.ask(x.root, message, [value as u32, 0, 0, 0, 0])
+        x.ask(x.root, message, [value[0], value[1], 0, 0, 0])
     }
 
     fn watch_change(&mut self, x: &X) -> Result<()> {
@@ -708,14 +750,19 @@ impl Overview {
                 return Ok(());
             }
         } else {
-            let Desks { names, current, .. } = x.desks(self.area);
+            let Desks {
+                names,
+                current,
+                numbers,
+                ..
+            } = x.desks(self.area);
             let there = names.len() == change.count
                 && current < names.len()
                 && change.current.is_none_or(|c| c == current);
             if there {
                 change.done = Some(Instant::now());
                 if let Some(window) = change.window.take() {
-                    send(x, window, names.len() - 1)?;
+                    send(x, window, numbers[names.len() - 1])?;
                 }
             } else if change.since.elapsed() < CHANGE {
                 return Ok(());
@@ -746,6 +793,10 @@ impl Overview {
     /// Shows a window where it is: it may not have gone.
     fn watch_moved(&mut self, x: &X, window: Window) -> Result<()> {
         self.take_keys_again(x)?;
+        if std::mem::take(&mut self.received) {
+            // It may not even be on this monitor.
+            return self.reload(x);
+        }
         let on = x.first(window, x.a._NET_WM_DESKTOP);
         let on = on.and_then(|d| self.desks.find(d as usize));
         if let Some(i) = self.index(window)
@@ -1024,6 +1075,14 @@ impl Overview {
             s.fill(around(r, x.px(3)), x.px(5), self.theme.accent)?;
             return self.window(s, i, r, all);
         }
+        if let Some(guest) = &self.guest {
+            let r = self.lifted(x, &guest.drag);
+            s.fill(around(r, x.px(3)), x.px(5), self.theme.accent)?;
+            return match &guest.shot {
+                Some(shot) => s.picture(shot, around(r, 0), Some(all)),
+                None => s.tint(cut(around(r, 0), all), PLATE),
+            };
+        }
         for i in (0..self.entries.len()).filter(|&i| !self.is_here(i)) {
             let entry = &self.entries[i];
             if let Some((from, t)) = self.slides(entry.window)
@@ -1207,15 +1266,148 @@ impl Overview {
 
     /// Where a dragged window would go: a desktop's picture, the place for
     /// a new one, or, below the panel, the desktop shown.
-    fn target(&self, x: &X, window: Window, (px, py): (i32, i32)) -> Option<Spot> {
-        let to = match self.spot(x, px, py) {
-            Some(Spot::Desktop(n) | Spot::Remove(n)) => n,
-            Some(Spot::Add) => return Some(Spot::Add),
-            _ if py > self.panel_height(x) => self.current,
-            _ => return None,
-        };
+    fn target(&self, x: &X, window: Window, at: (i32, i32)) -> Option<Spot> {
         let on = self.entries[self.index(window)?].desktop;
-        (on != Some(to)).then_some(Spot::Desktop(to))
+        let to = self.landing(x, at)?;
+        (to == Spot::Add || on.map(Spot::Desktop) != Some(to)).then_some(to)
+    }
+
+    /// The same for one that is not here yet.
+    fn landing(&self, x: &X, (px, py): (i32, i32)) -> Option<Spot> {
+        let (w, h) = (self.area.w, self.area.h);
+        if !(0..w).contains(&px) || !(0..h).contains(&py) {
+            // Over another monitor.
+            return None;
+        }
+        match self.spot(x, px, py) {
+            Some(Spot::Desktop(n) | Spot::Remove(n)) => Some(Spot::Desktop(n)),
+            Some(Spot::Add) => Some(Spot::Add),
+            _ if py > self.panel_height(x) => Some(Spot::Desktop(self.current)),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a point (of the root) here.
+    pub fn is_at(&self, at: (i32, i32)) -> bool {
+        self.area.contains(at)
+    }
+
+    pub fn is_dragged(&self) -> bool {
+        self.drags()
+    }
+
+    /// Shows the window dragged in the overview of another monitor, or none.
+    pub fn visit(&mut self, x: &X, source: Option<&Overview>) -> Result<()> {
+        let ready = matches!(self.phase, Phase::Open) && self.change.is_none();
+        let area = self.area;
+        let drag = source.filter(|_| ready).and_then(|source| {
+            let mut drag = source.drag.filter(|d| d.going)?;
+            drag.at.0 += source.area.x - area.x;
+            drag.at.1 += source.area.y - area.y;
+            let r = self.lifted(x, &drag);
+            let seen = r.x < area.w && r.x + r.w > 0 && r.y < area.h && r.y + r.h > 0;
+            seen.then_some(drag)
+        });
+        let shot = match (self.guest.take(), &drag) {
+            (None, None) => return Ok(()),
+            (Some(old), Some(new)) if old.drag.window == new.window => {
+                if old.drag.at == new.at {
+                    self.guest = Some(old);
+                    return Ok(());
+                }
+                old.shot
+            }
+            (old, _) => {
+                if let Some(shot) = old.and_then(|g| g.shot) {
+                    x.forget(shot)?;
+                }
+                let shown = drag.and_then(|d| {
+                    let source = source?;
+                    source.entries[source.index(d.window)?].shot.as_ref()
+                });
+                shown.map(|shot| x.copy(shot)).transpose()?.flatten()
+            }
+        };
+        self.hover = drag.and_then(|d| self.landing(x, d.at));
+        self.guest = drag.map(|drag| Guest { drag, shot });
+        self.paint(x)
+    }
+
+    /// Whether a window let go of at this point (of the root) finds a place.
+    pub fn takes(&self, x: &X, at: (i32, i32)) -> bool {
+        let at = (at.0 - self.area.x, at.1 - self.area.y);
+        let ready = matches!(self.phase, Phase::Open) && self.change.is_none();
+        ready && self.landing(x, at).is_some()
+    }
+
+    /// Gives away the window dragged, let go of at `at` here.
+    pub fn hand_over(&mut self, x: &X, at: (i32, i32)) -> Result<Option<Handed>> {
+        let Some(mut drag) = self.drag.take() else {
+            return Ok(None);
+        };
+        drag.at = at;
+        let Some(i) = self.index(drag.window) else {
+            return Ok(None);
+        };
+        let entry = self.entries.remove(i);
+        let all = 0..self.entries.len();
+        self.waiting = all.filter(|&i| self.unread(i)).collect();
+        self.hover = None;
+        let from = self.places();
+        self.settle(x, from);
+        self.paint(x)?;
+        let from = self.area;
+        Ok(Some(Handed { entry, drag, from }))
+    }
+
+    /// Takes a window from another monitor: there it goes.
+    pub fn receive(&mut self, x: &X, handed: Handed) -> Result<()> {
+        let Handed {
+            mut entry,
+            mut drag,
+            from: old,
+        } = handed;
+        if let Some(shot) = self.guest.take().and_then(|g| g.shot) {
+            x.forget(shot)?;
+        }
+        drag.at.0 += old.x - self.area.x;
+        drag.at.1 += old.y - self.area.y;
+        let lifted = self.lifted(x, &drag);
+        let window = drag.window;
+        let to = self.landing(x, drag.at);
+        let at = carried_over(entry.at, old, self.area);
+        x.put(window, at, (at.w, at.h) != (entry.at.w, entry.at.h))?;
+        entry.at = at;
+        entry.place = at;
+        entry.shown = None;
+        let (count, minimized) = (self.desks.names.len(), entry.minimized);
+        // The new one comes last.
+        entry.desktop = Some(match to {
+            Some(Spot::Desktop(n)) => n,
+            Some(Spot::Add) => count,
+            _ => self.current,
+        });
+        let mut from = self.places();
+        from.push((window, lifted));
+        let desktop = entry.desktop.unwrap_or(self.current);
+        self.entries
+            .insert(if minimized { 0 } else { self.entries.len() }, entry);
+        let all = 0..self.entries.len();
+        self.waiting = all.filter(|&i| self.unread(i)).collect();
+        self.hover = None;
+        // What was held for the other is seen when this is done.
+        self.held = false;
+        if !minimized {
+            x.lift(window)?;
+        }
+        if to == Some(Spot::Add) {
+            return self.change(x, None, Some(window));
+        }
+        self.moved = Some((Instant::now(), window));
+        self.received = true;
+        self.settle(x, from);
+        send(x, window, self.desks.numbers[desktop])?;
+        self.paint(x)
     }
 
     /// Ends a drag with nothing done. False if there was none.
@@ -1314,6 +1506,9 @@ impl Overview {
             }
             return Ok(());
         }
+        if self.guest.is_some() {
+            return Ok(());
+        }
         let hover = self.spot(x, at.0, at.1);
         if hover != self.hover {
             self.hover = hover;
@@ -1349,7 +1544,8 @@ impl Overview {
                 album.keep(x, entry.window, entry.shot)?;
             }
         }
-        if let Some((shot, _)) = self.backdrop {
+        let guest = self.guest.and_then(|g| g.shot);
+        for shot in self.backdrop.map(|b| b.0).into_iter().chain(guest) {
             x.forget(shot)?;
         }
         album.pause();
@@ -1459,6 +1655,20 @@ mod tests {
         assert_eq!((small.x, small.y, small.w, small.h), (100, 20, 40, 30));
         assert_eq!(between(small, window, 0.), small);
         assert_eq!(between(small, window, 1.), window);
+    }
+
+    #[test]
+    fn a_window_has_its_place_on_another_monitor() {
+        let area = |x, y, w, h| Area { x, y, w, h };
+        let (from, to) = (area(0, 0, 1000, 800), area(1000, 100, 500, 600));
+        let over = |at| {
+            let r = carried_over(at, from, to);
+            (r.x, r.y, r.w, r.h)
+        };
+        assert_eq!(over(area(50, 60, 300, 200)), (1050, 160, 300, 200));
+        // Not past the edges, and no larger than it.
+        assert_eq!(over(area(900, 700, 300, 200)), (1200, 500, 300, 200));
+        assert_eq!(over(area(-20, 0, 900, 700)), (1000, 100, 500, 600));
     }
 
     #[test]

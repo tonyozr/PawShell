@@ -308,7 +308,9 @@ dragged out of the panel.
   windows of other desktops, which is how the
   tracker tells them from hidden ones. Without Explorer nobody gives the
   focus to a window after a switch, so the shell does. On X11 it is
-  `_NET_CURRENT_DESKTOP` and `_NET_WM_DESKTOP`.
+  `_NET_CURRENT_DESKTOP` and `_NET_WM_DESKTOP`. To bring a window of another
+  desktop forward, that desktop is asked for first: for
+  `_NET_ACTIVE_WINDOW` alone Openbox stays and marks the window as urgent.
   Our X server passes them on to X clients by EWMH
   (`paw-xserver/src/server/desktops.rs`): `_NET_NUMBER_OF_DESKTOPS`,
   `_NET_DESKTOP_NAMES`, `_NET_CURRENT_DESKTOP`, `_NET_SHOWING_DESKTOP` and
@@ -316,7 +318,8 @@ dragged out of the panel.
   desktops by asking for a larger `_NET_NUMBER_OF_DESKTOPS`; a smaller one
   takes the last away. Any other is removed with `_PAW_REMOVE_DESKTOP` (its
   index), listed in `_NET_SUPPORTED` where the platform can do that; on
-  other X displays only the last one has a cross in the overview. Windows
+  other X displays with one monitor only the last one has a cross in the
+  overview. Windows
   has Win+Ctrl+D and Win+Ctrl+F4 for it, which work on the desktop shown:
   the server goes there and back, looking after each key whether it took,
   as keys are lost while Windows is still changing desktops. A
@@ -338,6 +341,22 @@ dragged out of the panel.
   `_PAW_SHOWN_DESKTOPS`, the one each monitor shows. Without these a desktop
   spans all monitors, as on Windows. Hot corners and XStage go by that and by
   RandR's monitors only; they know nothing of the platform.
+  `_PAW_ADD_DESKTOP` (a monitor's corner) adds one to a monitor, where
+  `_NET_SUPPORTED` lists it.
+  Most X11 window managers (Openbox) have only desktops that span all
+  monitors. With several monitors, areas of Split Screen included, these are
+  shared out (`paw-xserver/src/native/x11/own.rs`): the windows of the
+  desktops shown are sticky for the window manager, all others are on their
+  own desktop, so one monitor's change moves nothing on the others. The
+  window manager's current desktop is the one of the monitor used last.
+  `_PAW_DESKTOP` on a window says where it belongs, `_PAW_MONITOR_DESKTOPS`
+  on the root whose each desktop is; both outlive a restart of the shell. A
+  window moved to another monitor goes to the desktop shown there. Each
+  monitor has one desktop at least, so there may be more of them than were
+  set up. When a monitor goes, its windows in sight come to the desktop shown
+  on the primary one, and its empty desktops are removed. With one monitor,
+  or a window manager that has desktops of single monitors itself, or cannot
+  move windows between them, nothing of this is done.
 - **Hot corners** (`paw-corners`): a plain X client. It draws its overview
   itself, from window pictures (RENDER): Task View is Explorer's and does
   not open without it. Each frame is drawn into a pixmap and copied at
@@ -362,7 +381,9 @@ dragged out of the panel.
   new ones take their place while it is open.
   Windows are dragged between desktops, also out of a desktop's picture,
   down to the desktop shown, and onto the plus, which makes a desktop for
-  the window.
+  the window. They go to another monitor the same way: its overview draws
+  the window too while it is over it, and asks for the window's new place
+  and desktop when it is let go of.
 - **Groups** (`[[menubar.group]]`): the user's own panels of status items,
   the same view as Control Center with the tiles only, under a name and an
   icon (one of the shell's, a picture, or a program's). Dropping an item on

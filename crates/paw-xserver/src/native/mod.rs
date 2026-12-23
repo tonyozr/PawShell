@@ -185,6 +185,13 @@ pub trait Native: Send + Sync {
     fn switch_desktop(&self, _index: u32) {}
     /// Adds desktops at the end, or removes the last ones.
     fn set_desktop_count(&self, _count: u32) {}
+    /// Whether one can be added to a monitor that has its own
+    /// ([`Native::add_desktop`]).
+    fn adds_to_monitors(&self) -> bool {
+        false
+    }
+    /// Adds one there, by its place in [`Native::monitors`].
+    fn add_desktop(&self, _monitor: usize) {}
     /// Whether any of them can be removed, not only the last
     /// ([`Native::remove_desktop`]).
     fn removes_any_desktop(&self) -> bool {

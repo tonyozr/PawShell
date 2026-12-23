@@ -135,8 +135,9 @@ impl Native for Platform {
     fn pointer(&self) -> (i32, i32) {
         (0, 0)
     }
-    fn capture(&self, _: Option<u64>, r: Rect) -> Option<Vec<u8>> {
-        Some(vec![0; r.w as usize * r.h as usize * 4])
+    /// All but the first can be had.
+    fn capture(&self, id: Option<u64>, r: Rect) -> Option<Vec<u8>> {
+        (id != Some(1)).then(|| vec![0; r.w as usize * r.h as usize * 4])
     }
     fn stack_own(&self, handle: u64, under: Option<u64>) {
         let mut acted = self.acted.lock().unwrap();
@@ -255,6 +256,14 @@ fn desktops_are_told_and_switched() {
     for window in [first, backdrop] {
         let g = c.conn.get_geometry(window).unwrap().reply().unwrap();
         assert_eq!((g.width, g.height), (100, 100));
+    }
+    // One the platform has no picture of is an error, not a black one.
+    let (pixmap, gc) = (c.conn.generate_id().unwrap(), c.conn.generate_id().unwrap());
+    c.conn.create_pixmap(24, pixmap, root, 10, 10).unwrap();
+    c.conn.create_gc(gc, pixmap, &Default::default()).unwrap();
+    for (window, had) in [(first, false), (backdrop, true)] {
+        let copied = c.conn.copy_area(window, pixmap, gc, 0, 0, 0, 0, 10, 10);
+        assert_eq!(copied.unwrap().check().is_ok(), had);
     }
     assert!(c.words(root, "_PAW_DOCK_WINDOWS").is_empty());
     assert_eq!(c.words(first, "_NET_WM_DESKTOP"), [0], "known elsewhere");

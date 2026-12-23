@@ -329,14 +329,15 @@ hardly been tested on real hardware.
 - There is one dock. Bring the pointer to the place at the bottom edge of
   another monitor where a hidden dock would come out, and it moves there.
 - The overview of a hot corner opens on all monitors at once, each with its own
-  windows and virtual desktops.
+  windows and virtual desktops. Windows can be dragged from one to another.
 - XStage keeps scenes of its own for each monitor.
 - Notifications come on the primary monitor.
 
 Known limitation: on Windows a virtual desktop spans all monitors, so they
 change desktops together. That is how Windows does it, and PawShell does not
-work around it. On X11 it is up to the window manager: where each monitor has
-desktops of its own (i3, for one), PawShell keeps them apart.
+work around it. On X11 each monitor has desktops of its own, and so has each
+area of a split screen: PawShell shares out the window manager's, unless that
+does it by itself (i3, for one).
 
 ## Layout
 

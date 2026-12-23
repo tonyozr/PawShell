@@ -397,6 +397,19 @@ impl Tracker {
     }
 }
 
+/// The desktop a window is on, if that is not the current one.
+fn other_desktop(s: &Shared, w: Window) -> Option<u32> {
+    let desktop = |w, property| {
+        get_u32s(&s.conn, w, property, AtomEnum::CARDINAL.into())
+            .first()
+            .copied()
+    };
+    let on = desktop(w, s.atoms._NET_WM_DESKTOP)?;
+    let current = desktop(s.root, s.atoms._NET_CURRENT_DESKTOP)?;
+    // 0xFFFFFFFF: on all of them.
+    (on != current && on != u32::MAX).then_some(on)
+}
+
 fn describe(s: &Shared, w: Window) -> Option<WindowInfo> {
     let a = &s.atoms;
     // Gone already (closed while we looked): no window, not one with no
@@ -449,19 +462,7 @@ fn describe(s: &Shared, w: Window) -> Option<WindowInfo> {
     let minimized =
         states.contains(&a._NET_WM_STATE_HIDDEN) || wm_state.first() == Some(&3 /* Iconic */);
 
-    // 0xFFFFFFFF: on all of them.
-    let desktop = |w, property| {
-        get_u32s(&s.conn, w, property, AtomEnum::CARDINAL.into())
-            .first()
-            .copied()
-    };
-    let elsewhere = match (
-        desktop(w, a._NET_WM_DESKTOP),
-        desktop(s.root, a._NET_CURRENT_DESKTOP),
-    ) {
-        (Some(on), Some(current)) => on != current && on != u32::MAX,
-        _ => false,
-    };
+    let elsewhere = other_desktop(s, w).is_some();
 
     let exe_path = exe_of(s, w);
     let named = s.namer.as_ref().and_then(|namer| {
@@ -643,6 +644,12 @@ impl WindowBackend for X11Backend {
         let w = window.raw as Window;
         let s = &self.shared;
         if s.ewmh {
+            // There first: window managers (Openbox) do not go to another
+            // desktop for a window, they only mark it as urgent.
+            if let Some(desktop) = other_desktop(s, w) {
+                let data = [desktop, CURRENT_TIME, 0, 0, 0];
+                self.client_message(s.root, s.atoms._NET_CURRENT_DESKTOP, data);
+            }
             // Source indication 2: request from a pager/taskbar.
             self.client_message(w, s.atoms._NET_ACTIVE_WINDOW, [2, CURRENT_TIME, 0, 0, 0]);
         } else {

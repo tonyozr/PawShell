@@ -979,9 +979,14 @@ impl Shared {
         for (client, mut event) in events {
             let conn = lock(&self.conns).get(&client).cloned();
             if let Some(conn) = conn {
+                // The number is read once nothing else can be written: one
+                // older than that of a reply already sent would be taken
+                // for a round of 65536 more, and the client would wait for
+                // its next reply forever.
+                let mut writer = lock(&conn.writer);
                 let seq = conn.seq.load(Ordering::Relaxed) as u16;
                 event[2..4].copy_from_slice(&seq.to_le_bytes());
-                let _ = lock(&conn.writer).write_all(&event);
+                let _ = writer.write_all(&event);
             }
         }
     }
@@ -4375,7 +4380,13 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                             },
                         ),
                         Some(Target::Native(win)) => {
-                            native.capture(Some(win.id), Rect { x: sx, y: sy, w, h })
+                            let taken = native.capture(Some(win.id), Rect { x: sx, y: sy, w, h });
+                            if taken.is_none() {
+                                // Out of sight, where the platform keeps no
+                                // picture then: told, or it would be black.
+                                return ctx.error(BAD_MATCH, src, major, minor);
+                            }
+                            taken
                         }
                         _ => return ctx.error(BAD_DRAWABLE, src, major, minor),
                     };

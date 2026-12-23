@@ -8,6 +8,8 @@
 //! Its look is: what its XSETTINGS manager publishes, our clients are told
 //! through ours.
 
+mod own;
+
 use std::sync::Arc;
 
 use x11rb::connection::{Connection, RequestConnection as _};
@@ -32,7 +34,8 @@ x11rb::atom_manager! {
         _NET_NUMBER_OF_DESKTOPS, _NET_SHOWING_DESKTOP, _NET_SUPPORTED, _NET_RESTACK_WINDOW,
         _NET_WM_ACTION_CHANGE_DESKTOP, _NET_WM_DESKTOP, _NET_WM_ICON, _NET_WM_ICON_GEOMETRY, _NET_WM_NAME, _NET_WM_PID, _NET_WM_STATE,
         _NET_WM_STATE_HIDDEN, _NET_WM_STATE_SKIP_TASKBAR, _NET_WM_WINDOW_TYPE,
-        _NET_WM_WINDOW_TYPE_DIALOG, _NET_WM_WINDOW_TYPE_DOCK, _NET_WM_WINDOW_TYPE_NORMAL,
+        _NET_WM_WINDOW_TYPE_DESKTOP, _NET_WM_WINDOW_TYPE_DIALOG, _NET_WM_WINDOW_TYPE_DOCK,
+        _NET_WM_WINDOW_TYPE_NORMAL, _PAW_DESKTOP, _PAW_MONITOR_DESKTOPS,
         WM_CHANGE_STATE, WM_PROTOCOLS, WM_STATE, WM_TAKE_FOCUS,
     }
 }
@@ -52,6 +55,8 @@ pub(super) struct X11Display {
     composite: bool,
     /// It has RandR 1.5 (monitors).
     randr: bool,
+    /// Desktops of single monitors, where the window manager has none.
+    own: Arc<own::Keeper>,
     /// To connect again (the look is watched on a connection of its own).
     name: Option<String>,
     screen: usize,
@@ -178,6 +183,7 @@ impl X11Display {
             atoms,
             composite,
             randr,
+            own: Arc::new(own::Keeper::connect(name, atoms, randr)?),
             name: name.map(str::to_owned),
             screen,
         }))
@@ -229,11 +235,12 @@ impl X11Display {
     }
 
     /// The application windows among `ids`, as the taskbar has them:
-    /// normal ones and dialogs, titled, on the current desktop (or on
-    /// `any`). All is asked at once: one round trip, however many there
+    /// normal ones and dialogs, titled, on the desktops shown (or `which`
+    /// others). All is asked at once: one round trip, however many there
     /// are.
-    fn describe(&self, ids: &[Window], any: bool) -> Vec<NativeWindow> {
+    fn describe(&self, ids: &[Window], which: Which) -> Vec<NativeWindow> {
         let a = &self.atoms;
+        let any = which != Which::Here;
         let desktops = if any { None } else { self.desktops() };
         // Known even where their number is not told.
         let current = self.root_words(a._NET_CURRENT_DESKTOP).first().copied();
@@ -286,10 +293,16 @@ impl X11Display {
             let list = |r: &Option<GetPropertyReply>| r.as_ref().map(words).unwrap_or_default();
             let first = |r| list(r).first().copied();
             let states = list(&state);
-            let application = first(&kind).is_none_or(|k| {
+            let kind = first(&kind);
+            let application = kind.is_none_or(|k| {
                 k == a._NET_WM_WINDOW_TYPE_NORMAL || k == a._NET_WM_WINDOW_TYPE_DIALOG
             });
-            let here = match (first(&on), &desktops, current) {
+            let shell = which == Which::Shell
+                && kind.is_some_and(|k| {
+                    k == a._NET_WM_WINDOW_TYPE_DESKTOP || k == a._NET_WM_WINDOW_TYPE_DOCK
+                });
+            let on = self.own.home(id).or(first(&on));
+            let here = match (on, &desktops, current) {
                 (Some(on), _, _) if any || on == u32::MAX => true,
                 (Some(on), Some(all), _) => all.is_shown(on),
                 (Some(on), None, Some(current)) => on == current,
@@ -300,10 +313,12 @@ impl X11Display {
                 .flatten()
                 .map(|r| String::from_utf8_lossy(&r.value).into_owned())
                 .find(|t| !t.is_empty());
+            let title = title.or(shell.then(String::new));
             let Some(title) = title else {
                 continue;
             };
-            if !application || !here || states.contains(&a._NET_WM_STATE_SKIP_TASKBAR) {
+            let listed = application && !states.contains(&a._NET_WM_STATE_SKIP_TASKBAR);
+            if !here || !(listed || shell) {
                 continue;
             }
             // The class, else the instance before it.
@@ -336,6 +351,24 @@ impl X11Display {
             });
         }
         windows
+    }
+
+    /// Windows of this type among those the window manager lists.
+    fn of_type(&self, kind: u32) -> Vec<u64> {
+        let property = self.atoms._NET_WM_WINDOW_TYPE;
+        let asked: Vec<_> = (self.root_words(self.atoms._NET_CLIENT_LIST).into_iter())
+            .filter_map(|id| {
+                let any = AtomEnum::ANY;
+                let get = self.conn.get_property(false, id, property, any, 0, 8);
+                Some((id, get.ok()?))
+            })
+            .collect();
+        let is = |get: x11rb::cookie::Cookie<_, GetPropertyReply>| {
+            get.reply().is_ok_and(|r| words(&r).first() == Some(&kind))
+        };
+        (asked.into_iter())
+            .filter_map(|(id, get)| is(get).then_some(id.into()))
+            .collect()
     }
 
     /// Asks the window manager something about a window.
@@ -412,6 +445,50 @@ impl X11Display {
     }
 }
 
+/// The monitors by RandR, with their names, the primary one first. None
+/// where it does not tell.
+fn monitors_of(conn: &RustConnection, root: Window, randr: bool) -> Vec<(u32, Rect)> {
+    let mut list = (randr)
+        .then(|| conn.randr_get_monitors(root, true).ok())
+        .flatten()
+        .and_then(|c| c.reply().ok())
+        .map_or(Vec::new(), |r| r.monitors);
+    list.sort_by_key(|m| !m.primary);
+    let known = |m: x11rb::protocol::randr::MonitorInfo| {
+        let rect = Rect {
+            x: m.x.into(),
+            y: m.y.into(),
+            w: m.width.into(),
+            h: m.height.into(),
+        };
+        (m.name, rect)
+    };
+    list.into_iter().map(known).collect()
+}
+
+/// A desktop's name. Those Openbox makes up itself ("desktop 2", also in
+/// other languages) begin with a capital, as all others do.
+fn made_up(name: &str, number: u32) -> String {
+    let mut letters = name.chars();
+    match letters.next() {
+        Some(first) if name.ends_with(&format!(" {number}")) => {
+            first.to_uppercase().chain(letters).collect()
+        }
+        _ => name.to_owned(),
+    }
+}
+
+/// Which windows are meant.
+#[derive(Clone, Copy, PartialEq)]
+enum Which {
+    /// Applications' on the desktops shown.
+    Here,
+    /// Applications' on any desktop.
+    Any,
+    /// The shell's too: the desktop itself and the docks.
+    Shell,
+}
+
 /// A property's 32-bit values.
 fn words(reply: &GetPropertyReply) -> Vec<u32> {
     reply.value32().map(Iterator::collect).unwrap_or_default()
@@ -463,7 +540,7 @@ impl Native for X11Display {
         if ids.is_empty() {
             ids = self.root_words(self.atoms._NET_CLIENT_LIST);
         }
-        self.describe(&ids, false)
+        self.describe(&ids, Which::Here)
     }
     fn elsewhere(&self) -> Vec<NativeWindow> {
         let Some(desktops) = self.desktops() else {
@@ -477,33 +554,34 @@ impl Native for X11Display {
             let on = self.desktop_of(id.into());
             on.is_some_and(|on| !desktops.is_shown(on))
         });
-        self.describe(&ids, true)
+        self.describe(&ids, Which::Any)
     }
     fn window(&self, id: u64) -> Option<NativeWindow> {
-        self.describe(&[id.try_into().ok()?], true).pop()
+        self.describe(&[id.try_into().ok()?], Which::Shell).pop()
+    }
+    fn backdrops(&self) -> Vec<u64> {
+        self.of_type(self.atoms._NET_WM_WINDOW_TYPE_DESKTOP)
+    }
+    fn docks(&self) -> Vec<u64> {
+        self.of_type(self.atoms._NET_WM_WINDOW_TYPE_DOCK)
     }
     fn monitors(&self) -> Vec<Rect> {
-        let mut list = (self.randr)
-            .then(|| self.conn.randr_get_monitors(self.root, true).ok())
-            .flatten()
-            .and_then(|c| c.reply().ok())
-            .map_or(Vec::new(), |r| r.monitors);
-        list.sort_by_key(|m| !m.primary);
+        let list = monitors_of(&self.conn, self.root, self.randr);
         if list.is_empty() {
             return vec![self.screen()];
         }
-        let rect = |m: x11rb::protocol::randr::MonitorInfo| Rect {
-            x: m.x.into(),
-            y: m.y.into(),
-            w: m.width.into(),
-            h: m.height.into(),
-        };
-        list.into_iter().map(rect).collect()
+        list.into_iter().map(|m| m.1).collect()
     }
     fn desktops(&self) -> Option<Desktops> {
         let first = |property| self.root_words(property).first().copied();
-        let count = first(self.atoms._NET_NUMBER_OF_DESKTOPS)?.min(1000);
-        let current = first(self.atoms._NET_CURRENT_DESKTOP)?;
+        let mut count = first(self.atoms._NET_NUMBER_OF_DESKTOPS)?.min(1000);
+        let mut current = first(self.atoms._NET_CURRENT_DESKTOP)?;
+        let own = self.own.desktops();
+        if let Some((own, asked)) = &own {
+            // The window manager may still be at it.
+            count = own.monitors.len() as u32;
+            current = asked.unwrap_or(current);
+        }
         let names = self
             .conn
             .get_property(
@@ -522,16 +600,19 @@ impl Native for X11Display {
         let names = (1..=count).map(|n| {
             (names.next().filter(|name| !name.is_empty())).map_or_else(
                 || format!("Desktop {n}"),
-                |name| String::from_utf8_lossy(name).into_owned(),
+                |name| made_up(&String::from_utf8_lossy(name), n),
             )
         });
         Some(Desktops {
             current,
             names: names.collect(),
-            own: self.own_desktops(count, current),
+            own: (own.map(|(own, _)| own)).or_else(|| self.own_desktops(count, current)),
         })
     }
     fn desktop_of(&self, id: u64) -> Option<u32> {
+        if let Some(home) = self.own.home(id.try_into().ok()?) {
+            return Some(home);
+        }
         let property = self.atoms._NET_WM_DESKTOP;
         let on = self
             .conn
@@ -542,6 +623,9 @@ impl Native for X11Display {
         words(&on).first().copied().filter(|&n| n != u32::MAX)
     }
     fn switch_desktop(&self, index: u32) {
+        if self.own.switch(index) {
+            return;
+        }
         self.ask(
             self.root,
             self.atoms._NET_CURRENT_DESKTOP,
@@ -557,42 +641,37 @@ impl Native for X11Display {
         );
         let _ = self.conn.flush();
     }
+    fn adds_to_monitors(&self) -> bool {
+        self.own.is_active()
+    }
+    fn add_desktop(&self, monitor: usize) {
+        self.own.add(monitor);
+    }
+    fn removes_any_desktop(&self) -> bool {
+        self.own.is_active()
+    }
+    fn remove_desktop(&self, index: u32) {
+        self.own.remove(index);
+    }
     fn moves_windows(&self) -> bool {
         self.root_words(self.atoms._NET_SUPPORTED)
             .contains(&self.atoms._NET_WM_ACTION_CHANGE_DESKTOP)
     }
     fn move_to_desktop(&self, id: u64, index: u32) {
-        if let Ok(window) = id.try_into() {
+        if let Ok(window) = id.try_into()
+            && !self.own.send(window, index)
+        {
             let data = [index, PAGER, 0, 0, 0];
             self.ask(window, self.atoms._NET_WM_DESKTOP, data);
             let _ = self.conn.flush();
         }
     }
     fn watch_desktops(&self, changed: Box<dyn Fn() + Send + Sync>) {
-        let (name, screen, a) = (self.name.clone(), self.screen, self.atoms);
-        let run = move || -> anyhow::Result<()> {
-            let (conn, _) = x11rb::connect(name.as_deref())?;
-            let root = conn.setup().roots[screen].root;
-            let mask = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
-            conn.change_window_attributes(root, &mask)?.check()?;
-            let watched = [
-                a._NET_CURRENT_DESKTOP,
-                a._NET_NUMBER_OF_DESKTOPS,
-                a._NET_DESKTOP_NAMES,
-                a._NET_DESKTOP_VIEWPORT,
-            ];
-            loop {
-                if let Event::PropertyNotify(e) = conn.wait_for_event()?
-                    && watched.contains(&e.atom)
-                {
-                    changed();
-                }
-            }
-        };
+        let own = self.own.clone();
         let spawned = std::thread::Builder::new()
             .name("paw-x display desktops".into())
             .spawn(move || {
-                if let Err(err) = run() {
+                if let Err(err) = own.watch(&changed) {
                     log::warn!("X display's desktops no longer followed: {err}");
                 }
             });
@@ -727,7 +806,22 @@ impl Native for X11Display {
                 }
             }
             Action::Minimize => self.ask(window, a.WM_CHANGE_STATE, [ICONIC, 0, 0, 0, 0]),
-            Action::Focus => self.ask(window, a._NET_ACTIVE_WINDOW, [PAGER, 0, 0, 0, 0]),
+            Action::Focus => {
+                // There first: window managers (Openbox) do not go to
+                // another desktop for a window, they only mark it as urgent.
+                if let (Some(on), Some(desktops)) = (self.desktop_of(id), self.desktops()) {
+                    let shown = match &desktops.own {
+                        Some(own) => own.shown.contains(&on),
+                        None => on == desktops.current,
+                    };
+                    if !shown {
+                        self.switch_desktop(on);
+                        // It may have been asked on the other connection.
+                        self.own.sync();
+                    }
+                }
+                self.ask(window, a._NET_ACTIVE_WINDOW, [PAGER, 0, 0, 0, 0])
+            }
         }
         let _ = self.conn.flush();
     }
