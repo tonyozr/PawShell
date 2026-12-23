@@ -3,6 +3,8 @@
 //! windows elsewhere. The display here is a server of ours too, with
 //! windows made up, and a client in the window manager's place.
 
+#![cfg(unix)]
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 

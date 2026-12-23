@@ -22,6 +22,7 @@ env_logger.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 paw-win32.workspace = true
+paw-wallpaper.workspace = true
 gpui_platform.workspace = true
 
 [target.'cfg(not(windows))'.dependencies]

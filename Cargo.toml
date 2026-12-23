@@ -17,6 +17,7 @@ paw-x11 = { path = "crates/paw-x11" }
 paw-freedesktop = { path = "crates/paw-freedesktop" }
 paw-ui = { path = "crates/paw-ui" }
 paw-xserver = { path = "crates/paw-xserver" }
+paw-wallpaper = { path = "crates/paw-wallpaper" }
 
 getrandom = "0.3"
 gpui = "0.3.0"

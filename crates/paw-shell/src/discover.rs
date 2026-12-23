@@ -357,9 +357,10 @@ fn cards() -> Vec<Card> {
             "Desktop",
             "A wallpaper of your own",
             "PawShell Settings ▸ Desktop takes any picture as the wallpaper, and \
-             lays it out to fill, fit, stretch, center or tile.",
+             lays it out to fill, fit, stretch, center or tile. macOS' dynamic \
+             wallpapers (HEIC) change with light and dark or the time of day.",
         )
-        .keywords("wallpaper background picture image photo")
+        .keywords("wallpaper background picture image photo heic dynamic")
         .action("Desktop Settings", Action::Settings("desktop")),
         Card::new(
             "Look",

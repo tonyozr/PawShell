@@ -15,6 +15,7 @@ mod frost;
 mod menu;
 mod motion;
 mod notify;
+mod pictures;
 mod platform;
 mod settings;
 mod sound;

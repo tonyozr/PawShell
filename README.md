@@ -264,9 +264,17 @@ show_hidden_files = false
 hidden_categories = [] # files, folders, local, external, optical, network
 # A picture of your own instead of the platform's background (Windows:
 # Settings > Personalization), and how it covers the display: fill, fit,
-# stretch, tile, center or span.
+# stretch, tile, center or span. HEIC works too, macOS' dynamic wallpapers
+# included, wherever the picture was chosen.
 # wallpaper = 'C:\Pictures\paw.png'
 wallpaper_fit = "fill"
+# Of a dynamic wallpaper: automatic (light or dark, as the system is),
+# dynamic (by the time of day or the sun), light or dark. Unset, dynamic
+# where the file and what is known here allow it.
+# wallpaper_mode = "automatic"
+# Where you are, in degrees (north and east positive), for wallpapers that
+# follow the sun. It is only calculated with, here on this computer.
+# location = { latitude = 59.44, longitude = 24.75 }
 
 [windows]
 # Host Windows' immersive shell, which Microsoft Store (UWP) apps need to
@@ -317,6 +325,7 @@ Not every feature exists on every platform yet: see *Platform support* in
 | `paw-x11`         | X11/EWMH backend, pure Rust; works on Unix and against X servers on Windows |
 | `paw-xserver`     | own minimal X server whose windows are the platform's (proof of concept) |
 | `paw-freedesktop` | freedesktop services: desktop entries, icon themes, notifications, sound, appearance, session |
+| `paw-wallpaper`   | wallpaper files: HEIC, macOS' dynamic wallpapers, which picture shows when |
 | `paw-ui`          | shared GPUI bits: embedded assets (paw animation), icon conversion |
 | `paw-shell`       | the GPUI app: desktop + menu bar (GPUI-drawn menus), dock |
 | `paw-desktopfiles` | desktop directory and volume watcher, X11 previews |

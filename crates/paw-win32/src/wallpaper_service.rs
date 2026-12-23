@@ -8,6 +8,11 @@
 //! for a single display, where [`crate::wallpaper`] looks for it; the
 //! wallpaper watcher then sees the change like any other.
 //!
+//! HEIC pictures are recorded in the same places, but without asking
+//! Windows to load them: it can only with extensions from its Store, and
+//! would keep one still picture of a dynamic wallpaper. PawShell shows them
+//! itself, from the file.
+//!
 //! Slideshows are not supported yet.
 
 use std::path::PathBuf;
@@ -19,7 +24,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-    RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW,
+    RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegSetValueExW,
 };
 use windows::Win32::UI::Shell::{
     DESKTOP_SLIDESHOW_DIRECTION, DESKTOP_SLIDESHOW_OPTIONS, DESKTOP_SLIDESHOW_STATE,
@@ -117,6 +122,9 @@ fn text(value: &PCWSTR) -> Option<String> {
 
 /// Sets the common picture (and so tells every listener).
 pub(crate) fn set_common(path: &str) -> windows::core::Result<()> {
+    if paw_wallpaper::heif::is_heif_file(std::path::Path::new(path)) {
+        return record_common(path);
+    }
     let wide = HSTRING::from(path);
     unsafe {
         SystemParametersInfoW(
@@ -124,6 +132,41 @@ pub(crate) fn set_common(path: &str) -> windows::core::Result<()> {
             0,
             Some(wide.as_ptr() as *mut _),
             SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+    }
+}
+
+/// Writes the common picture where `SystemParametersInfo` would, and tells
+/// everyone as it does, without Windows opening the file. Whatever sets
+/// another picture later, by whichever way, simply replaces it.
+fn record_common(path: &str) -> windows::core::Result<()> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, SendNotifyMessageW, WM_SETTINGCHANGE,
+    };
+    let mut key = HKEY::default();
+    unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            crate::wallpaper::DESKTOP_KEY,
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut key,
+            None,
+        )
+        .ok()?;
+        let result = set_registry_string(key, w!("WallPaper"), path);
+        let _ = RegCloseKey(key);
+        result?;
+        // Without a text: it would have to outlive the call.
+        SendNotifyMessageW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(SPI_SETDESKWALLPAPER.0 as usize),
+            LPARAM(0),
         )
     }
 }
@@ -186,18 +229,43 @@ impl IDesktopWallpaper_Impl for Service_Impl {
         match text(monitor) {
             // A single display, when there are several: kept for it alone.
             Some(id) if monitors.len() > 1 => {
-                let key = per_monitor_key()?;
-                let result = set_registry_string(key, PCWSTR(HSTRING::from(&id).as_ptr()), &path);
-                unsafe {
-                    let _ = RegCloseKey(key);
-                }
-                result?;
+                // Choices of before that no longer hold must not come back
+                // with this one.
+                let others: Vec<_> = monitors
+                    .iter()
+                    .filter(|(other, _)| *other != id)
+                    .map(|(other, _)| (other, crate::wallpaper::own_picture(other)))
+                    .collect();
                 // The primary display's picture is also the common one, for
                 // whoever reads Windows' setting.
                 if monitors.first().is_some_and(|(primary, _)| *primary == id) {
                     set_common(&path)?;
                 }
-                Ok(())
+                let common = crate::wallpaper::common_value().unwrap_or_default();
+                let key = per_monitor_key()?;
+                let write = || {
+                    for (other, own) in others {
+                        let name = HSTRING::from(other);
+                        match own {
+                            Some(own) => set_registry_string(
+                                key,
+                                PCWSTR(name.as_ptr()),
+                                &own.to_string_lossy(),
+                            )?,
+                            None => unsafe {
+                                let _ = RegDeleteValueW(key, PCWSTR(name.as_ptr()));
+                            },
+                        }
+                    }
+                    let name = HSTRING::from(&id);
+                    set_registry_string(key, PCWSTR(name.as_ptr()), &path)?;
+                    set_registry_string(key, crate::wallpaper::CHOSEN_BESIDE, &common)
+                };
+                let result = write();
+                unsafe {
+                    let _ = RegCloseKey(key);
+                }
+                result
             }
             _ => {
                 // Every display: forget the single-display choices (the key

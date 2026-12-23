@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use paw_core::{Appearance, Wallpaper};
+use paw_core::{Appearance, Wallpaper, WallpaperVersion};
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindCloseChangeNotification,
@@ -297,12 +297,9 @@ impl Drop for FolderWatch {
     }
 }
 
-/// A picture file and its modification time.
-type PictureVersion = (PathBuf, Option<std::time::SystemTime>);
-
-/// The common background and each display's, with the pictures'
-/// modification times: what is compared to notice a change.
-fn snapshot() -> (Appearance, Vec<(Wallpaper, Option<PictureVersion>)>) {
+/// The common background and each display's, with the pictures' versions:
+/// what is compared to notice a change.
+fn snapshot() -> (Appearance, Vec<(Wallpaper, Option<WallpaperVersion>)>) {
     let wallpapers = std::iter::once(current())
         .chain(monitors().into_iter().map(|(id, _)| current_for(Some(&id))))
         .map(|w| {

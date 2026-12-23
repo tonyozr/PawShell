@@ -78,7 +78,57 @@ Mica, Windows' window material, is made by DWM from the wallpaper, which
 Explorer blurs and hands to it. As the shell PawShell does that
 itself (`paw-win32/src/mica.rs`, off with `windows.mica`), through
 undocumented calls found on Windows 11 26300; where they are missing, Mica
-stays grey. It is redone when a background or the displays change.
+stays grey. It is redone when a background or the displays change, from the
+picture the desktop shows, so it goes with a dynamic wallpaper.
+
+### Wallpapers
+
+Platform code only says *which file* each display shows and how it is laid
+out (`paw_core::Wallpaper`), always the original file if there is one. It
+does not matter whether it was chosen in PawShell, in Windows, GNOME, Plasma
+or through `org.kde.plasmashell`. The rest is shared:
+
+- `paw_wallpaper::Source` opens a file by its content, not its name. HEIC is
+  decoded by `heifer` (pure Rust: no system libraries, no codecs from the
+  Microsoft Store, the same on FreeBSD), with orientation and colour profile
+  applied; the other formats by `image`. Pictures are numbered as Apple's
+  metadata does, by their order in the file, which is not the HEIF item ID.
+  What a file may ask for is limited (`heif.rs`); if a picture cannot be
+  read, the file's primary one shows, else the background colour.
+- `metadata.rs` reads macOS' dynamic wallpapers: the XMP properties `apr`
+  (light and dark), `h24` (time of day) and `solar` (the sun's height and
+  direction) of `http://ns.apple.com/namespace/1.0/`, each a property list
+  in base64.
+- `choice.rs` says which picture shows and until when, from nothing but the
+  look, the time and the place passed to it. The mode the user chose
+  (`desktop.wallpaper_mode`) is used if the file offers it.
+- `paw-shell`'s `pictures.rs` decides what to read: only the pictures that
+  show, each once however many displays show it, off the UI thread, and the
+  previous one stays until the next is there. A result that is no longer
+  wanted is dropped. The clock in the menu bar, which ticks anyway, looks
+  whether the time has come, so waking from sleep, a changed clock or time
+  zone need nothing of their own. One reduced copy of the picture serves
+  frost, Mica and the menu bar's colour.
+
+Light and dark are the look PawShell itself has (`theme::is_dark`), the
+toolkit's where the platform names none.
+
+`solar` needs `desktop.location`; there is no lookup by network, and no
+platform is asked for the position. Without it the wallpaper is light or
+dark, or shows its primary picture if it has no `apr`. macOS takes a guess
+from the time zone instead.
+
+Apple documents none of this. Known from files and from what others found:
+
+- The keys `ap` (`l`, `d`), `ti` (`i`, `t`: fraction of the day) and `si`
+  (`i`, `a`, `z`). Not checked against a file of Apple's own by us.
+- Which picture `solar` shows: the nearest height of the sun among those for
+  this half of the day, measured on macOS 27 by
+  [MacDynPaper](https://github.com/cafe-megabyte/MacDynPaper). What it does
+  when a file has none for a half is not known; here the other half's serve.
+- `h24` before the first entry shows the last one, as if from yesterday; on
+  days when the clocks change, entries keep their hours. Both are our
+  reading.
 
 ### Attention, progress, badges
 
@@ -282,15 +332,20 @@ dragged out of the panel.
   (`paw_win32::wallpaper`). A thread (`paw_win32::appearance::watch`)
   watches those keys, the appearance keys, PawShell's
   per-display key and the folders of the pictures shown (some sources
-  rewrite the same file), and reports `AppearanceChanged`. The desktop
-  decodes the picture itself (keyed by file and modification time, so a
-  rewritten file is shown anew) and places it by its fit; a display may
-  have a picture of its own. In shell mode PawShell also registers
+  rewrite the same file), and reports `AppearanceChanged`. A display may
+  have a picture of its own; how pictures are read and shown is the same
+  on every platform (see [Wallpapers](#wallpapers)). In shell mode PawShell also registers
   `IDesktopWallpaper` (CLSID_DesktopWallpaper), which Explorer otherwise
   provides and which Settings and apps such as WinDynamicDesktop use
   (`paw_win32::wallpaper_service`): the common picture goes through
   `SPI_SETDESKWALLPAPER`, a single display's to
-  `HKCU\Software\PawShell\Wallpapers`. Slideshows are not supported yet.
+  `HKCU\Software\PawShell\Wallpapers`, with the common picture it was
+  chosen beside: when something else changes that one later, it is over.
+  HEIC files are written to `WallPaper` directly, as Windows could not
+  load them without extensions from its Store, or would keep one still
+  picture. Where `WallPaper` names the `TranscodedWallpaper` copy,
+  `TranscodedImageCache` (undocumented) says what it was made from, and an
+  unchanged original is preferred. Slideshows are not supported yet.
 - **Notifications**: the shell draws its own banners (`paw-shell/src/notify.rs`)
   from `ShellEvent::Notification`, the same on every platform. Windows feeds
   them, in shell mode only, from tray balloons (`NIF_INFO`; a click sends
@@ -618,7 +673,7 @@ differs is where the data comes from and how the shell talks to the system.
 | Control Center: radios, network, now playing | `Windows.Devices.Radios`, `NetworkInformation`, media transport controls | `nmcli`, `rfkill`, MPRIS; without NetworkManager (FreeBSD): ifconfig(8), wlan(4) interfaces |
 | Control Center: Do Not Disturb | Focus Assist / Quiet Hours (WNF) | Own `Inhibited` when we show notifications; else GNOME `show-banners`, Plasma `Inhibited`, XFCE xfconf |
 | Keyboard layout in the menu bar | `GetKeyboardLayout`, `WM_INPUTLANGCHANGEREQUEST` | XKB group and `_XKB_RULES_NAMES` |
-| Background | `HKCU\Control Panel\Desktop`, `IDesktopWallpaper` | `org.gnome.desktop.background` (JPEG XL and SVG converted) |
+| Background | `HKCU\Control Panel\Desktop`, `IDesktopWallpaper` | `org.gnome.desktop.background` (JPEG XL and SVG converted; HEIC as it is), Plasma's `appletsrc` |
 | Light/dark, accent | registry (`Personalize`, `DWM`) | `org.gnome.desktop.interface` |
 | Lock, sign out, restart, shut down | `LockWorkStation`, `ExitWindowsEx` | screen locker or logind, `systemctl`; without systemd (FreeBSD): ConsoleKit2, else shutdown(8) |
 | Small icons on a plate | shell's 128 px "small icon in a frame" is detected and its frame cut off | — (icon themes give real sizes) |

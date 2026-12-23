@@ -624,14 +624,28 @@ pub fn system_wallpaper(monitor: Option<&str>) -> paw_core::Wallpaper {
 }
 
 /// Tells the platform what the desktops show, for what it makes of it
-/// itself: Windows' Mica. `of` gives the background of a display, or
-/// nothing to keep it from the platform.
-pub fn share_wallpapers(of: impl Fn(&str) -> Option<paw_core::Wallpaper>) {
+/// itself: Windows' Mica. `of` gives the background of a display and its
+/// picture made small, or nothing to keep it from the platform.
+pub fn share_wallpapers(
+    of: impl Fn(
+        &str,
+    ) -> Option<(
+        paw_core::Wallpaper,
+        Option<std::sync::Arc<paw_core::ReducedPicture>>,
+    )>,
+) {
     #[cfg(windows)]
     paw_win32::mica::show(
         paw_win32::wallpaper::monitors()
             .into_iter()
-            .filter_map(|(id, rect)| Some((rect, of(&id)?)))
+            .filter_map(|(id, rect)| {
+                let (wallpaper, picture) = of(&id)?;
+                Some(paw_win32::mica::Display {
+                    rect,
+                    wallpaper,
+                    picture,
+                })
+            })
             .collect(),
     );
     #[cfg(not(windows))]

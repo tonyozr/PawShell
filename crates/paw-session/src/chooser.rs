@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use anyhow::Context as _;
 use gpui::{
     Animation, AnimationExt as _, App, AppContext as _, Context, FocusHandle, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseMoveEvent, ObjectFit, ParentElement,
@@ -210,7 +211,7 @@ struct ChooserView {
     preview: bool,
     paw_frame: usize,
     explorer_icon: Option<Arc<RenderImage>>,
-    wallpaper: Option<PathBuf>,
+    wallpaper: Option<gpui::ImageSource>,
     user: SharedString,
     focus: FocusHandle,
     _tasks: Vec<Task<()>>,
@@ -228,6 +229,30 @@ fn session_name(kind: SessionKind) -> &'static str {
         SessionKind::PawShell => "PawShell",
         SessionKind::Native => "Windows Explorer",
     }
+}
+
+/// The picture of a HEIC wallpaper for now, decoded.
+fn heic_picture(path: &std::path::Path, dark: bool) -> anyhow::Result<Arc<RenderImage>> {
+    let source = paw_wallpaper::Source::open(path)?;
+    let desktop = paw_core::config::Config::load().unwrap_or_default().desktop;
+    let conditions = paw_wallpaper::Conditions::now(dark, desktop.location);
+    let picture = source.dynamic().map_or(source.primary(), |dynamic| {
+        dynamic
+            .choose(desktop.wallpaper_mode, source.primary(), &conditions)
+            .picture
+    });
+    let image = source.decode(picture)?.into_rgba8();
+    let (width, height) = image.dimensions();
+    let mut bgra = image.into_raw();
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    paw_ui::render_image(paw_core::IconData {
+        width,
+        height,
+        bgra,
+    })
+    .context("a picture of the wrong size")
 }
 
 impl ChooserView {
@@ -293,6 +318,33 @@ impl ChooserView {
             },
             None => Phase::Choosing,
         };
+        // GPUI reads ordinary pictures by itself; HEIC is read here, and of
+        // a dynamic wallpaper the picture the shell will show.
+        let path = paw_win32::wallpaper::current().image;
+        let (heic, ordinary) = match path {
+            Some(path) if paw_wallpaper::heif::is_heif_file(&path) => (Some(path), None),
+            other => (None, other),
+        };
+        let dark = paw_win32::appearance::current_appearance()
+            .dark
+            .unwrap_or(false);
+        let dynamic = cx.spawn(async move |this, cx| {
+            let Some(path) = heic else {
+                return;
+            };
+            let picture = cx
+                .background_spawn(async move { heic_picture(&path, dark) })
+                .await;
+            match picture {
+                Ok(picture) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.wallpaper = Some(gpui::ImageSource::Render(picture));
+                        cx.notify();
+                    });
+                }
+                Err(err) => log::warn!("reading the wallpaper: {err:#}"),
+            }
+        });
         ChooserView {
             default,
             selected: default,
@@ -301,10 +353,10 @@ impl ChooserView {
             preview,
             paw_frame: 0,
             explorer_icon,
-            wallpaper: paw_win32::system::wallpaper_path(),
+            wallpaper: ordinary.map(Into::into),
             user: std::env::var("USERNAME").unwrap_or_default().into(),
             focus,
-            _tasks: vec![paw, clock],
+            _tasks: vec![paw, clock, dynamic],
         }
     }
 
@@ -537,9 +589,9 @@ impl Render for ChooserView {
             .font_family(FONT)
             .text_color(white(0.95))
             .bg(hsla(230. / 360., 0.15, 0.12, 1.))
-            .when_some(self.wallpaper.clone(), |d, path| {
+            .when_some(self.wallpaper.clone(), |d, wallpaper| {
                 d.child(
-                    img(path)
+                    img(wallpaper)
                         .absolute()
                         .top_0()
                         .left_0()

@@ -9,6 +9,7 @@ repository.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 paw-core.workspace = true
+paw-wallpaper.workspace = true
 anyhow.workspace = true
 log.workspace = true
 windows-core.workspace = true
