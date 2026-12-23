@@ -12,6 +12,9 @@ use paw_xserver::{HostEvent, Pointer, Server};
 
 struct Platform {
     pointer: Mutex<(i32, i32)>,
+    buttons: Mutex<u16>,
+    /// The desktops of windows 1 and 2.
+    on: Mutex<[u32; 2]>,
     current: Mutex<u32>,
     desktops: Mutex<Vec<String>>,
     bare: Mutex<bool>,
@@ -22,6 +25,8 @@ impl Default for Platform {
     fn default() -> Self {
         Platform {
             pointer: Mutex::default(),
+            buttons: Mutex::default(),
+            on: Mutex::new([1, 1]),
             current: Mutex::default(),
             desktops: Mutex::new(vec!["Desktop 1".into(), "Desktop 2".into()]),
             bare: Mutex::default(),
@@ -76,8 +81,17 @@ impl Native for Platform {
         window.rect = Rect { x: 0, y, w, h };
         Some(window)
     }
-    fn desktop_of(&self, _: u64) -> Option<u32> {
-        Some(1)
+    fn desktop_of(&self, id: u64) -> Option<u32> {
+        self.on.lock().unwrap().get(id as usize - 1).copied()
+    }
+    fn moves_windows(&self) -> bool {
+        true
+    }
+    fn move_to_desktop(&self, id: u64, index: u32) {
+        self.on.lock().unwrap()[id as usize - 1] = index;
+    }
+    fn buttons(&self) -> u16 {
+        *self.buttons.lock().unwrap()
     }
     fn desktops(&self) -> Option<Desktops> {
         Some(Desktops {
@@ -350,5 +364,87 @@ fn the_tile_turns_corners_on_and_they_act() {
     until("the desktop shown", || {
         platform.bare.lock().unwrap().then_some(())
     });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn windows_are_dragged_between_desktops() {
+    let platform = Arc::new(Platform::default());
+    let move_to = |x, y| *platform.pointer.lock().unwrap() = (x, y);
+    move_to(500, 300);
+    let server = paw_xserver::start(platform.clone()).expect("server");
+    let events = server.host_events();
+    let dir = config("drags");
+    std::fs::write(dir.join("hot-corners.toml"), "enabled = true\n").unwrap();
+    let _program = Program(
+        Command::new(env!("CARGO_BIN_EXE_paw-corners"))
+            .env("DISPLAY", &server.env)
+            .env("XAUTHORITY", &server.xauthority)
+            .env("PAWSHELL_CONFIG", dir.join("config.toml"))
+            .spawn()
+            .unwrap(),
+    );
+    until("a tray icon", || match events.try_recv() {
+        Ok(HostEvent::Tray(id)) => Some(id),
+        _ => None,
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    move_to(0, 599);
+    let view = until("the overview", || match events.try_recv() {
+        Ok(HostEvent::Mapped(id)) => server
+            .toplevel(id)
+            .filter(|top| top.title == "Hot Corners overview")
+            .map(|_| id),
+        _ => None,
+    });
+    until("the panel", || {
+        shown(&server, view).0.contains("Desktop 2").then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    let titled = |title: &str| shown(&server, view).0.contains(title);
+    assert!(titled("No open windows"));
+
+    let pointer = |what, (x, y)| server.pointer(view, what, x, y, 0);
+    let drag = |from: (i32, i32), to: (i32, i32)| {
+        // The last one is settled.
+        std::thread::sleep(Duration::from_millis(900));
+        move_to(from.0, from.1);
+        pointer(Pointer::Move, from);
+        *platform.buttons.lock().unwrap() = 0x100;
+        pointer(Pointer::Press(1), from);
+        std::thread::sleep(Duration::from_millis(100));
+        move_to(to.0, to.1);
+        pointer(Pointer::Move, to);
+        std::thread::sleep(Duration::from_millis(150));
+        *platform.buttons.lock().unwrap() = 0;
+        pointer(Pointer::Release(1), to);
+    };
+    let on = |want: [u32; 2]| {
+        until(&format!("windows on {want:?}"), || {
+            (*platform.on.lock().unwrap() == want).then_some(())
+        });
+    };
+    // The upper window out of the other desktop's picture, to the one shown.
+    drag((490, 30), (500, 400));
+    on([0, 1]);
+    until("its title", || titled("Окно 1").then_some(()));
+    assert!(!titled("Окно 2"));
+    // Dropped where it is already: nothing.
+    drag((500, 330), (700, 480));
+    std::thread::sleep(Duration::from_millis(300));
+    on([0, 1]);
+    // Back, onto the picture.
+    drag((500, 330), (530, 60));
+    on([1, 1]);
+    until("none here", || titled("No open windows").then_some(()));
+    // Onto the plus: a desktop is made for it.
+    drag((490, 30), (636, 50));
+    until("a third desktop", || titled("Desktop 3").then_some(()));
+    on([2, 1]);
+    // None of it changed the desktop, or chose anything.
+    assert_eq!(*platform.current.lock().unwrap(), 0);
+    assert!(server.toplevel(view).is_some());
+    let acted = platform.acted.lock().unwrap().clone();
+    assert!(acted.iter().all(|(_, what)| what == "Raise"), "{acted:?}");
     let _ = std::fs::remove_dir_all(dir);
 }

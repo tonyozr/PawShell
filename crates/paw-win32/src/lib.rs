@@ -12,6 +12,7 @@ pub mod apps;
 pub mod audio;
 pub mod click_watch;
 pub mod controls;
+mod desktop_views;
 pub mod desktops;
 pub mod detached_menu;
 pub mod dnd;

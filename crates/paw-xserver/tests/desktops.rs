@@ -10,7 +10,8 @@ use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask,
+    AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigureWindowAux,
+    ConnectionExt as _, CreateWindowAux, EventMask, StackMode, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 
@@ -111,6 +112,12 @@ impl Native for Platform {
     fn remove_desktop(&self, index: u32) {
         self.asked.lock().unwrap().push(("remove", index));
     }
+    fn moves_windows(&self) -> bool {
+        true
+    }
+    fn move_to_desktop(&self, id: u64, index: u32) {
+        self.acted.lock().unwrap().push((id, format!("to {index}")));
+    }
     fn watch_desktops(&self, changed: Changed) {
         *self.changed.lock().unwrap() = Some(changed);
     }
@@ -128,6 +135,10 @@ impl Native for Platform {
     }
     fn capture(&self, _: Option<u64>, r: Rect) -> Option<Vec<u8>> {
         Some(vec![0; r.w as usize * r.h as usize * 4])
+    }
+    fn stack_own(&self, handle: u64, under: Option<u64>) {
+        let mut acted = self.acted.lock().unwrap();
+        acted.push((handle, format!("under {under:?}")));
     }
     fn act(&self, id: u64, action: Action) {
         self.acted.lock().unwrap().push((id, format!("{action:?}")));
@@ -198,6 +209,7 @@ fn desktops_are_told_and_switched() {
         "_NET_CURRENT_DESKTOP",
         "_NET_SHOWING_DESKTOP",
         "_PAW_REMOVE_DESKTOP",
+        "_NET_WM_ACTION_CHANGE_DESKTOP",
     ] {
         assert!(supported.contains(&c.atom(name)), "{name}");
     }
@@ -253,6 +265,45 @@ fn desktops_are_told_and_switched() {
     assert_eq!(c.words(root, "_NET_NUMBER_OF_DESKTOPS"), [2]);
     assert_eq!(*platform.acted.lock().unwrap(), [(1, "Focus".to_string())]);
 
+    // A window to the other desktop, and to one there is not.
+    platform.acted.lock().unwrap().clear();
+    c.ask(first, "_NET_WM_DESKTOP", 1);
+    c.ask(first, "_NET_WM_DESKTOP", 2);
+    c.ask(root, "_NET_WM_DESKTOP", 1);
+    assert_eq!(c.words(root, "_NET_NUMBER_OF_DESKTOPS"), [2]);
+    assert_eq!(*platform.acted.lock().unwrap(), [(1, "to 1".to_string())]);
+
+    // A popup goes under a window, and is over all again when asked.
+    let popup = c.conn.generate_id().unwrap();
+    let frameless = CreateWindowAux::new().override_redirect(1);
+    c.conn
+        .create_window(
+            0,
+            popup,
+            root,
+            0,
+            0,
+            9,
+            9,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &frameless,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    server.set_handle(popup, 77);
+    platform.acted.lock().unwrap().clear();
+    let above = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+    let below = (ConfigureWindowAux::new().sibling(first)).stack_mode(StackMode::BELOW);
+    for place in [&above, &below, &above, &above] {
+        let sent = c.conn.configure_window(popup, place).unwrap();
+        sent.check().unwrap();
+    }
+    let told = ["under Some(1)", "under None"].map(|s| (77, s.to_string()));
+    assert_eq!(*platform.acted.lock().unwrap(), told);
+
     // The host's places: those it says it has.
     assert!(c.words(root, "_PAW_ACTIONS").is_empty());
     server.set_actions(&[HostAction::Apps]);
@@ -283,6 +334,7 @@ fn a_platform_without_desktops_says_nothing_of_them() {
     assert!(supported.contains(&c.atom("_NET_CLIENT_LIST")));
     assert!(!supported.contains(&c.atom("_NET_CURRENT_DESKTOP")));
     assert!(!supported.contains(&c.atom("_PAW_REMOVE_DESKTOP")));
+    assert!(!supported.contains(&c.atom("_NET_WM_ACTION_CHANGE_DESKTOP")));
     assert!(c.words(root, "_NET_CURRENT_DESKTOP").is_empty());
     assert!(c.words(root, "_NET_SHOWING_DESKTOP").is_empty());
 }

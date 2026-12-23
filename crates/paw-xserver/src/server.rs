@@ -296,6 +296,8 @@ struct ClientWindow {
     border: u16,
     mapped: bool,
     override_redirect: bool,
+    /// A popup its client put under another window.
+    lowered: bool,
     background: Option<Pixel>,
     argb: bool,
     cursor: Option<u32>,
@@ -2902,6 +2904,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                     border,
                     mapped: false,
                     override_redirect: values.override_redirect.unwrap_or(false),
+                    lowered: false,
                     background: values
                         .background
                         .map(|p| x_color(p, if argb { 32 } else { 24 })),
@@ -3198,7 +3201,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                     *value = Some(r.u32());
                 }
             }
-            let [x, y, w, h, border, _sibling, stack] = values;
+            let [x, y, w, h, border, sibling, stack] = values;
             match ctx.target(id) {
                 Some(Target::Native(win)) => {
                     if x.is_some() || y.is_some() || w.is_some() || h.is_some() {
@@ -3217,7 +3220,15 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                     }
                 }
                 Some(Target::Client(id)) => {
+                    // Under one window: the platform's order.
+                    let under = (sibling.filter(|_| stack == Some(1)))
+                        .and_then(|sibling| ctx.target(sibling));
                     let mut state = shared.state();
+                    let under = under.and_then(|target| match target {
+                        Target::Native(win) => Some(win.id),
+                        Target::Client(id) => state.handles.get(&id).copied(),
+                        Target::Root => None,
+                    });
                     state.next_order += 1;
                     let order = state.next_order;
                     // Below: under every sibling.
@@ -3255,6 +3266,12 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                     if let Some(bottom) = bottom {
                         window.order = bottom;
                     }
+                    let restack = window.override_redirect
+                        && window.parent == ROOT
+                        && (under.is_some() || (stack == Some(0) && window.lowered));
+                    if restack {
+                        window.lowered = under.is_some();
+                    }
                     let (top_level, mapped) = (window.parent == ROOT, window.mapped);
                     let resized = (window.w, window.h) != (old_w, old_h);
                     let place = (window.x as i32, window.y as i32);
@@ -3277,6 +3294,9 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                         drop(state);
                     } else {
                         drop(state);
+                    }
+                    if restack && let Some(handle) = handle {
+                        native.stack_own(handle, under);
                     }
                     if moving && let Some(handle) = handle {
                         native.place_own(handle, place.0 + screen.x, place.1 + screen.y);
@@ -4906,6 +4926,7 @@ fn manager_window() -> ClientWindow {
         border: 0,
         mapped: false,
         override_redirect: true,
+        lowered: false,
         background: None,
         argb: false,
         cursor: None,
@@ -5239,6 +5260,7 @@ fn property_of(shared: &Shared, target: &Target, window: u32, property: u32) -> 
         }
         (Target::Root, "_NET_SUPPORTED") => {
             let desktops = desktops::root_atoms(shared);
+            let messages = desktops::root_messages(shared);
             let mut state = shared.state();
             let list: Vec<u32> = [
                 "_NET_SUPPORTED",
@@ -5259,7 +5281,7 @@ fn property_of(shared: &Shared, target: &Target, window: u32, property: u32) -> 
             ]
             .iter()
             .chain(&desktops)
-            .chain(&desktops::root_messages(shared))
+            .chain(&messages)
             .map(|n| state.atoms.intern(n))
             .collect();
             Some((ATOM_ATOM, 32, atoms(&list)))

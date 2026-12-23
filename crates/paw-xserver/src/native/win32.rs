@@ -45,12 +45,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetCursorPos,
     GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP,
-    IsIconic, IsWindow, IsWindowVisible, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE,
-    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetCursorPos, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, WINDOW_EX_STYLE,
-    WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    ShowWindowAsync, WINDOW_EX_STYLE, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS,
+    WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -559,6 +560,14 @@ impl Native for Win32Windows {
         desktops::remove_desktop(index as usize);
     }
 
+    fn moves_windows(&self) -> bool {
+        desktops::moves_windows()
+    }
+
+    fn move_to_desktop(&self, id: u64, index: u32) {
+        desktops::move_window(id, index as usize);
+    }
+
     fn watch_desktops(&self, changed: Box<dyn Fn() + Send + Sync>) {
         desktops::watch(move || {
             show_waiting();
@@ -749,6 +758,13 @@ impl Native for Win32Windows {
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
             )
         };
+    }
+
+    fn stack_own(&self, handle: u64, under: Option<u64>) {
+        // Under a window that is not topmost, it is not topmost either.
+        let after = under.map_or(HWND_TOPMOST, hwnd);
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        let _ = unsafe { SetWindowPos(hwnd(handle), Some(after), 0, 0, 0, 0, flags) };
     }
 
     fn own_popup(&self, handle: u64, rect: Rect, _dock: bool) {

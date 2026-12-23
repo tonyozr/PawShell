@@ -17,7 +17,7 @@ use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigureWindowAux,
     ConnectionExt as _, EventMask, GetPropertyReply, ImageFormat, ImageOrder, MapState, PropMode,
-    Window,
+    StackMode, Window,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -30,7 +30,7 @@ x11rb::atom_manager! {
         _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST, _NET_CLIENT_LIST_STACKING,
         _NET_CURRENT_DESKTOP, _NET_DESKTOP_NAMES, _NET_MOVERESIZE_WINDOW,
         _NET_NUMBER_OF_DESKTOPS, _NET_SHOWING_DESKTOP, _NET_SUPPORTED, _NET_RESTACK_WINDOW,
-        _NET_WM_DESKTOP, _NET_WM_ICON, _NET_WM_ICON_GEOMETRY, _NET_WM_NAME, _NET_WM_PID, _NET_WM_STATE,
+        _NET_WM_ACTION_CHANGE_DESKTOP, _NET_WM_DESKTOP, _NET_WM_ICON, _NET_WM_ICON_GEOMETRY, _NET_WM_NAME, _NET_WM_PID, _NET_WM_STATE,
         _NET_WM_STATE_HIDDEN, _NET_WM_STATE_SKIP_TASKBAR, _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_DIALOG, _NET_WM_WINDOW_TYPE_DOCK, _NET_WM_WINDOW_TYPE_NORMAL,
         WM_CHANGE_STATE, WM_PROTOCOLS, WM_STATE, WM_TAKE_FOCUS,
@@ -526,6 +526,17 @@ impl Native for X11Display {
         );
         let _ = self.conn.flush();
     }
+    fn moves_windows(&self) -> bool {
+        self.root_words(self.atoms._NET_SUPPORTED)
+            .contains(&self.atoms._NET_WM_ACTION_CHANGE_DESKTOP)
+    }
+    fn move_to_desktop(&self, id: u64, index: u32) {
+        if let Ok(window) = id.try_into() {
+            let data = [index, PAGER, 0, 0, 0];
+            self.ask(window, self.atoms._NET_WM_DESKTOP, data);
+            let _ = self.conn.flush();
+        }
+    }
     fn watch_desktops(&self, changed: Box<dyn Fn() + Send + Sync>) {
         let (name, screen, a) = (self.name.clone(), self.screen, self.atoms);
         let run = move || -> anyhow::Result<()> {
@@ -769,6 +780,30 @@ impl Native for X11Display {
         let _ = self
             .conn
             .configure_window(handle as Window, &ConfigureWindowAux::new().x(x).y(y));
+        let _ = self.conn.flush();
+    }
+
+    fn stack_own(&self, handle: u64, under: Option<u64>) {
+        let over = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+        let place = match under {
+            // Siblings only: a window manager's frame, not what is in it.
+            Some(window) => {
+                let mut frame = window as Window;
+                loop {
+                    let asked = self.conn.query_tree(frame).ok();
+                    match asked.and_then(|c| c.reply().ok()) {
+                        Some(t) if t.parent == t.root => break,
+                        Some(t) if t.parent != x11rb::NONE => frame = t.parent,
+                        _ => return,
+                    }
+                }
+                over.sibling(frame).stack_mode(StackMode::BELOW)
+            }
+            None => over,
+        };
+        if let Ok(sent) = self.conn.configure_window(handle as Window, &place) {
+            sent.ignore_error();
+        }
         let _ = self.conn.flush();
     }
 

@@ -319,7 +319,14 @@ dragged out of the panel.
   other X displays only the last one has a cross in the overview. Windows
   has Win+Ctrl+D and Win+Ctrl+F4 for it, which work on the desktop shown:
   the server goes there and back, looking after each key whether it took,
-  as keys are lost while Windows is still changing desktops. `_NET_CLIENT_LIST`
+  as keys are lost while Windows is still changing desktops. A
+  `_NET_WM_DESKTOP` message moves a window; `_NET_WM_ACTION_CHANGE_DESKTOP`
+  in `_NET_SUPPORTED` says that it can. Windows' documented call for it
+  refuses other programs' windows, so this one thing is asked of the
+  immersive shell's internal interface (`paw-win32/src/desktop_views.rs`).
+  Its identifiers change between versions: only those tried are used, after
+  the desktops it tells are found to be the registry's; on other versions
+  windows are not moved. `_NET_CLIENT_LIST`
   has the windows of the current desktop only. A minimized window of another
   desktop that a client maps is restored once the user goes there: Windows
   would switch to it at once. `_PAW_ACTIONS` on the root lists places of the
@@ -342,6 +349,14 @@ dragged out of the panel.
   reads the last picture DWM keeps of them for taskbars, through a cloaked
   window with their thumbnail (`capture_minimized`). A desktop opens with
   all its windows; what a stage manager puts away it does after that.
+  In its picture windows are where they are on the screen, or side by side
+  if one would be hidden by the others.
+  Pictures of other desktops' windows are there as it opens: small ones are
+  taken ahead, one at a time after a change of desktops (`album.rs`), and
+  new ones take their place while it is open.
+  Windows are dragged between desktops, also out of a desktop's picture,
+  down to the desktop shown, and onto the plus, which makes a desktop for
+  the window.
 - **Groups** (`[[menubar.group]]`): the user's own panels of status items,
   the same view as Control Center with the tiles only, under a name and an
   icon (one of the shell's, a picture, or a program's). Dropping an item on
@@ -609,6 +624,10 @@ through `DISPLAY`. What sets it apart: its windows are the platform's own.
   input-only shape, so an empty input region alone does not let clicks
   through there). Desktop windows and widgets, laid into the shell's
   surface, take clicks by it too.
+- **Popups under a window**: ConfigureWindow with a sibling and Below puts a
+  popup right under that window, a native one too (`Native::stack_own`), and
+  Above puts it over all again. XStage's pictures pass behind the active
+  window so.
 - **Passive grabs**: GrabKey and GrabButton (AnyKey, AnyButton,
   AnyModifier; BadAccess when another client holds the same). A matching
   press activates the grab, outermost window first, until that key or

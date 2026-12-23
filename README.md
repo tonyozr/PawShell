@@ -332,7 +332,7 @@ Not every feature exists on every platform yet: see *Platform support* in
 | `paw-shell`       | the GPUI app: desktop + menu bar (GPUI-drawn menus), dock |
 | `paw-desktopfiles` | desktop directory and volume watcher, X11 previews |
 | `paw-xstage`      | `xstage`: the stage manager, from its own repository |
-| `paw-corners`     | hot corners: a tile, its settings and an overview of windows and virtual desktops, an X client |
+| `paw-corners`     | hot corners: a tile, its settings and an overview of windows and virtual desktops (windows are dragged between them), an X client |
 | `paw-session`     | `pawsession`: session chooser started instead of Explorer, see docs/SESSION.md |
 | `xtask`           | `cargo xtask install` / `uninstall`: the project's tasks |
 

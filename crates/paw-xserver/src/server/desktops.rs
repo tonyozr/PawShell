@@ -42,6 +42,9 @@ const SHOWING: &str = "_NET_SHOWING_DESKTOP";
 /// A message to the root: removes the desktop its first word tells. By
 /// EWMH there can only be fewer, which takes the last ones.
 const REMOVE: &str = "_PAW_REMOVE_DESKTOP";
+/// EWMH's word for a window that can go to another desktop. Listed as
+/// supported where a `_NET_WM_DESKTOP` message moves windows.
+const MOVES: &str = "_NET_WM_ACTION_CHANGE_DESKTOP";
 /// Windows of the other desktops: `_NET_CLIENT_LIST` has those here only.
 const ELSEWHERE: &str = "_PAW_CLIENT_LIST_ELSEWHERE";
 /// The desktop itself, a window for each monitor, and the docks: in no
@@ -61,10 +64,15 @@ pub(super) fn root_atoms(shared: &Shared) -> Vec<&'static str> {
     names
 }
 
-/// Messages the root takes that go with no property of it.
-pub(super) fn root_messages(shared: &Shared) -> Option<&'static str> {
+/// What else can be asked of the root, which goes with no property of it.
+pub(super) fn root_messages(shared: &Shared) -> Vec<&'static str> {
     let native = &shared.native;
-    (native.desktops().is_some() && native.removes_any_desktop()).then_some(REMOVE)
+    let mut names = Vec::new();
+    if native.desktops().is_some() {
+        names.extend(native.removes_any_desktop().then_some(REMOVE));
+        names.extend(native.moves_windows().then_some(MOVES));
+    }
+    names
 }
 
 fn cardinal(value: u32) -> Property {
@@ -157,6 +165,15 @@ pub(crate) fn set_actions(shared: &Shared, actions: &[HostAction]) {
     shared.send(out);
 }
 
+/// The platform's window a client means: its own there, or another's.
+fn handle_of(shared: &Shared, window: u32) -> Option<u64> {
+    match target(shared, window) {
+        Some(Target::Native(w)) => Some(w.id),
+        Some(Target::Client(id)) => shared.state().handles.get(&id).copied(),
+        _ => None,
+    }
+}
+
 /// A client's message to the root: done here if it is one of a pager's.
 pub(super) fn message(shared: &Shared, event: &[u8; 32], out: &mut Outbox) {
     const CLIENT_MESSAGE: u8 = 33;
@@ -184,13 +201,17 @@ pub(super) fn message(shared: &Shared, event: &[u8; 32], out: &mut Outbox) {
             shared.native.show_desktop(first != 0);
             notify(shared, &mut shared.state(), SHOWING, out);
         }
+        "_NET_WM_DESKTOP" => {
+            // All desktops at once is nothing it is asked for here.
+            let count = shared.native.desktops().map_or(0, |d| d.names.len());
+            if (first as usize) < count
+                && let Some(handle) = handle_of(shared, window)
+            {
+                shared.native.move_to_desktop(handle, first);
+            }
+        }
         "_NET_ACTIVE_WINDOW" => {
-            let handle = match target(shared, window) {
-                Some(Target::Native(w)) => Some(w.id),
-                Some(Target::Client(id)) => shared.state().handles.get(&id).copied(),
-                _ => None,
-            };
-            if let Some(handle) = handle {
+            if let Some(handle) = handle_of(shared, window) {
                 shared.native.act(handle, Action::Focus);
             }
         }

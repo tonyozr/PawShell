@@ -168,6 +168,13 @@ pub trait Native: Send + Sync {
         false
     }
     fn remove_desktop(&self, _index: u32) {}
+    /// Whether windows can be moved to other desktops
+    /// ([`Native::move_to_desktop`]).
+    fn moves_windows(&self) -> bool {
+        false
+    }
+    /// Moves a window there; the desktop shown stays.
+    fn move_to_desktop(&self, _id: u64, _index: u32) {}
     /// Calls `changed` (from any thread) when [`Native::desktops`] did.
     fn watch_desktops(&self, _changed: Box<dyn Fn() + Send + Sync>) {}
     /// Whether every window is out of the way of the desktop
@@ -187,6 +194,9 @@ pub trait Native: Send + Sync {
     }
     /// Moves one of our frameless windows (screen coordinates).
     fn place_own(&self, _handle: u64, _x: i32, _y: i32) {}
+    /// Puts one of our popups right under another window (its handle, or a
+    /// platform window's id); None: over all others again.
+    fn stack_own(&self, _handle: u64, _under: Option<u64>) {}
     /// Makes one of our windows frameless at exactly this place and size
     /// (thin ones too: menus' edges, highlight frames).
     fn own_popup(&self, _handle: u64, _rect: Rect, _dock: bool) {}

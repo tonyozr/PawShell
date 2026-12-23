@@ -20,7 +20,7 @@ x11rb::atom_manager! {
         UTF8_STRING, WM_PROTOCOLS, WM_DELETE_WINDOW,
         _NET_SUPPORTED, _NET_CLIENT_LIST, _NET_CLIENT_LIST_STACKING, _NET_ACTIVE_WINDOW,
         _NET_NUMBER_OF_DESKTOPS, _NET_CURRENT_DESKTOP, _NET_DESKTOP_NAMES, _NET_SHOWING_DESKTOP,
-        _NET_WM_NAME, _NET_WM_PID, _NET_WM_DESKTOP,
+        _NET_WM_NAME, _NET_WM_PID, _NET_WM_DESKTOP, _NET_WM_ACTION_CHANGE_DESKTOP,
         _NET_WM_STATE, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_SKIP_TASKBAR,
         _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_NORMAL, _NET_WM_WINDOW_TYPE_DIALOG,
         _NET_WM_WINDOW_TYPE_DOCK, _NET_WM_WINDOW_TYPE_DESKTOP, _NET_WM_STATE_BELOW, _NET_WM_ICON,
@@ -101,6 +101,8 @@ pub struct Shot {
     picture: render::Picture,
     pub w: u16,
     pub h: u16,
+    /// Made smaller, to be kept.
+    pub small: bool,
 }
 
 /// Something drawn into.
@@ -296,6 +298,12 @@ impl X {
         )
     }
 
+    /// Whether windows can be moved to other desktops.
+    pub fn moves_windows(&self) -> bool {
+        (self.words(self.root, self.a._NET_SUPPORTED))
+            .contains(&self.a._NET_WM_ACTION_CHANGE_DESKTOP)
+    }
+
     /// Asks who manages the desktop, as pagers do.
     pub fn ask(&self, window: Window, message: Atom, data: [u32; 5]) -> Result<()> {
         let mask = EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT;
@@ -308,6 +316,16 @@ impl X {
     /// Brings a window forward, back from minimized if it is.
     pub fn activate(&self, window: Window) -> Result<()> {
         self.ask(window, self.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0])
+    }
+
+    /// Puts a window over the others of its desktop, on any desktop. Other
+    /// window managers have their own order for that.
+    pub fn lift(&self, window: Window) -> Result<()> {
+        if self.paw {
+            let above = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+            self.c.configure_window(window, &above)?;
+        }
+        Ok(())
     }
 
     /// The desktops' names and which is shown.
@@ -486,6 +504,7 @@ impl X {
             picture,
             w,
             h,
+            small: false,
         };
         let taken = if g.depth == 24 {
             (self.c)
@@ -507,6 +526,30 @@ impl X {
             return Ok(None);
         }
         Ok(Some(shot))
+    }
+
+    /// A copy as small as is enough for a desktop's picture, in place of it.
+    pub fn shrink(&self, shot: Shot) -> Result<Shot> {
+        const PART: u16 = 4;
+        let Some([rgb, _]) = self.formats.filter(|_| !shot.small) else {
+            return Ok(shot);
+        };
+        let (w, h) = ((shot.w / PART).max(1), (shot.h / PART).max(1));
+        let pixmap = self.c.generate_id()?;
+        self.c.create_pixmap(24, pixmap, self.root, w, h)?;
+        let picture = self.c.generate_id()?;
+        let none = render::CreatePictureAux::new();
+        self.c.render_create_picture(picture, pixmap, rgb, &none)?;
+        let on = self.surface(pixmap, false);
+        on.picture(&shot, rect(0, 0, w.into(), h.into()), None)?;
+        self.forget(shot)?;
+        Ok(Shot {
+            pixmap,
+            picture,
+            w,
+            h,
+            small: true,
+        })
     }
 
     pub fn forget(&self, shot: Shot) -> Result<()> {

@@ -4,8 +4,9 @@
 //! The documented interface (`IVirtualDesktopManager`) only tells about
 //! windows. The list and the current one are in the registry, where the
 //! system keeps them up to date as they change; the interfaces its own
-//! shell uses get new identifiers with every other build, so they are left
-//! alone. Changing desktops goes the user's way: Win+Ctrl+arrows.
+//! shell uses get new identifiers with every other build, so only what
+//! cannot be done otherwise is asked of them (`desktop_views`: moving
+//! windows). Changing desktops goes the user's way: Win+Ctrl+arrows.
 
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{LazyLock, Mutex};
@@ -45,6 +46,10 @@ impl Desktops {
     pub fn of_window(&self, window: u64) -> Option<usize> {
         let id = ask(hwnd(window)).1.filter(|id| *id != NOWHERE)?;
         self.ids.iter().position(|d| *d == id)
+    }
+
+    pub(crate) fn ids(&self) -> &[GUID] {
+        &self.ids
     }
 }
 
@@ -433,6 +438,18 @@ pub fn set_count(count: usize) {
 /// Removes one; its windows stay, on the desktop beside it.
 pub fn remove_desktop(index: usize) {
     change("removing one", move || remove(index));
+}
+
+/// Whether windows can be moved to other desktops: not by every Windows.
+pub fn moves_windows() -> bool {
+    crate::desktop_views::possible()
+}
+
+/// Moves a window to a desktop, any program's. The one shown stays.
+pub fn move_window(window: u64, to: usize) {
+    change("moving a window", move || {
+        crate::desktop_views::put(window, to)
+    });
 }
 
 /// The desktop of a window the system's shell knows, but put on none.

@@ -7,6 +7,7 @@
 //! manager of an X display it works as well.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod album;
 mod corners;
 mod menu;
 mod overview;
@@ -20,6 +21,7 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::*;
 
+use album::Album;
 use corners::{Action, Area, Corner, Settings, Watch};
 use menu::{Item, Menu};
 use overview::{Choice, Overview};
@@ -56,6 +58,7 @@ struct App {
     menu: Option<(Menu, About)>,
     panel: Option<Panel>,
     overview: Option<Overview>,
+    album: Album,
 }
 
 fn main() {
@@ -112,6 +115,7 @@ fn run() -> Result<()> {
         menu: None,
         panel: None,
         overview: None,
+        album: Album::new(),
         x,
     };
     app.dock()?;
@@ -375,6 +379,11 @@ impl App {
                     self.paint_icon()?;
                 }
             }
+            Event::ButtonPress(e) if e.detail == 1 => {
+                if let Some(view) = self.overview.as_mut().filter(|v| v.id == e.event) {
+                    view.press(x, e.event_x.into(), e.event_y.into());
+                }
+            }
             Event::ButtonRelease(e) if e.event == self.icon => match e.detail {
                 1 => {
                     self.close_menu()?;
@@ -391,7 +400,7 @@ impl App {
             Event::ButtonRelease(e) if e.detail == 1 => {
                 let (px, py) = (e.event_x.into(), e.event_y.into());
                 if let Some(view) = self.overview.as_mut().filter(|v| v.id == e.event) {
-                    view.click(x, px, py)?;
+                    view.release(x, px, py)?;
                 } else if let Some(panel) = &self.panel
                     && panel.id == e.event
                 {
@@ -404,7 +413,9 @@ impl App {
             }
             Event::KeyPress(e) if e.detail == self.escape => {
                 if let Some(view) = &mut self.overview {
-                    view.leave(x, Choice::Nothing)?;
+                    if !view.put_back(x)? {
+                        view.leave(x, Choice::Nothing)?;
+                    }
                 } else {
                     self.close_menu()?;
                 }
@@ -446,15 +457,18 @@ impl App {
             self.close_menu()?;
         }
         if let Some(view) = &mut self.overview {
-            view.follow(&self.x, at)?;
+            view.follow(&self.x, at, buttons)?;
             if !view.tick(&self.x)?
                 && let Some(view) = self.overview.take()
             {
-                view.close(&self.x)?;
+                view.close(&self.x, &mut self.album)?;
             }
         }
         if !self.settings.enabled {
             return Ok(());
+        }
+        if self.overview.is_none() && buttons == 0 {
+            self.album.tend(&self.x)?;
         }
         if let Some((monitor, corner)) = self.watch.look(&self.monitors, at, buttons != 0) {
             self.act(self.settings.get(corner), self.monitors[monitor])?;
@@ -473,7 +487,7 @@ impl App {
                 return Ok(());
             }
             if let Some(view) = self.overview.take() {
-                view.close(&self.x)?;
+                view.close(&self.x, &mut self.album)?;
             }
         }
         if !self.x.supports(action) {
@@ -486,7 +500,7 @@ impl App {
             Action::None => Ok(()),
             Action::Overview | Action::AppWindows => {
                 let app = action == Action::AppWindows;
-                self.overview = Some(Overview::open(x, monitor, app)?);
+                self.overview = Some(Overview::open(x, monitor, app, &mut self.album)?);
                 Ok(())
             }
             Action::Desktop => {

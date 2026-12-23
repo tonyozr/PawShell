@@ -324,7 +324,21 @@ fn a_displays_windows_are_listed_and_managed() {
 #[test]
 fn a_displays_desktops_are_followed_and_switched() {
     let display = Arc::new(Display {
-        windows: Mutex::default(),
+        windows: Mutex::new(vec![NativeWindow {
+            id: 1,
+            title: "Notes".into(),
+            app: "editor".into(),
+            pid: 41,
+            rect: Rect {
+                x: 30,
+                y: 50,
+                w: 200,
+                h: 100,
+            },
+            minimized: false,
+            takes_focus: true,
+            own: false,
+        }]),
         shown: Mutex::default(),
     });
     let host = paw_xserver::start(display).expect("the display");
@@ -378,10 +392,24 @@ fn a_displays_desktops_are_followed_and_switched() {
             .unwrap();
         assert_eq!(asked(&wm), (host_root, name.to_string(), words));
     }
+    // A window to another desktop, likewise.
+    let on_host = property(&wm, host_root, "_NET_CLIENT_LIST").0[0];
+    let notes = property(&conn, root, "_NET_CLIENT_LIST").0[0];
+    let moves = atom(&conn, "_NET_WM_DESKTOP");
+    let event = ClientMessageEvent::new(32, notes, moves, [2, 2, 0, 0, 0]);
+    conn.send_event(false, root, mask, event)
+        .unwrap()
+        .check()
+        .unwrap();
+    let words = [2, 2, 0, 0, 0];
+    assert_eq!(asked(&wm), (on_host, "_NET_WM_DESKTOP".to_string(), words));
     // By EWMH only the last can be removed: nothing more is offered.
     let supported = property(&conn, root, "_NET_SUPPORTED").0;
     assert!(supported.contains(&atom(&conn, "_NET_NUMBER_OF_DESKTOPS")));
     assert!(!supported.contains(&atom(&conn, "_PAW_REMOVE_DESKTOP")));
+    // Nor that windows move, where the window manager does not say so.
+    let change = atom(&conn, "_NET_WM_ACTION_CHANGE_DESKTOP");
+    assert!(!supported.contains(&change));
 
     // It switches, and that is told on.
     let listen = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
