@@ -21,6 +21,13 @@ use crate::layout::{Area, fit};
 
 const F12: u32 = 0xffc9;
 
+/// When Xinerama keeps the screens it had (see `Display::xinerama_differs`).
+const UNSEEN: &str = "The window manager does not see the areas: the graphics \
+    driver tells it of the screens by itself (Xinerama), not of RandR's monitors. \
+    Programs see them, but windows are placed and maximized as if the screen were not split. \
+    The driver may have an option in xorg.conf that leaves Xinerama to the X server: \
+    see Split Screen's README.";
+
 /// A split as it was made, to fit it from there each time.
 struct Made {
     name: String,
@@ -118,7 +125,13 @@ pub fn hold(display: &Display) -> Result<()> {
     }
 
     let mut made = Vec::new();
+    let mut told = false;
     while follow(display, &mut made)? > 0 {
+        if !told && display.xinerama_differs()? {
+            told = true;
+            eprintln!("{UNSEEN}");
+            super::tell(UNSEEN);
+        }
         let mut next = Some(c.wait_for_event()?);
         let mut settled = false;
         while let Some(event) = next {

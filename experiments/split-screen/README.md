@@ -42,6 +42,16 @@ What to know:
 - Programs that go by RandR's outputs, not its monitors, still see one
   screen. SDL 2 games may be among them; the window manager puts their
   full-screen windows on an area nevertheless, if they leave it to it.
+- Window managers take the monitors from Xinerama, which the X server
+  answers from RandR's. Some drivers answer it by themselves (vmware
+  without KMS, FreeBSD's, for one): then windows are placed and maximized
+  as if the screen were not split, and `pawsplit` says so. Such a driver may
+  have an option in its `Device` section of xorg.conf that leaves Xinerama
+  to the X server (X restarted after); for vmware it is
+  `Option "Xinerama" "false"`. NVIDIA's has none: with `nvidiaXineramaInfo`
+  off it still answers, with one screen. `nvidiaXineramaInfoOverride`
+  gives it the screens to tell (`"1280x1440+0+0, 1280x1440+1280+0"`), the
+  same as the areas, but fixed.
 - GTK sees the panel as a whole, so that its menus open in the right place:
   GTK 4 cannot tell two monitors on one output apart. For this an unused
   output is needed. Without one, or beside a monitor that is not split, menus

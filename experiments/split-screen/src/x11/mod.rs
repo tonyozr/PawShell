@@ -61,10 +61,14 @@ pub fn main() -> ExitCode {
     eprintln!("{e:#}");
     // From the paw menu nobody sees that.
     if args.is_empty() {
-        _ = Command::new("notify-send")
-            .args(["--app-name=Split Screen", "Split Screen"])
-            .arg(format!("{e:#}"))
-            .status();
+        tell(&format!("{e:#}"));
     }
     ExitCode::FAILURE
+}
+
+/// A notification: what is started from the paw menu has no terminal.
+fn tell(text: &str) {
+    _ = Command::new("notify-send")
+        .args(["--app-name=Split Screen", "Split Screen", text])
+        .status();
 }

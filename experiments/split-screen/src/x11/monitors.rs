@@ -3,9 +3,10 @@
 
 use anyhow::{Context, Result, ensure};
 use x11rb::{
-    connection::Connection as _,
+    connection::{Connection as _, RequestConnection as _},
     protocol::{
         randr::{Connection, ConnectionExt as _, MonitorInfo},
+        xinerama::{self, ConnectionExt as _},
         xproto::{Atom, ConnectionExt as _, Window},
     },
     rust_connection::RustConnection,
@@ -37,6 +38,9 @@ fn around(areas: &[Area]) -> Option<Area> {
     let h = areas.iter().map(|a| a.y + a.h).max()? - y;
     Some(Area { x, y, w, h })
 }
+
+/// x, y, width, height.
+type Rect = (i32, i32, i32, i32);
 
 /// A real monitor.
 #[derive(Clone, Debug)]
@@ -331,6 +335,36 @@ impl Display {
             _ = c.randr_set_output_primary(self.root, output)?.check();
         }
         Ok(())
+    }
+
+    /// RandR's monitors that show something.
+    fn monitor_rects(&self) -> Result<Vec<Rect>> {
+        let all = self.conn.randr_get_monitors(self.root, true)?.reply()?;
+        let rect = |m: &MonitorInfo| (m.x.into(), m.y.into(), m.width.into(), m.height.into());
+        Ok(all.monitors.iter().map(rect).collect())
+    }
+
+    /// Whether Xinerama has other screens than RandR's monitors. Window
+    /// managers take the monitors from it, which the X server answers from
+    /// RandR's; a driver may answer it by itself, from what it knows of the
+    /// panels, and Xinerama cannot be told anything.
+    pub fn xinerama_differs(&self) -> Result<bool> {
+        if (self.conn)
+            .extension_information(xinerama::X11_EXTENSION_NAME)?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let heads = self.conn.xinerama_query_screens()?.reply()?.screen_info;
+        let head = |s: &xinerama::ScreenInfo| {
+            let (x, y) = (s.x_org.into(), s.y_org.into());
+            (x, y, s.width.into(), s.height.into())
+        };
+        let mut heads: Vec<Rect> = heads.iter().map(head).collect();
+        let mut monitors = self.monitor_rects()?;
+        heads.sort_unstable();
+        monitors.sort_unstable();
+        Ok(heads != monitors)
     }
 
     pub fn end_all(&self) -> Result<()> {
