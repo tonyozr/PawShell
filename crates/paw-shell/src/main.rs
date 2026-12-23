@@ -275,6 +275,26 @@ fn main() {
                 });
             }
 
+            // Development: status icons to drag around, of no real apps.
+            if std::env::var_os("PAWSHELL_DEMO_STATUS").is_some() {
+                for (n, program) in ["notepad", "regedit", "explorer", "write", "hh"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let path = format!(r"C:\Windows\{program}.exe");
+                    let icon = platform::file_icon(std::path::Path::new(&path), 32);
+                    let event = paw_core::ShellEvent::TrayUpserted(paw_core::TrayIcon {
+                        id: 900 + n as u64,
+                        key: format!("demo-{program}.exe#1"),
+                        app: program.into(),
+                        tooltip: format!("{program}\nDemo icon {n}"),
+                        icon,
+                        command: None,
+                    });
+                    state.update(cx, |state, cx| state.apply(event, cx));
+                }
+            }
+
             // Backend events -> model.
             cx.spawn({
                 let state = state.clone();

@@ -15,6 +15,7 @@ pub mod icon;
 pub mod launch;
 pub mod menu;
 pub mod model;
+pub mod tiles;
 pub mod tray;
 pub mod wallpaper;
 pub mod widgets;

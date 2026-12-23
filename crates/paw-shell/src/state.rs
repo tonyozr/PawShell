@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, Context, RenderImage, SharedString};
-use paw_core::config::{Config, PinnedApp};
+use paw_core::config::{Config, MenuBarConfig, PinnedApp};
+use paw_core::tiles::{Group, Place};
 use paw_core::{AppId, BackendKind, IconData, ShellEvent, WindowBackend, WindowId, WindowInfo};
 
 use crate::platform::{self, PinMatch};
@@ -49,6 +50,47 @@ enum IconSlot {
 /// How often, and how far apart, a running window's missing icon is tried.
 const ICON_TRIES: u8 = 5;
 const ICON_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The shell's own icons a group can have; the first is the plain one.
+pub const GROUP_ICONS: [&str; 11] = [
+    "group",
+    "folder",
+    "star",
+    "heart",
+    "briefcase",
+    "gamepad",
+    "chat",
+    "cloud",
+    "lock",
+    "bolt",
+    "music",
+];
+
+/// What a group shows in the menu bar.
+#[derive(Clone)]
+pub enum GroupIcon {
+    Svg(&'static str),
+    Image(Arc<RenderImage>),
+}
+
+/// A picture, or the icon of any other file.
+fn group_picture(path: &std::path::Path) -> Option<IconData> {
+    const SIZE: u32 = 64;
+    let Ok(picture) = image::open(path) else {
+        return platform::file_icon(path, SIZE);
+    };
+    let picture = picture.thumbnail(SIZE, SIZE).into_rgba8();
+    let (width, height) = picture.dimensions();
+    let mut bgra = picture.into_raw();
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Some(IconData {
+        width,
+        height,
+        bgra,
+    })
+}
 
 /// One icon in the dock.
 #[derive(Clone)]
@@ -125,6 +167,9 @@ pub struct ShellState {
     pub bright_menubar: bool,
     /// Status (tray) icons, in order of appearance.
     pub tray: Vec<TrayItem>,
+    /// Pictures of groups, by `Group::icon`; `None` while being read, or
+    /// when there is none.
+    group_icons: HashMap<String, Option<Arc<RenderImage>>>,
     /// A tray icon is held over the dock's Trash: it lights up.
     pub trash_lit: bool,
     /// Desktop windows of our own X server's clients, bottom to top:
@@ -169,12 +214,14 @@ impl ShellState {
             wallpaper_sampled: None,
             desktop_color: 0,
             tray: Vec::new(),
+            group_icons: HashMap::new(),
             trash_lit: false,
             x_desktop: Vec::new(),
             wallpaper_luminance: 0.,
             bright_menubar: false,
         };
         state.reload_appearance(cx);
+        state.load_group_icons(cx);
         state.ensure_icons(cx);
         state
     }
@@ -255,9 +302,9 @@ impl ShellState {
                     icon: icon.icon.and_then(paw_ui::render_image),
                     command: icon.command,
                 };
-                // An icon already kept in Control Center: refresh how to
+                // An icon already kept in a panel: refresh how to
                 // start it if we learned a command.
-                if self.in_control_center(&item.key) {
+                if self.is_kept(&item.key) {
                     crate::companions::remember_live(cx, &item);
                 }
                 match self.tray.iter_mut().find(|t| t.id == item.id) {
@@ -526,39 +573,121 @@ impl ShellState {
         });
     }
 
-    /// Moves a tile before another (or to the end) and remembers it.
-    pub fn move_tile(&mut self, key: &str, before: Option<&str>, shown: &[String]) {
-        let order = reorder(&self.config.menubar.tile_order, shown, key, before);
-        self.config.menubar.tile_order = order.clone();
-        let mut on_disk = Config::load_or_create();
-        on_disk.menubar.tile_order = order;
-        if let Err(err) = on_disk.save() {
-            log::warn!("saving the Control Center order: {err:#}");
-        }
+    /// Is it kept in a panel (Control Center or a group), not in the menu
+    /// bar? Such tray apps are remembered and started with the shell.
+    pub fn is_kept(&self, key: &str) -> bool {
+        self.config.menubar.place(key) != Place::MenuBar
     }
 
-    /// Is the status item kept in Control Center?
-    pub fn in_control_center(&self, key: &str) -> bool {
-        self.config.menubar.control_center.iter().any(|k| k == key)
-    }
-
-    /// Moves a status item into Control Center, or back to the menu bar.
-    pub fn set_in_control_center(&mut self, key: &str, inside: bool, cx: &mut gpui::App) {
-        let list = &mut self.config.menubar.control_center;
-        list.retain(|k| k != key);
-        if inside {
-            list.push(key.to_string());
-            if let Some(item) = self.tray.iter().find(|t| t.key.as_ref() == key).cloned() {
-                crate::companions::remember_live(cx, &item);
+    /// Changes where status items are and how their tiles look, here and
+    /// in the file as it is now (it may have been edited).
+    pub fn edit_items(&mut self, edit: impl FnOnce(&mut MenuBarConfig), cx: &mut Context<Self>) {
+        edit(&mut self.config.menubar);
+        self.load_group_icons(cx);
+        cx.notify();
+        let mut on_disk = match Config::load() {
+            Ok(config) => config,
+            Err(err) => {
+                log::error!("{err:#}; status items not saved");
+                return;
             }
-        } else {
-            crate::companions::forget(cx, key);
-        }
-        let list = list.clone();
-        let mut on_disk = Config::load_or_create();
-        on_disk.menubar.control_center = list;
+        };
+        let now = &self.config.menubar;
+        let menubar = &mut on_disk.menubar;
+        menubar.control_center = now.control_center.clone();
+        menubar.status_order = now.status_order.clone();
+        menubar.tile_order = now.tile_order.clone();
+        menubar.tile_sizes = now.tile_sizes.clone();
+        menubar.stacks = now.stacks.clone();
+        menubar.groups = now.groups.clone();
         if let Err(err) = on_disk.save() {
-            log::warn!("saving Control Center items: {err:#}");
+            log::warn!("saving status items: {err:#}");
+        }
+    }
+
+    /// Moves a status item to Control Center, a group or the menu bar; a
+    /// stack's key moves every item in it.
+    pub fn put_item(&mut self, key: &str, place: &Place, cx: &mut Context<Self>) {
+        let items = self.config.menubar.on_tile(key);
+        self.edit_items(
+            |m| {
+                for item in &items {
+                    m.put(item, place);
+                }
+            },
+            cx,
+        );
+        self.follow_companions(&items, cx);
+    }
+
+    /// Makes a group of a status item, left of the others.
+    pub fn new_group(&mut self, key: &str, shown: &[String], cx: &mut Context<Self>) {
+        let shown = shown.to_vec();
+        self.edit_items(
+            |m| {
+                if let Some(id) = m.new_group(key) {
+                    let first = shown.iter().find(|k| *k != key).cloned();
+                    m.status_order = reorder(&m.status_order, &shown, &id, first.as_deref());
+                }
+            },
+            cx,
+        );
+        self.follow_companions(&[key.to_string()], cx);
+    }
+
+    /// Takes a group apart: its items go back to the menu bar.
+    pub fn ungroup(&mut self, id: &str, cx: &mut Context<Self>) {
+        let mut items = Vec::new();
+        self.edit_items(|m| items = m.ungroup(id), cx);
+        self.follow_companions(&items, cx);
+    }
+
+    /// Remembers how to start tray apps now kept in a panel, and forgets
+    /// those back in the menu bar.
+    fn follow_companions(&self, keys: &[String], cx: &mut Context<Self>) {
+        for key in keys {
+            if !self.is_kept(key) {
+                crate::companions::forget(cx, key);
+            } else if let Some(item) = self.tray.iter().find(|t| t.key.as_ref() == key) {
+                crate::companions::remember_live(cx, item);
+            }
+        }
+    }
+
+    /// What a group shows in the menu bar.
+    pub fn group_icon(&self, group: &Group) -> GroupIcon {
+        if let Some(name) = GROUP_ICONS.iter().find(|n| **n == group.icon) {
+            return GroupIcon::Svg(paw_ui::status_icon(name));
+        }
+        match self.group_icons.get(&group.icon) {
+            Some(Some(image)) => GroupIcon::Image(image.clone()),
+            _ => GroupIcon::Svg(paw_ui::status_icon(GROUP_ICONS[0])),
+        }
+    }
+
+    /// Reads the pictures groups have for icons, those not read yet.
+    fn load_group_icons(&mut self, cx: &mut Context<Self>) {
+        for group in &self.config.menubar.groups {
+            let icon = group.icon.clone();
+            if icon.is_empty()
+                || GROUP_ICONS.contains(&icon.as_str())
+                || self.group_icons.contains_key(&icon)
+            {
+                continue;
+            }
+            self.group_icons.insert(icon.clone(), None);
+            cx.spawn(async move |this, cx| {
+                let path = PathBuf::from(&icon);
+                let image = cx
+                    .background_spawn(async move { group_picture(&path) })
+                    .await
+                    .and_then(paw_ui::render_image);
+                let _ = this.update(cx, |state, cx| {
+                    state.group_icons.insert(icon, image);
+                    cx.notify();
+                });
+            })
+            .detach();
         }
     }
 
@@ -1254,6 +1383,9 @@ impl ShellState {
 
     pub fn reload_config(&mut self, cx: &mut Context<Self>) {
         self.config = Config::load_or_create();
+        crate::companions::reload(cx);
+        self.group_icons.clear();
+        self.load_group_icons(cx);
         self.pins = self
             .config
             .dock

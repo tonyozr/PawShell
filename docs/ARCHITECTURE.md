@@ -232,9 +232,18 @@ dragged out of the panel.
   not already up after sign-in (`paw-shell/src/companions.rs`). The shipped
   `paw-theme` (light/dark appearance) and XStage (`paw-xstage`, a stage
   manager from its own repository) are pinned once. Small tiles
-  are reordered by dragging (`menubar.tile_order`) and dropped on the strip
-  shown while dragging to go back to the menu bar. WinRT and COM
-  reads run on threads of their own (MTA): GPUI's pool threads may be STA.
+  are reordered by dragging (`menubar.tile_order`) and dropped outside the
+  panel to go back to the menu bar. Tiles lie on a grid four cells wide
+  (`paw-core/src/tiles.rs`: places, sizes, stacks, all without UI): an app's
+  tile is resized by its corner (`menubar.tile_sizes`), and icons dropped on
+  the middle of another share its tile (`[[menubar.stack]]`).
+- **Groups** (`[[menubar.group]]`): the user's own panels of status items,
+  the same view as Control Center with the tiles only, under a name and an
+  icon (one of the shell's, a picture, or a program's). Dropping an item on
+  the plus shown left of the status items while dragging makes one; an
+  empty one goes away. Their tray apps are kept as Control Center's are.
+  Control Center's WinRT and COM reads run on threads of their own (MTA):
+  GPUI's pool threads may be STA.
 - **UWP apps without Explorer**: CoreWindow (UWP) apps, Settings included,
   cannot be activated while Explorer is not the shell: ShellExecute fails
   with `0x80070483`, the activation manager with `0x80040900` (their window

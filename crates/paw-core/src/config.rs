@@ -1,6 +1,7 @@
 //! User configuration: `<config dir>/PawShell/config.toml`
 //! (`%APPDATA%\PawShell\config.toml` on Windows, `~/.config/PawShell/config.toml` elsewhere).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::Context as _;
@@ -113,6 +114,17 @@ pub struct MenuBarConfig {
     /// Order of the small tiles in Control Center (Do Not Disturb,
     /// keyboard, and the app icons moved in), rearranged by dragging them.
     pub tile_order: Vec<String>,
+    /// Sizes of tiles other than two cells by one, `[columns, rows]`
+    /// (drag a tile's corner).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tile_sizes: BTreeMap<String, crate::tiles::TileSize>,
+    /// Icons sharing one tile (drop one in the middle of another).
+    #[serde(rename = "stack", skip_serializing_if = "Vec::is_empty")]
+    pub stacks: Vec<crate::tiles::Stack>,
+    /// The user's groups of status items (drop one on the plus shown while
+    /// dragging).
+    #[serde(rename = "group", skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<crate::tiles::Group>,
     /// Programs that come with PawShell whose tile was put in Control
     /// Center (see `tray::BUILT_IN`): once each, so one taken out stays out.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -130,6 +142,9 @@ impl Default for MenuBarConfig {
             status_order: vec!["pawshell:volume".into(), "pawshell:keyboard".into()],
             control_center: Vec::new(),
             tile_order: Vec::new(),
+            tile_sizes: BTreeMap::new(),
+            stacks: Vec::new(),
+            groups: Vec::new(),
             tiles_offered: Vec::new(),
             notifications: true,
         }
@@ -202,7 +217,7 @@ pub struct DesktopConfig {
     pub visible_dotfiles: Vec<String>,
     pub hidden_categories: Vec<String>,
     /// Manual icon positions, in columns from the right and rows from the top.
-    pub file_positions: std::collections::BTreeMap<String, [u32; 2]>,
+    pub file_positions: BTreeMap<String, [u32; 2]>,
     /// Explicit wallpaper. When absent the platform wallpaper is followed.
     pub wallpaper: Option<PathBuf>,
     /// How the explicit wallpaper covers the display.
@@ -314,6 +329,10 @@ fn default_pins() -> Vec<PinnedApp> {
 
 impl Config {
     pub fn path() -> Option<PathBuf> {
+        // Development: a file of its own, beside the user's shell.
+        if let Some(path) = std::env::var_os("PAWSHELL_CONFIG") {
+            return Some(path.into());
+        }
         dirs::config_dir().map(|d| d.join("PawShell").join("config.toml"))
     }
 

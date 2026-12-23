@@ -5,6 +5,7 @@
 //! and clicking it never takes focus from the active application.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,11 +17,13 @@ use gpui::{
     Task, Window, canvas, div, img, point, prelude::FluentBuilder, px, rgb, svg,
 };
 
+use paw_core::tiles::{self, Place};
 use paw_core::{AudioState, MenuItem, MenuOpen, TrayClick, WindowId};
 
+use crate::control::Begin;
 use crate::menu::{self, MenuHandle, MenuSearch, OnSelect, Placement};
 use crate::platform;
-use crate::state::ShellState;
+use crate::state::{GroupIcon, ShellState};
 use crate::theme::{MenuBarColors, ui_font};
 use paw_core::WallpaperFit;
 use paw_ui::{PAW_FRAME_MS, PAW_FRAMES};
@@ -44,6 +47,10 @@ pub struct DesktopView {
     volume_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Where the Control Center icon is.
     control_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Where the groups' icons are, by their ids.
+    group_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    /// A status item that can go into a group is being dragged.
+    dragging_item: bool,
     /// The clock's place: Notification Center opens under it.
     clock_bounds: Rc<Cell<Bounds<Pixels>>>,
     _audio_poll: Task<()>,
@@ -159,6 +166,8 @@ impl DesktopView {
             audio: None,
             volume_bounds: Rc::default(),
             control_bounds: Rc::default(),
+            group_bounds: Rc::default(),
+            dragging_item: false,
             clock_bounds: Rc::default(),
             _audio_poll: audio_poll,
             _clock: clock,
@@ -191,6 +200,8 @@ impl DesktopView {
                         size: b.size,
                     };
                     crate::control::toggle(
+                        Place::ControlCenter,
+                        Begin::Look,
                         anchor,
                         view.state.clone(),
                         view.audio.clone(),
@@ -303,6 +314,73 @@ impl DesktopView {
         );
         self.open_menu = Some((SLOT_MAIN_MENU, menu));
         cx.notify();
+    }
+
+    /// Where a group's icon is, in screen coordinates.
+    fn group_anchor(&self, id: &str, window: &Window) -> Bounds<Pixels> {
+        let b = self
+            .group_bounds
+            .borrow()
+            .get(id)
+            .copied()
+            .unwrap_or_default();
+        Bounds {
+            origin: window.bounds().origin + b.origin,
+            size: b.size,
+        }
+    }
+
+    /// Opens (or closes) a group's panel under its icon.
+    fn open_group(&self, id: &str, begin: Begin, window: &Window, cx: &mut App) {
+        crate::control::toggle(
+            Place::Group(id.into()),
+            begin,
+            self.group_anchor(id, window),
+            self.state.clone(),
+            self.audio.clone(),
+            self.keyboard.clone(),
+            cx,
+        );
+    }
+
+    /// A right click on a group: its name, its icon, taking it apart.
+    fn group_menu(&self, id: &str, window: &Window, cx: &mut Context<Self>) {
+        const RENAME: u64 = 1;
+        const ICON: u64 = 2;
+        const UNGROUP: u64 = 3;
+        let anchor = self.group_anchor(id, window);
+        let (state, audio, keyboard) = (
+            self.state.clone(),
+            self.audio.clone(),
+            self.keyboard.clone(),
+        );
+        let id = id.to_string();
+        menu::open(
+            vec![
+                MenuItem::command("Rename…", RENAME),
+                MenuItem::command("Change Icon…", ICON),
+                MenuItem::separator(),
+                MenuItem::command("Ungroup", UNGROUP),
+            ],
+            Placement::Below(point(
+                anchor.origin.x,
+                anchor.origin.y + anchor.size.height + px(3.),
+            )),
+            move |command, cx| {
+                let begin = match command {
+                    RENAME => Begin::Rename,
+                    ICON => Begin::ChooseIcon,
+                    _ => {
+                        state.update(cx, |state, cx| state.ungroup(&id, cx));
+                        return;
+                    }
+                };
+                let place = Place::Group(id);
+                crate::control::toggle(place, begin, anchor, state, audio, keyboard, cx);
+            },
+            |_| {},
+            cx,
+        );
     }
 
     fn open_slot(&self) -> Option<usize> {
@@ -1230,6 +1308,7 @@ impl Render for DesktopView {
             Tray(&'a crate::state::TrayItem),
             Volume(&'a AudioState),
             Keyboard(SharedString),
+            Group(&'a tiles::Group),
         }
         let mut status: Vec<(SharedString, Status)> = state
             .tray
@@ -1242,11 +1321,52 @@ impl Render for DesktopView {
         if let Some(layout) = self.keyboard.clone() {
             status.push((KEYBOARD_KEY.into(), Status::Keyboard(layout)));
         }
-        // Those moved into Control Center are shown there instead.
-        status.retain(|(key, _)| !state.in_control_center(key));
+        // Those kept in a panel are shown there instead.
+        status.retain(|(key, _)| !state.is_kept(key));
+        status.extend(
+            config
+                .groups
+                .iter()
+                .map(|group| (group.id.clone().into(), Status::Group(group))),
+        );
         state.sort_status(&mut status, |(key, _)| key.as_ref());
         let shown: Rc<Vec<String>> = Rc::new(status.iter().map(|(k, _)| k.to_string()).collect());
         let drop_marker = bar_colors.text;
+        // While an item is dragged: a plus left of them all, where letting
+        // it go makes a group of it.
+        let dragging_item = self.dragging_item && cx.has_active_drag();
+        if dragging_item {
+            let (state_entity, shown) = (self.state.clone(), shown.clone());
+            bar = bar.child(
+                div()
+                    .id("new-group")
+                    .h(px(20.))
+                    .w(px(28.))
+                    .mx(px(4.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(drop_marker.opacity(0.6))
+                    .child(
+                        svg()
+                            .path(paw_ui::status_icon("plus"))
+                            .size(px(13.))
+                            .text_color(drop_marker),
+                    )
+                    .drag_over::<DraggedStatus>(move |style, _, _, _| {
+                        style.bg(drop_marker.opacity(0.3))
+                    })
+                    .on_drop(move |dragged: &DraggedStatus, _, cx| {
+                        state_entity.update(cx, |state, cx| {
+                            state.new_group(&dragged.key, &shown, cx);
+                        });
+                    }),
+            );
+        }
         for (key, item) in status {
             let (content, preview) = match item {
                 Status::Tray(item) => {
@@ -1373,6 +1493,54 @@ impl Render for DesktopView {
                         });
                     (element, DragPreview::Text(layout))
                 }
+                Status::Group(group) => {
+                    let icon = state.group_icon(group);
+                    let preview = match &icon {
+                        GroupIcon::Svg(path) => DragPreview::Svg(path),
+                        GroupIcon::Image(image) => DragPreview::Image(Some(image.clone())),
+                    };
+                    let (id, bounds) = (group.id.clone(), self.group_bounds.clone());
+                    let (clicked, asked) = (id.clone(), id.clone());
+                    let element = div()
+                        .id(SharedString::from(id.clone()))
+                        .h_full()
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .child(match icon {
+                            GroupIcon::Svg(path) => svg()
+                                .path(path)
+                                .size(px(16.))
+                                .text_color(bar_colors.text)
+                                .into_any_element(),
+                            GroupIcon::Image(image) => img(image).size(px(16.)).into_any_element(),
+                        })
+                        .child(
+                            canvas(
+                                move |b, _, _| {
+                                    bounds.borrow_mut().insert(id.clone(), b);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            if !event.is_right_click() {
+                                menu::close_all(cx);
+                                this.open_group(&clicked, Begin::Look, window, cx);
+                            }
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                menu::close_all(cx);
+                                this.group_menu(&asked, window, cx);
+                            }),
+                        );
+                    (element, preview)
+                }
             };
             let dragged = DraggedStatus {
                 key: key.clone(),
@@ -1381,19 +1549,30 @@ impl Render for DesktopView {
                 source: window.window_handle().window_id(),
             };
             let target = key.clone();
+            let into_group = tiles::is_group(&key);
             let shown = shown.clone();
             let state_entity = self.state.clone();
             bar = bar.child(
                 content
                     .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-                    .drag_over::<DraggedStatus>(move |style, _, _, _| {
-                        style.border_l_2().border_color(drop_marker)
+                    .drag_over::<DraggedStatus>(move |style, dragged, _, _| {
+                        if into_group && !tiles::is_group(&dragged.key) {
+                            style.bg(drop_marker.opacity(0.25)).rounded(px(5.))
+                        } else {
+                            style.border_l_2().border_color(drop_marker)
+                        }
                     })
                     .on_drop(move |dragged: &DraggedStatus, _, cx| {
                         if dragged.key == target {
                             return;
                         }
                         state_entity.update(cx, |state, cx| {
+                            // Onto a group: into it.
+                            if into_group && !tiles::is_group(&dragged.key) {
+                                let group = Place::Group(target.to_string());
+                                state.put_item(&dragged.key, &group, cx);
+                                return;
+                            }
                             state.move_status(&dragged.key, Some(&target), &shown);
                             cx.notify();
                         });
@@ -1422,13 +1601,19 @@ impl Render for DesktopView {
                             .absolute()
                             .size_full(),
                     )
-                    .drag_over::<DraggedStatus>(move |style, _, _, _| {
-                        style.bg(drop_marker.opacity(0.25)).rounded(px(5.))
+                    // Lit up while there is something to put in it.
+                    .when(dragging_item, |d| {
+                        d.bg(drop_marker.opacity(0.12)).rounded(px(5.))
+                    })
+                    .drag_over::<DraggedStatus>(move |style, dragged, _, _| {
+                        if tiles::is_group(&dragged.key) {
+                            return style;
+                        }
+                        style.bg(drop_marker.opacity(0.3)).rounded(px(5.))
                     })
                     .on_drop(move |dragged: &DraggedStatus, _, cx| {
                         state_entity.update(cx, |state, cx| {
-                            state.set_in_control_center(&dragged.key, true, cx);
-                            cx.notify();
+                            state.put_item(&dragged.key, &Place::ControlCenter, cx);
                         });
                     })
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -1439,6 +1624,8 @@ impl Render for DesktopView {
                             size: b.size,
                         };
                         crate::control::toggle(
+                            Place::ControlCenter,
+                            Begin::Look,
                             anchor,
                             this.state.clone(),
                             this.audio.clone(),
@@ -1525,7 +1712,13 @@ impl Render for DesktopView {
             // While one is carried: the Trash lights up under it.
             .on_drag_move::<DraggedStatus>(cx.listener(
                 |view, event: &gpui::DragMoveEvent<DraggedStatus>, window, cx| {
-                    let tray = event.drag(cx).key.contains('#');
+                    let key = event.drag(cx).key.clone();
+                    let item = !tiles::is_group(&key);
+                    if view.dragging_item != item {
+                        view.dragging_item = item;
+                        cx.notify();
+                    }
+                    let tray = key.contains('#');
                     let at = window.bounds().origin + event.event.position;
                     let lit = tray && crate::dock::over_trash(at);
                     view.light_trash(lit, cx);
@@ -1533,7 +1726,10 @@ impl Render for DesktopView {
             ))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|view, _, _, cx| view.light_trash(false, cx)),
+                cx.listener(|view, _, _, cx| {
+                    view.dragging_item = false;
+                    view.light_trash(false, cx)
+                }),
             )
             .on_drop(cx.listener(|view, dragged: &DraggedStatus, window, cx| {
                 view.light_trash(false, cx);

@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// A tray app whose icon lives in Control Center.
+/// A tray app whose icon lives in Control Center or in a group.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrayCompanion {
     /// The status item's key in the menu bar / Control Center
@@ -15,7 +15,8 @@ pub struct TrayCompanion {
     /// for its place in Control Center).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
-    /// Name shown on the tile while the icon is not up yet.
+    /// Name shown on the tile. The program's own is written here when the
+    /// icon is first kept; edited, the edited one is shown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
     /// Started with the shell when its icon is kept in Control Center.
@@ -74,6 +75,13 @@ impl TrayCompanionsFile {
 
     pub fn get(&self, key: &str) -> Option<&TrayCompanion> {
         self.trays.iter().find(|t| t.key == key)
+    }
+
+    /// The name to show on the tile, when one is kept.
+    pub fn title(&self, key: &str) -> Option<&str> {
+        self.get(key)
+            .map(|t| t.title.as_str())
+            .filter(|t| !t.trim().is_empty())
     }
 
     pub fn get_mut(&mut self, key: &str) -> Option<&mut TrayCompanion> {
@@ -189,6 +197,20 @@ mod tests {
         // An update of a PawShell that had only the theme demo.
         assert_eq!(programs(&[], false), ["xstage"]);
         assert!(programs(&["xstage"], false).is_empty());
+    }
+
+    #[test]
+    fn an_edited_title_is_kept() {
+        let mut file = TrayCompanionsFile::default();
+        let command = vec!["/bin/xstage".to_string()];
+        assert_eq!(file.title(XSTAGE.key), None);
+        file.remember(XSTAGE.key, command.clone(), "XStage");
+        assert_eq!(file.title(XSTAGE.key), Some("XStage"));
+        file.get_mut(XSTAGE.key).unwrap().title = "Stage Manager".into();
+        assert!(!file.remember(XSTAGE.key, command, "XStage"));
+        assert_eq!(file.title(XSTAGE.key), Some("Stage Manager"));
+        file.get_mut(XSTAGE.key).unwrap().title.clear();
+        assert_eq!(file.title(XSTAGE.key), None);
     }
 
     #[test]

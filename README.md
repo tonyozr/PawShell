@@ -245,11 +245,18 @@ status_order = ["pawshell:volume", "pawshell:keyboard"]
 # Status items kept in Control Center as tiles (drag them onto its icon),
 # and the order of its small tiles (drag them around in it). A tray icon
 # moved in is also recorded as [[tray]] (how to start it again); the shell
-# starts those that are not already up after sign-in. Appearance (paw-theme)
-# and XStage (a stage manager, off until its tile is clicked) are put here
-# once; drag them out to remove them.
+# starts those that are not already up after sign-in. Its `title` is the
+# tile's name: the program's own at first, change it to rename the tile.
+# Appearance (paw-theme) and XStage (a stage manager, off until its tile is
+# clicked) are put here once; drag them out to remove them.
 control_center = []
 tile_order = []
+# Drag a status item onto the plus that shows up left of them: a group, with
+# a panel of its own. A click on its name or icon there (or a right click on
+# it in the menu bar) changes them; items dragged out go back to the menu
+# bar, and the last one out removes the group. The corner of a tile resizes
+# it; an icon dropped in the middle of another shares its tile. All of it is
+# kept as [[menubar.group]], [[menubar.stack]] and [menubar.tile_sizes].
 
 [desktop]
 show_files = false

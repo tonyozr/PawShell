@@ -11,15 +11,18 @@ Each `[[tray]]` entry has:
 
 - `key` — the status item key (`tray:…`), matching `menubar.control_center`
 - `command` — argv to start the program (filled from the tray host when known)
-- `title` — name for the tile while the icon is not up yet
+- `title` — name on the tile: the program's own at first, edit it to rename
 - `autostart` — whether the shell should start it (default true)
 
-When the icon leaves Control Center, its `[[tray]]` entry is removed.
+When the icon goes back to the menu bar, its `[[tray]]` entry is removed.
+
+The user's groups of status items (`[[menubar.group]]`) keep tray icons the
+same way: what is said here of Control Center holds for them too.
 
 ## Kept running
 
 The shell watches companions every few seconds (`companions.rs`). For each
-entry that is still in Control Center with `autostart` and a non-empty
+entry that is still in Control Center (or a group) with `autostart` and a non-empty
 command:
 
 - if its tray icon is already up (started by OS login or by hand), leave it

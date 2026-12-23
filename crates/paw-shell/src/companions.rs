@@ -97,6 +97,15 @@ impl Companions {
         }
     }
 
+    /// Takes `[[tray]]` as it is in `config.toml` now (it may have been
+    /// edited). One that cannot be read leaves what is known.
+    fn reload(&mut self) {
+        match paw_core::config::Config::load() {
+            Ok(config) => self.file.trays = config.trays.unwrap_or_default(),
+            Err(err) => log::error!("{err:#}; tray companions stay as they were"),
+        }
+    }
+
     fn is_up(&self, key: &str, cx: &App) -> bool {
         self.state
             .read(cx)
@@ -131,7 +140,7 @@ impl Companions {
         self.file
             .trays
             .iter()
-            .filter(|t| state.in_control_center(&t.key))
+            .filter(|t| state.is_kept(&t.key))
             .filter(|t| !state.tray.iter().any(|live| live.key.as_ref() == t.key))
             .map(|t| {
                 let title = if t.title.is_empty() {
@@ -151,7 +160,7 @@ impl Companions {
             self.file
                 .trays
                 .iter()
-                .filter(|t| t.autostart && state.in_control_center(&t.key))
+                .filter(|t| t.autostart && state.is_kept(&t.key))
                 .filter(|t| !t.command.is_empty())
                 .map(|t| (t.key.clone(), t.command.clone()))
                 .collect()
@@ -232,12 +241,24 @@ impl Companions {
         } else {
             item.app.to_string()
         };
-        if self.file.remember(item.key.as_ref(), command, title) {
+        // Most updates of an icon change nothing here: only a change reads
+        // the file again, so as not to write over edits made to it.
+        let key = item.key.as_ref();
+        if !self
+            .file
+            .clone()
+            .remember(key, command.clone(), title.as_str())
+        {
+            return;
+        }
+        self.reload();
+        if self.file.remember(key, command, title) {
             self.save();
         }
     }
 
     fn forget_key(&mut self, key: &str) {
+        self.reload();
         if self.file.forget(key) {
             self.runs.remove(key);
             self.save();
@@ -277,6 +298,19 @@ pub fn forget(cx: &mut App, key: &str) {
     {
         log::warn!("tray companions: {err:#}");
     }
+}
+
+/// Reads `[[tray]]` again (Reload Settings).
+pub fn reload(cx: &mut App) {
+    if let Some(entity) = companions(cx) {
+        entity.update(cx, |this, _| this.reload());
+    }
+}
+
+/// The name `config.toml` keeps for a tile; the program's own otherwise.
+pub fn title(key: &str, cx: &App) -> Option<String> {
+    let entity = companions(cx)?;
+    entity.read(cx).file.title(key).map(str::to_owned)
 }
 
 /// Placeholder tiles for companions not currently showing an icon.
