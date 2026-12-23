@@ -21,6 +21,7 @@ pub mod instance;
 mod menu;
 pub mod menu_extras;
 pub mod mica;
+pub mod popups;
 mod process;
 pub mod session;
 pub mod shell_role;

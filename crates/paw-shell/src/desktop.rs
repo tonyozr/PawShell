@@ -1321,12 +1321,21 @@ impl Render for DesktopView {
         if let Some(layout) = self.keyboard.clone() {
             status.push((KEYBOARD_KEY.into(), Status::Keyboard(layout)));
         }
+        // Groups with something in them that is there now.
+        let groups: Vec<&tiles::Group> = config
+            .groups
+            .iter()
+            .filter(|g| {
+                status
+                    .iter()
+                    .any(|(key, _)| g.items.iter().any(|k| k == key.as_ref()))
+            })
+            .collect();
         // Those kept in a panel are shown there instead.
         status.retain(|(key, _)| !state.is_kept(key));
         status.extend(
-            config
-                .groups
-                .iter()
+            groups
+                .into_iter()
                 .map(|group| (group.id.clone().into(), Status::Group(group))),
         );
         state.sort_status(&mut status, |(key, _)| key.as_ref());

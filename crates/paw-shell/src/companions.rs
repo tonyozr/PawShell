@@ -1,6 +1,7 @@
 //! Tray apps kept in Control Center: remembered like widgets, started by
 //! the shell when their icon is not up after sign-in (see
-//! `paw_core::tray`).
+//! `paw_core::tray`). Those in the user's groups are remembered too (for
+//! their tiles), but never started.
 
 use std::collections::HashMap;
 use std::process::Child;
@@ -134,13 +135,14 @@ impl Companions {
     }
 
     /// Companions whose icons should show in Control Center even when the
-    /// process is not up yet (placeholder tiles).
+    /// process is not up yet (placeholder tiles). Not in a group: it shows
+    /// what runs.
     pub fn placeholders(&self, cx: &App) -> Vec<(String, String, Status)> {
         let state = self.state.read(cx);
         self.file
             .trays
             .iter()
-            .filter(|t| state.is_kept(&t.key))
+            .filter(|t| state.config.menubar.starts_with_shell(&t.key))
             .filter(|t| !state.tray.iter().any(|live| live.key.as_ref() == t.key))
             .map(|t| {
                 let title = if t.title.is_empty() {
@@ -160,11 +162,15 @@ impl Companions {
             self.file
                 .trays
                 .iter()
-                .filter(|t| t.autostart && state.is_kept(&t.key))
+                .filter(|t| t.autostart && state.config.menubar.starts_with_shell(&t.key))
                 .filter(|t| !t.command.is_empty())
                 .map(|t| (t.key.clone(), t.command.clone()))
                 .collect()
         };
+
+        // Moved to a group meanwhile: no longer looked after.
+        self.runs
+            .retain(|key, _| wanted.iter().any(|(wanted, _)| wanted == key));
 
         let mut changed = false;
         for (key, command) in wanted {

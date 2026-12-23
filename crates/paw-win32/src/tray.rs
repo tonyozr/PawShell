@@ -442,6 +442,12 @@ impl Host {
     }
 }
 
+/// The process icon `id` belongs to.
+pub fn owner_pid(id: u64) -> Option<u32> {
+    let owner = OWNERS.lock().unwrap().as_ref()?.get(&id).copied()?;
+    Some(crate::process::window_pid(crate::hwnd(owner.hwnd as u64))).filter(|pid| *pid != 0)
+}
+
 /// Sends a click on icon `id` to its application.
 pub fn click(id: u64, kind: TrayClick) {
     let Some(owner) = OWNERS

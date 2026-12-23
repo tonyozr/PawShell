@@ -894,6 +894,38 @@ pub fn tray_click(id: u64, kind: paw_core::TrayClick, window: &gpui::Window) {
     let _ = (id, kind, window);
 }
 
+/// Tells whether the menu asked of a tray icon is open. Menus we draw
+/// ourselves are not its business (`menu::any_open`).
+pub struct TrayMenuWatch {
+    #[cfg(windows)]
+    popups: paw_win32::popups::Popups,
+}
+
+impl TrayMenuWatch {
+    /// To be called before the click that asks for the menu.
+    pub fn before_click(id: u64) -> TrayMenuWatch {
+        let _ = id;
+        TrayMenuWatch {
+            // Not a Windows icon: of our X server, whose windows are ours.
+            #[cfg(windows)]
+            popups: paw_win32::popups::Popups::before_menu_of(
+                paw_win32::tray::owner_pid(id).unwrap_or_else(std::process::id),
+            ),
+        }
+    }
+
+    pub fn menu_open(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.popups.menu_open()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+}
+
 /// Quits the app behind a tray icon (closes it, ends it if it stays).
 pub fn quit_tray_app(id: u64) {
     #[cfg(windows)]

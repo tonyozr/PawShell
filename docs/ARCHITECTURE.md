@@ -241,7 +241,13 @@ dragged out of the panel.
   the same view as Control Center with the tiles only, under a name and an
   icon (one of the shell's, a picture, or a program's). Dropping an item on
   the plus shown left of the status items while dragging makes one; an
-  empty one goes away. Their tray apps are kept as Control Center's are.
+  empty one goes away. Their tray apps are remembered as Control
+  Center's are, but not started with the shell, and a group shows only
+  what runs (nothing: its icon hides too).
+- **Menus over panels**: a tray program's own menu takes the focus, which
+  closes a panel. After a right click on a tile the panel waits instead while
+  a new popup of that program is up (`paw-win32/src/popups.rs`), then takes
+  the focus back if the pointer is on it and no other window came forward.
   Control Center's WinRT and COM reads run on threads of their own (MTA):
   GPUI's pool threads may be STA.
 - **UWP apps without Explorer**: CoreWindow (UWP) apps, Settings included,

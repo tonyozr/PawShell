@@ -13,7 +13,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, DragMoveEvent, Empty, Entity,
@@ -52,6 +52,11 @@ const CHOICE: f32 = 32.;
 const CHOICES_IN_ROW: usize = 8;
 const DND_KEY: &str = "pawshell:dnd";
 const FILES_KEY: &str = "pawshell:desktopfiles";
+/// How often the menu of an icon is looked for, how long it may take to
+/// come, and how long after it a window may.
+const MENU_POLL: Duration = Duration::from_millis(60);
+const MENU_COMES_WITHIN: Duration = Duration::from_millis(1500);
+const MENU_SETTLES: Duration = Duration::from_millis(150);
 /// The hint shown at the bottom while dragging.
 const DROP_HINT: f32 = 30.;
 /// The volume slider's track, in window coordinates.
@@ -166,6 +171,17 @@ pub fn demo_unfold_outputs(cx: &mut App) {
             view.set_outputs_open(true, window, cx)
         });
     }
+}
+
+/// Whether the pointer is on the window, wherever the focus is.
+fn pointer_over(window: &Window) -> bool {
+    let Some((x, y)) = platform::cursor_position() else {
+        return false;
+    };
+    let scale = window.scale_factor();
+    window
+        .bounds()
+        .contains(&point(px(x as f32 / scale), px(y as f32 / scale)))
 }
 
 /// Asks for a picture (or a program with an icon) for a group.
@@ -414,6 +430,8 @@ pub struct ControlCenter {
     name: Option<(String, bool)>,
     /// The icons to choose from are unfolded.
     choosing_icon: bool,
+    /// Waits for the menu of an icon to close; the panel stays meanwhile.
+    icon_menu: Option<Task<()>>,
     /// The height there is for the panel on the display.
     room: f32,
     scroll: ScrollHandle,
@@ -430,13 +448,19 @@ impl ControlCenter {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe_window_activation(window, |view, window, cx| {
-            if !window.is_window_active() {
+            // The menu of an icon in it took the focus: it stays below.
+            if !window.is_window_active() && view.icon_menu.is_none() {
                 view.finish_name(true, cx);
                 window.remove_window();
             }
         })
         .detach();
         cx.observe_in(&state, window, |view, _, window, cx| {
+            // The last program of the group ended: its icon is gone too.
+            if view.group_id().is_some() && tiles(&view.place, &view.state, cx).is_empty() {
+                window.remove_window();
+                return;
+            }
             view.fit(window, cx);
             cx.notify();
         })
@@ -480,6 +504,7 @@ impl ControlCenter {
             drop_at: None,
             name: None,
             choosing_icon: false,
+            icon_menu: None,
             room: f32::MAX,
             scroll: ScrollHandle::new(),
             _poll: poll,
@@ -603,6 +628,50 @@ impl ControlCenter {
                 state.edit_items(|m| m.set_tile_size(&tile, size), cx)
             });
         }
+    }
+
+    /// Asks an icon's program for its menu, and keeps the panel while that
+    /// is open. Afterwards it stays if the pointer is still on it and no
+    /// window came up instead (what was chosen may open one).
+    fn open_icon_menu(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let watch = platform::TrayMenuWatch::before_click(id);
+        let active = |view: &Self, cx: &App| view.state.read(cx).active_window().map(|w| w.id);
+        let before = active(self, cx);
+        platform::tray_click(id, TrayClick::Secondary, window);
+        self.icon_menu = Some(cx.spawn_in(window, async move |this, cx| {
+            let asked = Instant::now();
+            let mut opened = false;
+            loop {
+                cx.background_executor().timer(MENU_POLL).await;
+                let open = watch.menu_open() || crate::menu::any_open();
+                opened |= open;
+                // Another app's window came forward: the menu is history.
+                let left = this
+                    .update(cx, |view, cx| {
+                        active(view, cx).is_some_and(|now| Some(now) != before)
+                    })
+                    .unwrap_or(true);
+                if left || !open && (opened || asked.elapsed() > MENU_COMES_WITHIN) {
+                    break;
+                }
+            }
+            // What was chosen gets its chance to show a window.
+            cx.background_executor().timer(MENU_SETTLES).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.icon_menu = None;
+                if window.is_window_active() {
+                    return;
+                }
+                let stays =
+                    active(view, cx).is_none_or(|now| Some(now) == before) && pointer_over(window);
+                if stays {
+                    window.activate_window();
+                } else {
+                    view.finish_name(true, cx);
+                    window.remove_window();
+                }
+            });
+        }));
     }
 
     fn change_volume(&mut self, volume: f32, muted: bool, cx: &mut Context<Self>) {
@@ -1009,10 +1078,13 @@ impl ControlCenter {
                     };
                     platform::tray_click(id, kind, window);
                 }))
-                .on_mouse_down(MouseButton::Right, move |_, window, cx| {
-                    cx.stop_propagation();
-                    platform::tray_click(id, TrayClick::Secondary, window);
-                }),
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |view, _, window, cx| {
+                        cx.stop_propagation();
+                        view.open_icon_menu(id, window, cx);
+                    }),
+                ),
             // Not running yet: still draggable out of the panel.
             TileKind::TrayPending { .. } => element,
         }

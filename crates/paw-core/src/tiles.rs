@@ -108,6 +108,12 @@ impl MenuBarConfig {
             .map_or(Place::MenuBar, |g| Place::Group(g.id.clone()))
     }
 
+    /// Is the program of this item started with the shell? Only what is in
+    /// Control Center; a group just gathers icons.
+    pub fn starts_with_shell(&self, key: &str) -> bool {
+        self.place(key) == Place::ControlCenter
+    }
+
     pub fn group(&self, id: &str) -> Option<&Group> {
         self.groups.iter().find(|g| g.id == id)
     }
@@ -394,6 +400,18 @@ mod tests {
         assert!(m.control_center.is_empty());
         m.put("a", &Place::Group("group:9".into()));
         assert_eq!(m.place("a"), Place::Group(id));
+    }
+
+    #[test]
+    fn only_control_center_starts_programs() {
+        let mut m = in_center(&["a"]);
+        assert!(m.starts_with_shell("a"));
+        assert!(!m.starts_with_shell("b"));
+        let id = m.new_group("a").unwrap();
+        assert!(!m.starts_with_shell("a"));
+        m.put("a", &Place::ControlCenter);
+        assert!(m.starts_with_shell("a"));
+        assert!(m.group(&id).is_none());
     }
 
     #[test]

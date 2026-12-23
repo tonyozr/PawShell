@@ -574,7 +574,7 @@ impl ShellState {
     }
 
     /// Is it kept in a panel (Control Center or a group), not in the menu
-    /// bar? Such tray apps are remembered and started with the shell.
+    /// bar? Such tray apps are remembered (`[[tray]]`).
     pub fn is_kept(&self, key: &str) -> bool {
         self.config.menubar.place(key) != Place::MenuBar
     }

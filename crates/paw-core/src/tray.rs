@@ -19,7 +19,8 @@ pub struct TrayCompanion {
     /// icon is first kept; edited, the edited one is shown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
-    /// Started with the shell when its icon is kept in Control Center.
+    /// Started with the shell when its icon is kept in Control Center (never
+    /// in a group).
     #[serde(default = "yes")]
     pub autostart: bool,
 }

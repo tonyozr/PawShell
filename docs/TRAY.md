@@ -16,13 +16,15 @@ Each `[[tray]]` entry has:
 
 When the icon goes back to the menu bar, its `[[tray]]` entry is removed.
 
-The user's groups of status items (`[[menubar.group]]`) keep tray icons the
-same way: what is said here of Control Center holds for them too.
+The user's groups of status items (`[[menubar.group]]`) remember tray icons
+the same way, for their tiles, but do not start them. A program that does
+not run has no tile there, and a group with none running has no icon in the
+menu bar; both come back, where they were, when a program starts.
 
 ## Kept running
 
 The shell watches companions every few seconds (`companions.rs`). For each
-entry that is still in Control Center (or a group) with `autostart` and a non-empty
+entry that is still in Control Center with `autostart` and a non-empty
 command:
 
 - if its tray icon is already up (started by OS login or by hand), leave it
