@@ -19,14 +19,25 @@ pub struct TrayCompanion {
     /// icon is first kept; edited, the edited one is shown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
-    /// Started with the shell when its icon is kept in Control Center (never
-    /// in a group).
-    #[serde(default = "yes")]
-    pub autostart: bool,
+    /// Started with the shell, in Control Center; `false` there keeps it
+    /// from that. Not written for an icon in a group: those never are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autostart: Option<bool>,
 }
 
-fn yes() -> bool {
-    true
+impl TrayCompanion {
+    /// May the shell start it, where that is done at all?
+    pub fn autostarts(&self) -> bool {
+        self.autostart != Some(false)
+    }
+
+    /// Makes `autostart` fit where the icon is kept: `starts` in Control
+    /// Center, where a `false` of the user's stays. Returns whether it
+    /// changed.
+    fn settle(&mut self, starts: bool) -> bool {
+        let fits = starts.then(|| self.autostarts());
+        std::mem::replace(&mut self.autostart, fits) != fits
+    }
 }
 
 /// The display-name fallback for an executable: its file name, first
@@ -89,9 +100,25 @@ impl TrayCompanionsFile {
         self.trays.iter_mut().find(|t| t.key == key)
     }
 
-    /// Remembers (or refreshes) a companion for a Control Center tray
-    /// icon. Returns whether the file changed.
-    pub fn remember(&mut self, key: &str, command: Vec<String>, title: impl Into<String>) -> bool {
+    /// Makes every `autostart` fit where its icon is kept. Returns whether
+    /// anything changed.
+    pub fn settle(&mut self, starts: impl Fn(&str) -> bool) -> bool {
+        self.trays.iter_mut().fold(false, |changed, tray| {
+            let starts = starts(&tray.key);
+            tray.settle(starts) || changed
+        })
+    }
+
+    /// Remembers (or refreshes) a companion for a tray icon kept in Control
+    /// Center (it `starts` with the shell) or in a group. Returns whether
+    /// the file changed.
+    pub fn remember(
+        &mut self,
+        key: &str,
+        command: Vec<String>,
+        title: impl Into<String>,
+        starts: bool,
+    ) -> bool {
         let title = title.into();
         if let Some(existing) = self.get_mut(key) {
             let mut changed = false;
@@ -110,17 +137,13 @@ impl TrayCompanionsFile {
                 existing.title = title;
                 changed = true;
             }
-            if !existing.autostart {
-                existing.autostart = true;
-                changed = true;
-            }
-            return changed;
+            return existing.settle(starts) || changed;
         }
         self.trays.push(TrayCompanion {
             key: key.to_string(),
             command,
             title,
-            autostart: true,
+            autostart: starts.then_some(true),
         });
         true
     }
@@ -205,22 +228,49 @@ mod tests {
         let mut file = TrayCompanionsFile::default();
         let command = vec!["/bin/xstage".to_string()];
         assert_eq!(file.title(XSTAGE.key), None);
-        file.remember(XSTAGE.key, command.clone(), "XStage");
+        file.remember(XSTAGE.key, command.clone(), "XStage", true);
         assert_eq!(file.title(XSTAGE.key), Some("XStage"));
         file.get_mut(XSTAGE.key).unwrap().title = "Stage Manager".into();
-        assert!(!file.remember(XSTAGE.key, command, "XStage"));
+        assert!(!file.remember(XSTAGE.key, command, "XStage", true));
         assert_eq!(file.title(XSTAGE.key), Some("Stage Manager"));
         file.get_mut(XSTAGE.key).unwrap().title.clear();
         assert_eq!(file.title(XSTAGE.key), None);
     }
 
     #[test]
+    fn autostart_is_control_centers() {
+        let mut file = TrayCompanionsFile::default();
+        let command = vec!["/bin/demo".to_string()];
+        let text = |file: &TrayCompanionsFile| toml::to_string(file).unwrap();
+        // In a group: all but `autostart`.
+        file.remember("a", command.clone(), "A", false);
+        assert!(text(&file).contains("/bin/demo") && !text(&file).contains("autostart"));
+        // Into Control Center and back.
+        assert!(file.remember("a", command.clone(), "A", true));
+        assert!(text(&file).contains("autostart = true"));
+        assert!(file.remember("a", command.clone(), "A", false));
+        assert_eq!(file.trays[0].autostart, None);
+        // Turned off by the user in Control Center, it stays off.
+        file.trays[0].autostart = Some(false);
+        assert!(!file.remember("a", command, "A", true));
+        assert!(!file.trays[0].autostarts());
+        // Written by hand without it: started.
+        let mut file: TrayCompanionsFile = toml::from_str("[[tray]]\nkey = \"b\"").unwrap();
+        assert!(file.trays[0].autostarts());
+        // Older files say `true` in groups too.
+        file.trays[0].autostart = Some(true);
+        assert!(file.settle(|_| false));
+        assert!(!file.settle(|_| false));
+        assert_eq!(file.trays[0].autostart, None);
+    }
+
+    #[test]
     fn remember_and_forget() {
         let mut file = TrayCompanionsFile::default();
-        assert!(file.remember("tray:demo.exe#1", vec!["/bin/demo".into()], "My demo",));
+        assert!(file.remember("tray:demo.exe#1", vec!["/bin/demo".into()], "My demo", true));
         assert_eq!(file.trays.len(), 1);
         // A name that is not the file-name fallback stays.
-        assert!(!file.remember("tray:demo.exe#1", vec!["/bin/other".into()], "Other",));
+        assert!(!file.remember("tray:demo.exe#1", vec!["/bin/other".into()], "Other", true));
         assert_eq!(file.trays[0].command, vec!["/bin/demo".to_string()]);
         assert_eq!(file.trays[0].title, "My demo");
         // The file-name fallback is replaced once the program names itself.
@@ -228,11 +278,13 @@ mod tests {
             "tray:paw-theme.exe#1",
             vec!["/usr/bin/paw-theme".into()],
             "Paw-theme",
+            true,
         ));
         assert!(file.remember(
             "tray:paw-theme.exe#1",
             vec!["/usr/bin/other".into()],
             "Appearance",
+            true,
         ));
         assert_eq!(file.trays[1].title, "Appearance");
         assert_eq!(

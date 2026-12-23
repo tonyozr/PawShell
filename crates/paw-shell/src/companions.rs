@@ -69,7 +69,9 @@ impl Companions {
     fn new(state: Entity<ShellState>, cx: &mut Context<Self>) -> Self {
         let (mut file, first_run) = TrayCompanionsFile::load();
         offer_built_in(&mut file, first_run, &state, cx);
-        if repair_built_in(&mut file) {
+        let repaired = repair_built_in(&mut file);
+        let menubar = &state.read(cx).config.menubar;
+        if file.settle(|key| menubar.starts_with_shell(key)) || repaired {
             // An empty command stays Off and is never learned: the icon
             // only reports its command while it is running.
             if let Err(err) = file.save() {
@@ -127,7 +129,7 @@ impl Companions {
             Status::Starting
         } else if run.is_some_and(|r| r.failures >= GIVE_UP) {
             Status::Failed
-        } else if companion.autostart && !companion.command.is_empty() {
+        } else if companion.autostarts() && !companion.command.is_empty() {
             Status::Waiting
         } else {
             Status::Off
@@ -162,7 +164,7 @@ impl Companions {
             self.file
                 .trays
                 .iter()
-                .filter(|t| t.autostart && state.config.menubar.starts_with_shell(&t.key))
+                .filter(|t| t.autostarts() && state.config.menubar.starts_with_shell(&t.key))
                 .filter(|t| !t.command.is_empty())
                 .map(|t| (t.key.clone(), t.command.clone()))
                 .collect()
@@ -240,7 +242,7 @@ impl Companions {
         }
     }
 
-    fn remember(&mut self, item: &TrayItem) {
+    fn remember(&mut self, item: &TrayItem, starts: bool) {
         let command = launch_of(item.key.as_ref(), item.command.clone());
         let title = if item.app.is_empty() {
             item.tooltip.lines().next().unwrap_or_default().to_string()
@@ -253,12 +255,12 @@ impl Companions {
         if !self
             .file
             .clone()
-            .remember(key, command.clone(), title.as_str())
+            .remember(key, command.clone(), title.as_str(), starts)
         {
             return;
         }
         self.reload();
-        if self.file.remember(key, command, title) {
+        if self.file.remember(key, command, title, starts) {
             self.save();
         }
     }
@@ -272,10 +274,11 @@ impl Companions {
     }
 }
 
-/// Remembers a live tray icon kept in Control Center.
-pub fn remember_live(cx: &mut App, item: &TrayItem) {
+/// Remembers a live tray icon kept in a panel; `starts`: in Control Center,
+/// whose programs start with the shell.
+pub fn remember_live(cx: &mut App, item: &TrayItem, starts: bool) {
     if let Some(entity) = companions(cx) {
-        entity.update(cx, |this, _| this.remember(item));
+        entity.update(cx, |this, _| this.remember(item, starts));
         return;
     }
     let mut file = TrayCompanionsFile::load().0;
@@ -285,7 +288,7 @@ pub fn remember_live(cx: &mut App, item: &TrayItem) {
     } else {
         item.app.to_string()
     };
-    if file.remember(item.key.as_ref(), command, title)
+    if file.remember(item.key.as_ref(), command, title, starts)
         && let Err(err) = file.save()
     {
         log::warn!("tray companions: {err:#}");
@@ -359,7 +362,6 @@ fn repair_built_in(file: &mut TrayCompanionsFile) -> bool {
         if row.title.is_empty() {
             row.title = app.title.into();
         }
-        row.autostart = true;
         changed = true;
     }
     changed
@@ -384,7 +386,7 @@ fn offer_built_in(
             continue;
         };
         // Kept there already when the user had put it there.
-        file.remember(app.key, command, app.title);
+        file.remember(app.key, command, app.title, true);
         added.push(app);
     }
     // On the first run also with nothing added, so that it is not the

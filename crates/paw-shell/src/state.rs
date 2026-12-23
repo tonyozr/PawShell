@@ -305,7 +305,8 @@ impl ShellState {
                 // An icon already kept in a panel: refresh how to
                 // start it if we learned a command.
                 if self.is_kept(&item.key) {
-                    crate::companions::remember_live(cx, &item);
+                    let starts = self.config.menubar.starts_with_shell(&item.key);
+                    crate::companions::remember_live(cx, &item, starts);
                 }
                 match self.tray.iter_mut().find(|t| t.id == item.id) {
                     Some(existing) => *existing = item,
@@ -649,7 +650,8 @@ impl ShellState {
             if !self.is_kept(key) {
                 crate::companions::forget(cx, key);
             } else if let Some(item) = self.tray.iter().find(|t| t.key.as_ref() == key) {
-                crate::companions::remember_live(cx, item);
+                let starts = self.config.menubar.starts_with_shell(key);
+                crate::companions::remember_live(cx, item, starts);
             }
         }
     }

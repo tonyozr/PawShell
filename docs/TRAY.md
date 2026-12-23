@@ -12,7 +12,8 @@ Each `[[tray]]` entry has:
 - `key` — the status item key (`tray:…`), matching `menubar.control_center`
 - `command` — argv to start the program (filled from the tray host when known)
 - `title` — name on the tile: the program's own at first, edit it to rename
-- `autostart` — whether the shell should start it (default true)
+- `autostart` — whether the shell should start it (default true; set it to
+  `false` to keep the tile only). Not written for icons in a group
 
 When the icon goes back to the menu bar, its `[[tray]]` entry is removed.
 
