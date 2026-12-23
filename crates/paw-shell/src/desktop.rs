@@ -645,10 +645,16 @@ fn run_shell_command(id: u64, state: &Entity<ShellState>, cx: &mut App) {
         }
         CMD_TASK_MANAGER => platform::open_task_manager(),
         CMD_SPLIT_SCREEN => {
-            if let Some(path) = split_screen()
-                && let Err(err) = std::process::Command::new(&path).spawn()
-            {
-                log::error!("{}: {err}", path.display());
+            if let Some(path) = split_screen() {
+                match std::process::Command::new(&path).spawn() {
+                    // Waited for, or it stays as a zombie once it ends.
+                    Ok(mut child) => {
+                        std::thread::spawn(move || {
+                            let _ = child.wait();
+                        });
+                    }
+                    Err(err) => log::error!("{}: {err}", path.display()),
+                }
             }
         }
         CMD_RELOAD => {
