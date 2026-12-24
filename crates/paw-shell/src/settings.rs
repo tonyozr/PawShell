@@ -20,9 +20,11 @@ use gpui::{
     size, svg,
 };
 use paw_core::config::{Config, HomeDesktop, SessionKind, Toggle, XServer};
+use paw_core::shortcuts::{self, Action, Chord, Key, Profile};
 use paw_core::{WallpaperFit, WallpaperMode};
 
 use crate::platform;
+use crate::scrollbar::Scrollbar;
 use crate::state::ShellState;
 use crate::theme::ui_font;
 
@@ -30,6 +32,8 @@ const WIDTH: f32 = 700.;
 const HEIGHT: f32 = 500.;
 const SIDEBAR: f32 = 210.;
 const ROW: f32 = 40.;
+/// Beside the groups of a page.
+const PAD: f32 = 16.;
 
 thread_local! {
     static OPEN: RefCell<Option<WindowHandle<SettingsView>>> = const { RefCell::new(None) };
@@ -71,6 +75,13 @@ pub fn show_at(name: &str, state: Entity<ShellState>, cx: &mut App) {
         return;
     }
     open_at(name, state, cx);
+}
+
+/// A combination pressed while a shortcut was being set.
+pub fn recorded(chord: Chord, cx: &mut App) {
+    if let Some(handle) = OPEN.with(|o| *o.borrow()) {
+        let _ = handle.update(cx, |view, _, cx| view.recorded(chord, cx));
+    }
 }
 
 fn open(section: Section, state: Entity<ShellState>, cx: &mut App) {
@@ -135,6 +146,7 @@ enum Section {
     MenuBar,
     Dock,
     Desktop,
+    Keyboard,
     Session,
     Windows,
     X11,
@@ -146,7 +158,12 @@ impl Section {
     /// server next to Windows) are Windows'. On Linux and the BSDs X11 is
     /// what the shell runs on: its section has only PawShell's own server.
     fn all() -> Vec<Section> {
-        let mut all = vec![Section::MenuBar, Section::Dock, Section::Desktop];
+        let mut all = vec![
+            Section::MenuBar,
+            Section::Dock,
+            Section::Desktop,
+            Section::Keyboard,
+        ];
         if cfg!(windows) {
             all.extend([Section::Session, Section::Windows]);
         }
@@ -166,6 +183,7 @@ impl Section {
             Section::MenuBar => "Menu Bar",
             Section::Dock => "Dock",
             Section::Desktop => "Desktop",
+            Section::Keyboard => "Keyboard",
             Section::Session => "Sign-in",
             Section::Windows => "Windows",
             Section::X11 => "X11",
@@ -177,6 +195,7 @@ impl Section {
             Section::MenuBar => "menubar",
             Section::Dock => "dock",
             Section::Desktop => "picture",
+            Section::Keyboard => "keyboard",
             Section::Session => "person",
             Section::Windows => "windows",
             Section::X11 => "x11",
@@ -189,6 +208,7 @@ impl Section {
             Section::MenuBar => hsla(211. / 360., 0.95, 0.53, 1.),
             Section::Dock => hsla(250. / 360., 0.55, 0.58, 1.),
             Section::Desktop => hsla(190. / 360., 0.80, 0.45, 1.),
+            Section::Keyboard => hsla(330. / 360., 0.60, 0.55, 1.),
             Section::Session => hsla(140. / 360., 0.55, 0.45, 1.),
             Section::Windows => hsla(205. / 360., 0.85, 0.45, 1.),
             Section::X11 => hsla(25. / 360., 0.90, 0.55, 1.),
@@ -206,6 +226,19 @@ pub struct SettingsView {
     broken: Option<String>,
     /// Something was changed that only a restart applies.
     restart: bool,
+    /// The shortcut being set: the next combination is for it.
+    recording: Option<Action>,
+    scrollbar: Entity<Scrollbar>,
+    /// The section last drawn: another one starts from its top.
+    drawn: Section,
+}
+
+impl Drop for SettingsView {
+    fn drop(&mut self) {
+        if self.recording.is_some() {
+            platform::record_shortcut(false);
+        }
+    }
 }
 
 impl SettingsView {
@@ -214,6 +247,8 @@ impl SettingsView {
         cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() {
                 view.reread(cx);
+            } else {
+                view.record(None, cx);
             }
         })
         .detach();
@@ -238,6 +273,9 @@ impl SettingsView {
             config,
             broken,
             restart: false,
+            recording: None,
+            scrollbar: Scrollbar::new(PAD, cx),
+            drawn: Section::MenuBar,
         }
     }
 
@@ -301,6 +339,12 @@ impl SettingsView {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.recording.is_some() {
+            if let Some(chord) = chord_of(event) {
+                self.recorded(chord, cx);
+            }
+            return;
+        }
         let sections = Section::all();
         let at = sections
             .iter()
@@ -312,6 +356,180 @@ impl SettingsView {
             _ => return,
         }
         cx.notify();
+    }
+}
+
+/// What was pressed, as GPUI tells it: where the keyboard's watch does not.
+fn chord_of(event: &KeyDownEvent) -> Option<Chord> {
+    let held = event.keystroke.modifiers;
+    let key: Key = event.keystroke.key.parse().ok()?;
+    Some(Chord {
+        sup: held.platform,
+        ctrl: held.control,
+        alt: held.alt,
+        shift: held.shift,
+        key,
+    })
+}
+
+impl SettingsView {
+    /// Waits for a combination for `action`, or for none any more.
+    fn record(&mut self, action: Option<Action>, cx: &mut Context<Self>) {
+        if self.recording != action {
+            self.recording = action;
+            platform::record_shortcut(action.is_some());
+            cx.notify();
+        }
+    }
+
+    fn recorded(&mut self, chord: Chord, cx: &mut Context<Self>) {
+        let Some(action) = self.recording else {
+            return;
+        };
+        let chosen = match chord.key {
+            _ if chord.is_shortcut() => Some(chord),
+            Key::Backspace | Key::Delete => None,
+            Key::Esc => return self.record(None, cx),
+            // A key alone is for typing: another one is waited for.
+            _ => return platform::record_shortcut(true),
+        };
+        self.record(None, cx);
+        // Windows locks the screen by it, whatever is set.
+        if cfg!(windows) && chord.to_string() == "Super+L" {
+            return;
+        }
+        self.change(|c| c.shortcuts.set(action, chosen), false, cx);
+    }
+
+    fn keyboard(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let c = &self.config.shortcuts;
+        let sup = shortcuts::SUPER;
+        let mut rows = vec![row(
+            p,
+            format!("Shortcuts with Super ({sup})"),
+            Some(format!("{sup} copies, closes, quits and switches windows").into()),
+            self.segmented(
+                p,
+                "shortcuts-profile",
+                vec![("On", Profile::Super), ("Off", Profile::Off)],
+                c.profile,
+                |c, v| c.shortcuts.profile = v,
+                false,
+                cx,
+            ),
+        )];
+        if c.profile != Profile::Off {
+            rows.push(row(
+                p,
+                "Send the others to the app",
+                Some(format!("{sup}S saves and {sup}T opens a tab, as with Ctrl").into()),
+                self.switch(
+                    p,
+                    "shortcuts-rest",
+                    c.rest_to_app,
+                    |c, v| c.shortcuts.rest_to_app = v,
+                    false,
+                    cx,
+                ),
+            ));
+        }
+        let mut page = vec![group(p, rows)];
+        if !platform::shortcuts_work() {
+            page.push(footnote(
+                p,
+                "They work when PawShell is the shell; next to Explorer the key is Explorer's.",
+            ));
+        }
+        if c.profile == Profile::Off {
+            return page;
+        }
+        for part in shortcuts::Group::ALL {
+            page.push(
+                div()
+                    .px(px(12.))
+                    .mb(px(-8.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(part.title())
+                    .into_any_element(),
+            );
+            let entries = shortcuts::ENTRIES.iter().filter(|e| e.group == part);
+            let rows = entries.map(|e| row(p, e.label, None, self.shortcut(p, e.action, cx)));
+            page.push(group(p, rows.collect()));
+        }
+        if !c.keys.is_empty() {
+            page.push(
+                div()
+                    .flex()
+                    .child(
+                        button(p, "shortcuts-defaults", "Restore Defaults").on_click(cx.listener(
+                            |view, _: &ClickEvent, _, cx| {
+                                view.record(None, cx);
+                                view.change(|c| c.shortcuts.keys.clear(), false, cx);
+                            },
+                        )),
+                    )
+                    .into_any_element(),
+            );
+        }
+        page.push(footnote(
+            p,
+            if cfg!(windows) {
+                "Click a shortcut and press another; Backspace takes it off, Esc leaves it. \
+                 Windows' own shortcuts (Win with the arrows, Space, L…) work beside these."
+            } else {
+                "Click a shortcut and press another; Backspace takes it off, Esc leaves it. \
+                 The window manager's own shortcuts come first."
+            },
+        ));
+        page
+    }
+
+    /// An action's combination: a click waits for another.
+    fn shortcut(&self, p: &Palette, action: Action, cx: &mut Context<Self>) -> AnyElement {
+        let c = &self.config.shortcuts;
+        let id = action.entry().id;
+        let recording = self.recording == Some(action);
+        let chord = c.chord(action);
+        let text = match chord {
+            _ if recording => "Press the keys…".into(),
+            Some(chord) => chord.symbols(),
+            None => "None".into(),
+        };
+        let mut control = div().flex().items_center().gap(px(6.));
+        if c.is_changed(action) && !recording {
+            control = control.child(button(p, (id, 1usize), "Reset").on_click(cx.listener(
+                move |view, _: &ClickEvent, _, cx| {
+                    view.record(None, cx);
+                    view.change(|c| c.shortcuts.reset(action), false, cx);
+                },
+            )));
+        }
+        control
+            .child(
+                div()
+                    .id((id, 0usize))
+                    .min_w(px(64.))
+                    .h(px(24.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .bg(if recording { p.accent } else { p.well })
+                    .text_size(px(13.))
+                    .when(recording, |d| d.text_color(gpui::white()))
+                    .when(!recording && chord.is_none(), |d| d.text_color(p.dim))
+                    .cursor_pointer()
+                    .when(!recording, |d| d.hover(|s| s.bg(p.chosen)))
+                    .child(text)
+                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                        let next = (view.recording != Some(action)).then_some(action);
+                        view.record(None, cx);
+                        view.record(next, cx);
+                    })),
+            )
+            .into_any_element()
     }
 }
 
@@ -687,6 +905,7 @@ impl SettingsView {
                 .child(div().text_size(px(13.)).child(section.title()))
                 .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
                     view.section = section;
+                    view.record(None, cx);
                     cx.notify();
                 }))
         });
@@ -1064,6 +1283,7 @@ impl SettingsView {
                 }
                 page
             }
+            Section::Keyboard => self.keyboard(p, cx),
             Section::Session => {
                 let secs = c.session.timeout_secs;
                 vec![
@@ -1256,6 +1476,11 @@ impl SettingsView {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(crate::theme::appearance(window));
+        let scroll = self.scrollbar.read(cx).handle().clone();
+        if self.drawn != self.section {
+            self.drawn = self.section;
+            scroll.set_offset(point(px(0.), px(0.)));
+        }
         let sidebar = self.sidebar(&p, window, cx);
         let page = self.page(&p, cx);
         let notice = if let Some(err) = &self.broken {
@@ -1339,9 +1564,10 @@ impl Render for SettingsView {
             .child(
                 div()
                     .id("page")
+                    .track_scroll(&scroll)
                     .flex_1()
                     .overflow_y_scroll()
-                    .px(px(16.))
+                    .px(px(PAD))
                     .pb(px(16.))
                     .flex()
                     .flex_col()
@@ -1367,5 +1593,6 @@ impl Render for SettingsView {
                     .child(div().w(px(1.)).h_full().bg(p.separator))
                     .child(content),
             )
+            .child(self.scrollbar.clone())
     }
 }

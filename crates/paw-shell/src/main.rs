@@ -18,7 +18,9 @@ mod notify;
 mod pictures;
 mod platform;
 mod screens;
+mod scrollbar;
 mod settings;
+mod shortcuts;
 mod sound;
 mod state;
 mod theme;
@@ -412,8 +414,11 @@ fn open_surfaces(state: gpui::Entity<ShellState>, cx: &mut App) -> anyhow::Resul
     let companion = platform::companion_mode();
     if companion {
         log::info!("another shell is running: companion mode");
-    } else {
-        watch_launcher_key(cx);
+    }
+    // Next to Explorer the Windows key belongs to Start (but for trying the
+    // shortcuts out in development).
+    if !companion || std::env::var_os("PAWSHELL_DEMO_SHORTCUTS").is_some() {
+        shortcuts::start(state.clone(), cx);
     }
     let immersive = state.read(cx).config.windows.immersive_shell;
 
@@ -543,31 +548,6 @@ fn follow_monitors(state: gpui::Entity<ShellState>, cx: &mut App) {
             cx.background_executor()
                 .timer(std::time::Duration::from_secs(1))
                 .await;
-        }
-    })
-    .detach();
-}
-
-thread_local! {
-    static LAUNCHER_KEY: std::cell::RefCell<Option<platform::KeyWatch>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// The Windows key opens the Apps window (in shell mode only: next to
-/// Explorer it belongs to Start).
-fn watch_launcher_key(cx: &mut App) {
-    let (tx, rx) = async_channel::bounded::<()>(4);
-    let watch = platform::watch_launcher_key(move || {
-        let _ = tx.try_send(());
-    });
-    if watch.is_none() {
-        log::warn!("cannot watch the launcher key");
-        return;
-    }
-    LAUNCHER_KEY.with(|k| *k.borrow_mut() = watch);
-    cx.spawn(async move |cx| {
-        while rx.recv().await.is_ok() {
-            cx.update(apps::toggle);
         }
     })
     .detach();

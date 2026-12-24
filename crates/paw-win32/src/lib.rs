@@ -16,6 +16,7 @@ mod desktop_views;
 pub mod desktops;
 pub mod detached_menu;
 pub mod dnd;
+mod eject_key;
 pub mod glass;
 mod icon;
 pub mod immersive;

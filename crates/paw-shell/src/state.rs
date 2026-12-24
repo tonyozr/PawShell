@@ -148,6 +148,8 @@ pub struct ShellState {
     buttons: HashMap<WindowId, Vec<paw_core::WindowButton>>,
     /// Most recently focused window of each app.
     last_focused: HashMap<AppId, WindowId>,
+    /// Windows as they were last used, the latest first.
+    recent: Vec<WindowId>,
     icons: HashMap<AppId, IconSlot>,
     /// Global menu of the active window.
     pub menu_titles: Vec<SharedString>,
@@ -214,6 +216,7 @@ impl ShellState {
             order: Vec::new(),
             active: None,
             last_focused: HashMap::new(),
+            recent: Vec::new(),
             icons: HashMap::new(),
             menu_titles: Vec::new(),
             bars: HashMap::new(),
@@ -256,6 +259,7 @@ impl ShellState {
                 }
                 self.marks.remove(&id);
                 self.buttons.remove(&id);
+                self.recent.retain(|w| *w != id);
                 if let Some(info) = self.windows.remove(&id) {
                     self.order.retain(|w| *w != id);
                     if self.last_focused.get(&info.app) == Some(&id) {
@@ -271,6 +275,8 @@ impl ShellState {
                 match window {
                     Some(id) => {
                         self.active = Some(id);
+                        self.recent.retain(|w| *w != id);
+                        self.recent.insert(0, id);
                         if let Some(marks) = self.marks.get_mut(&id) {
                             marks.attention = false;
                             marks.called = None;
@@ -998,6 +1004,31 @@ impl ShellState {
 
     pub fn active_window(&self) -> Option<&WindowInfo> {
         self.active.and_then(|id| self.windows.get(&id))
+    }
+
+    /// The window used before the active one; `back`: the one used longest
+    /// ago. Of this desktop.
+    pub fn recent_window(&self, back: bool) -> Option<WindowId> {
+        let mut others = self.recent.iter().copied().filter(|id| {
+            Some(*id) != self.active && self.windows.get(id).is_some_and(|w| !w.elsewhere)
+        });
+        if back {
+            others.next_back()
+        } else {
+            others.next()
+        }
+    }
+
+    /// Every window of the app this one belongs to.
+    pub fn windows_with(&self, window: WindowId) -> Vec<WindowId> {
+        let Some(info) = self.windows.get(&window) else {
+            return Vec::new();
+        };
+        let pin = self.pin_of(info);
+        let same = |w: &WindowInfo| w.app == info.app || (pin.is_some() && self.pin_of(w) == pin);
+        (self.order.iter().copied())
+            .filter(|id| self.windows.get(id).is_some_and(same))
+            .collect()
     }
 
     /// Name of a window's application, as shown in bold in the menu bar.

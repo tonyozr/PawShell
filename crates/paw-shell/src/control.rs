@@ -86,6 +86,19 @@ pub enum Begin {
     ChooseIcon,
 }
 
+/// Closes it; false when it is not open.
+pub fn close(cx: &mut App) -> bool {
+    OPEN.with(|o| o.borrow_mut().take())
+        .is_some_and(|(_, handle)| {
+            handle
+                .update(cx, |view, window, cx| {
+                    view.finish_name(true, cx);
+                    window.remove_window();
+                })
+                .is_ok()
+        })
+}
+
 /// Opens Control Center, or a group's panel, under `anchor` (its icon,
 /// screen coordinates), or closes it.
 pub fn toggle(

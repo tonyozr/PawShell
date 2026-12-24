@@ -16,6 +16,8 @@ pub struct Config {
     pub x11: X11Config,
     pub session: SessionConfig,
     pub windows: WindowsConfig,
+    /// Keyboard shortcuts with Super (see `shortcuts`).
+    pub shortcuts: crate::shortcuts::ShortcutsConfig,
     /// The widgets kept (see `widgets`): none yet: never any (the first
     /// run puts some there).
     #[serde(rename = "widget", skip_serializing_if = "Option::is_none")]

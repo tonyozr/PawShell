@@ -278,6 +278,20 @@ wallpaper_fit = "fill"
 # follow the sun. It is only calculated with, here on this computer.
 # location = { latitude = 59.44, longitude = 24.75 }
 
+[shortcuts]
+# Super (the Windows key) as the main key: Super+C copies, Super+Q quits.
+# "off" for none. Settings > Keyboard lists them all.
+profile = "super"
+# Super with other letters and digits goes to the app as Ctrl.
+rest_to_app = true
+# Programs that get every key as it is.
+except = ["vmware", "mstsc"]
+
+# What differs from the profile; empty for none.
+[shortcuts.keys]
+# minimize-all = "Super+Shift+M"
+# hide = ""
+
 [windows]
 # Host Windows' immersive shell, which Microsoft Store (UWP) apps need to
 # start while PawShell is the shell (not when Explorer is).

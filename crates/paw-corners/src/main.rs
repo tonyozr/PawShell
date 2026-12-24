@@ -60,6 +60,25 @@ struct App {
     /// One on each monitor, while they are open.
     overviews: Vec<Overview>,
     album: Album,
+    /// Started for one action only: no tile, and over with it.
+    once: bool,
+}
+
+/// The first word of a message to the one running: its settings, or an
+/// action, by its place in [`Action::ALL`].
+const CONFIGURE: u32 = 1;
+const ACT: u32 = 2;
+
+/// `--do overview`: what a corner would do, asked for by the shell's
+/// keyboard shortcuts.
+fn asked() -> Option<Action> {
+    #[derive(serde::Deserialize)]
+    struct Asked {
+        action: Action,
+    }
+    let name = std::env::args().skip_while(|a| a != "--do").nth(1)?;
+    let asked = toml::from_str::<Asked>(&format!("action = {name:?}"));
+    asked.ok().map(|a| a.action)
 }
 
 fn main() {
@@ -74,14 +93,20 @@ fn main() {
 
 fn run() -> Result<()> {
     let configure = std::env::args().any(|a| a == "--configure");
+    let asked = asked();
     let x = X::open()?;
     // One at a time: it holds a selection. The one there opens its
     // settings when asked.
     let only = x.screen_atom("_PAW_CORNERS_S")?;
     let owner = x.owner(only)?;
     if owner != 0 {
-        if configure {
-            let event = ClientMessageEvent::new(32, owner, only, [1, 0, 0, 0, 0]);
+        let place = |a: Action| Action::ALL.iter().position(|b| *b == a);
+        let words = match asked.and_then(place) {
+            Some(n) => Some([ACT, n as u32, 0, 0, 0]),
+            None => configure.then_some([CONFIGURE, 0, 0, 0, 0]),
+        };
+        if let Some(words) = words {
+            let event = ClientMessageEvent::new(32, owner, only, words);
             (x.c.send_event(false, owner, EventMask::NO_EVENT, event)?).check()?;
         }
         return Ok(());
@@ -117,9 +142,13 @@ fn run() -> Result<()> {
         panel: None,
         overviews: Vec::new(),
         album: Album::new(),
+        once: asked.is_some(),
         x,
     };
     app.dock()?;
+    if let Some(action) = asked {
+        app.act_here(action)?;
+    }
     if configure {
         app.configure()?;
     }
@@ -130,7 +159,11 @@ fn run() -> Result<()> {
                 && m.window == holder
                 && m.type_ == only
             {
-                app.configure()?;
+                let [what, n, ..] = m.data.as_data32();
+                match Action::ALL.get(n as usize) {
+                    Some(&action) if what == ACT => app.act_here(action)?,
+                    _ => app.configure()?,
+                }
             } else if matches!(&event, Event::SelectionClear(e) if e.selection == only) {
                 return Ok(());
             } else {
@@ -143,6 +176,11 @@ fn run() -> Result<()> {
             checked = Instant::now();
         }
         app.x.c.flush()?;
+        if app.once && app.overviews.is_empty() && app.panel.is_none() {
+            // What was asked has arrived.
+            app.x.c.get_input_focus()?.reply()?;
+            return Ok(());
+        }
         let following = app.menu.is_some() || !app.overviews.is_empty();
         let moving = app.overviews.iter().any(Overview::moves);
         std::thread::sleep(match (moving, following) {
@@ -199,6 +237,9 @@ impl App {
     /// Into the tray, again when another one took over.
     fn dock(&mut self) -> Result<()> {
         const SIZE: i32 = 32;
+        if self.once {
+            return Ok(());
+        }
         let x = &self.x;
         let owner = x.owner(self.tray)?;
         if owner == self.tray_owner && (self.icon != 0 || owner == 0) {
@@ -523,6 +564,16 @@ impl App {
             self.act(self.settings.get(corner), self.monitors[monitor])?;
         }
         Ok(())
+    }
+
+    /// On the monitor with the pointer.
+    fn act_here(&mut self, action: Action) -> Result<()> {
+        let (at, _) = self.x.pointer()?;
+        let under = self.monitors.iter().find(|m| m.contains(at));
+        match under.or(self.monitors.first()).copied() {
+            Some(monitor) => self.act(action, monitor),
+            None => Ok(()),
+        }
     }
 
     fn act(&mut self, action: Action, monitor: Area) -> Result<()> {
