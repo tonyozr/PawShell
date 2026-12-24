@@ -14,7 +14,7 @@ use paw_core::{
     WindowId, WindowInfo,
 };
 
-use crate::pictures::{Board, Job, Picture};
+use crate::pictures::{Board, Job, Layer, Picture};
 use crate::platform::{self, PinMatch};
 
 /// Icon size requested from the platform, in physical pixels. Larger than
@@ -407,6 +407,12 @@ impl ShellState {
         self.pictures.shown(monitor)
     }
 
+    /// What to draw of a display's background now, bottom to top: more than
+    /// one while another fades in.
+    pub fn wallpaper_layers(&self, monitor: Option<&str>, now: Instant) -> &[Layer] {
+        self.pictures.layers(monitor, now)
+    }
+
     /// Tells the platform what is shown where: after a change of either.
     pub fn share_wallpapers(&self) {
         let mica = self.config.windows.mica;
@@ -432,12 +438,12 @@ impl ShellState {
             None => system,
         };
         let common = pick(platform::system_wallpaper(None));
-        // Only those of their own.
+        // Each display by itself, whether its background is the common one or
+        // not: one that gets its own, or loses it, fades to the other.
         let mut wanted: Vec<_> = self
             .monitors
             .iter()
             .map(|m| (Some(m.clone()), pick(platform::system_wallpaper(Some(m)))))
-            .filter(|(_, w)| *w != common)
             .collect();
         wanted.push((None, common));
         self.pictures.set(wanted);
@@ -468,11 +474,13 @@ impl ShellState {
             .filter_map(|source| choose(source)?.1)
             .min();
         self.wallpaper_clock.chosen(&conditions.now, until);
-        let settled = self.pictures.settle(|source| {
+        let now = Instant::now();
+        let settled = self.pictures.settle(now, |source| {
             let primary = source.primary();
             (choose(source).map_or(primary, |(p, _)| p), primary)
         });
         if !settled.dropped.is_empty() {
+            cx.refresh_windows();
             // Off the graphics card too, once every window is drawn anew.
             cx.spawn(async move |_, cx| {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -490,15 +498,34 @@ impl ShellState {
         for job in settled.jobs {
             self.read_wallpaper(job, cx);
         }
+        // Menus and panels get a blurred copy of the common picture as their
+        // glass.
+        let frost = self.pictures.layers(None, now).iter();
+        let frost = frost.map(|layer| crate::frost::Layer {
+            image: layer.picture().and_then(|p| p.frost.clone()),
+            color: layer.wallpaper.color,
+            fade: layer.fade,
+        });
+        crate::frost::set(frost.collect());
         if settled.changed {
-            self.share_wallpapers();
-            // Menus and panels get a blurred copy of the common picture as
-            // their glass.
-            let (wallpaper, picture) = self.wallpaper_for(None);
-            crate::frost::set(picture.and_then(|p| p.frost.clone()), wallpaper.color);
-            self.tone_menubar(cx);
             cx.notify();
             cx.refresh_windows();
+            // What cannot fade along changes half-way: the menu bar's text,
+            // the windows' Mica.
+            let half = settled.fade / 2;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(half).await;
+                let _ = this.update(cx, |state, cx| {
+                    state.share_wallpapers();
+                    state.tone_menubar(cx);
+                    cx.notify();
+                });
+                // Over, with some to spare: lets go of what was below.
+                let rest = half + Duration::from_millis(100);
+                cx.background_executor().timer(rest).await;
+                let _ = this.update(cx, |state, cx| state.update_wallpapers(cx));
+            })
+            .detach();
         }
     }
 

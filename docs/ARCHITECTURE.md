@@ -109,6 +109,11 @@ or through `org.kde.plasmashell`. The rest is shared:
   whether the time has come, so waking from sleep, a changed clock or time
   zone need nothing of their own. One reduced copy of the picture serves
   frost, Mica and the menu bar's colour.
+- A new background fades in over the old one: 0.8 s, or 2 s for another
+  picture of the same dynamic wallpaper. A change during a fade goes on top
+  of it; the old pictures are let go when the new one covers them. The glass
+  of menus and panels fades along. Mica and the menu bar's text, which
+  cannot, change half-way.
 
 Light and dark are the look PawShell itself has (`theme::is_dark`), the
 toolkit's where the platform names none.

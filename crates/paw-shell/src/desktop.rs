@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Entity, FontWeight,
@@ -22,6 +22,7 @@ use paw_core::{AudioState, MenuItem, MenuOpen, TrayClick, WindowId};
 
 use crate::control::Begin;
 use crate::menu::{self, MenuHandle, MenuSearch, OnSelect, Placement};
+use crate::pictures::Layer;
 use crate::platform;
 use crate::state::{GroupIcon, ShellState};
 use crate::theme::{MenuBarColors, ui_font};
@@ -1784,11 +1785,18 @@ impl Render for DesktopView {
         };
         bar = bar.child(clock);
 
+        let now = Instant::now();
+        let wallpapers = state.wallpaper_layers(self.monitor.as_deref(), now);
+        if wallpapers.len() > 1 {
+            // Another background is fading in.
+            window.request_animation_frame();
+        }
+
         div()
             .size_full()
             .relative()
             .font_family(ui_font())
-            .bg(rgb(state.wallpaper_for(self.monitor.as_deref()).0.color))
+            .bg(rgb(wallpapers[0].wallpaper.color))
             .on_drop(cx.listener(|_, paths: &gpui::ExternalPaths, _, cx| {
                 crate::desktop_files::receive(paths, None, cx);
             }))
@@ -1870,10 +1878,7 @@ impl Render for DesktopView {
                     cx,
                 );
             }))
-            .when_some(
-                wallpaper_layer(state, self.monitor.as_deref(), window, cx),
-                |d, layer| d.child(layer),
-            )
+            .children(wallpaper_layers(wallpapers, now, window, cx))
             // X clients' desktop windows, over the picture and under the
             // menu bar (`xdesktop`).
             .when_some(x_desktop, |d, layer| d.child(layer))
@@ -1925,20 +1930,47 @@ impl Render for DraggedStatus {
     }
 }
 
-/// The wallpaper's picture placed on this display as its fit says; the
-/// colour behind it is the desktop's background.
-fn wallpaper_layer(
-    state: &ShellState,
-    monitor: Option<&str>,
-    window: &Window,
-    cx: &App,
-) -> Option<AnyElement> {
-    let (wallpaper, image) = state.wallpaper_for(monitor);
+/// The backgrounds to draw, each as far as it has faded in over the one
+/// before. The lowest one's colour is the desktop's own.
+fn wallpaper_layers(layers: &[Layer], now: Instant, window: &Window, cx: &App) -> Vec<AnyElement> {
+    let mut drawn = Vec::new();
+    for (i, layer) in layers.iter().enumerate() {
+        let picture = wallpaper_picture(layer, window, cx);
+        if i == 0 {
+            drawn.extend(picture);
+            continue;
+        }
+        // The colour only if any of it is to be seen: it would darken a
+        // picture half there.
+        let covered = layer.picture().is_some_and(|p| p.opaque)
+            && matches!(
+                layer.wallpaper.fit,
+                WallpaperFit::Fill
+                    | WallpaperFit::Stretch
+                    | WallpaperFit::Span
+                    | WallpaperFit::Tile
+            );
+        let fading = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .opacity(layer.fade.opacity(now))
+            .when(!covered, |d| d.bg(rgb(layer.wallpaper.color)))
+            .children(picture);
+        drawn.push(fading.into_any_element());
+    }
+    drawn
+}
+
+/// A wallpaper's picture placed on this display as its fit says.
+fn wallpaper_picture(layer: &Layer, window: &Window, cx: &App) -> Option<AnyElement> {
+    let wallpaper = &layer.wallpaper;
     let crate::pictures::Picture {
         image,
         size: (width, height),
         ..
-    } = image?;
+    } = layer.picture()?;
     let (width, height) = (*width, *height);
     let scale = window.scale_factor();
     // The picture's own size, in this display's logical pixels.
