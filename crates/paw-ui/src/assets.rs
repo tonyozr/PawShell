@@ -56,6 +56,7 @@ const STATUS: &[(&str, &[u8])] = status_icons!(
     "previous",
     "ethernet",
     "menubar",
+    "tray",
     "dock",
     "picture",
     "person",

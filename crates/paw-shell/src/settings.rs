@@ -10,6 +10,7 @@
 //! minimised and closed the system's way; one at a time.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, ElementId, Entity, FocusHandle,
@@ -20,10 +21,13 @@ use gpui::{
     size, svg,
 };
 use paw_core::config::{Config, HomeDesktop, SessionKind, Toggle, XServer};
+use paw_core::tiles::{self, Place, Zone};
 use paw_core::{WallpaperFit, WallpaperMode};
 
+use crate::control::{DND_KEY, FILES_KEY};
+use crate::desktop::{KEYBOARD_KEY, VOLUME_KEY};
 use crate::platform;
-use crate::state::ShellState;
+use crate::state::{GroupIcon, ShellState};
 use crate::theme::ui_font;
 
 const WIDTH: f32 = 700.;
@@ -133,6 +137,7 @@ fn open(section: Section, state: Entity<ShellState>, cx: &mut App) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
     MenuBar,
+    Tray,
     Dock,
     Desktop,
     Session,
@@ -146,7 +151,12 @@ impl Section {
     /// server next to Windows) are Windows'. On Linux and the BSDs X11 is
     /// what the shell runs on: its section has only PawShell's own server.
     fn all() -> Vec<Section> {
-        let mut all = vec![Section::MenuBar, Section::Dock, Section::Desktop];
+        let mut all = vec![
+            Section::MenuBar,
+            Section::Tray,
+            Section::Dock,
+            Section::Desktop,
+        ];
         if cfg!(windows) {
             all.extend([Section::Session, Section::Windows]);
         }
@@ -164,6 +174,7 @@ impl Section {
     fn title(self) -> &'static str {
         match self {
             Section::MenuBar => "Menu Bar",
+            Section::Tray => "Tray",
             Section::Dock => "Dock",
             Section::Desktop => "Desktop",
             Section::Session => "Sign-in",
@@ -175,6 +186,7 @@ impl Section {
     fn icon(self) -> &'static str {
         match self {
             Section::MenuBar => "menubar",
+            Section::Tray => "tray",
             Section::Dock => "dock",
             Section::Desktop => "picture",
             Section::Session => "person",
@@ -187,6 +199,7 @@ impl Section {
     fn color(self) -> Hsla {
         match self {
             Section::MenuBar => hsla(211. / 360., 0.95, 0.53, 1.),
+            Section::Tray => hsla(330. / 360., 0.70, 0.55, 1.),
             Section::Dock => hsla(250. / 360., 0.55, 0.58, 1.),
             Section::Desktop => hsla(190. / 360., 0.80, 0.45, 1.),
             Section::Session => hsla(140. / 360., 0.55, 0.45, 1.),
@@ -519,6 +532,422 @@ fn button(p: &Palette, id: impl Into<ElementId>, label: &'static str) -> gpui::S
         .child(label)
 }
 
+/// The look of an on/off switch.
+fn switch_track(p: &Palette, id: impl Into<ElementId>, on: bool) -> gpui::Stateful<gpui::Div> {
+    const W: f32 = 34.;
+    const H: f32 = 20.;
+    const KNOB: f32 = 16.;
+    div()
+        .id(id)
+        .w(px(W))
+        .h(px(H))
+        .rounded_full()
+        .relative()
+        .cursor_pointer()
+        .bg(if on { p.accent } else { p.well })
+        .child(
+            div()
+                .absolute()
+                .top(px((H - KNOB) / 2.))
+                .left(px(if on { W - KNOB - 2. } else { 2. }))
+                .size(px(KNOB))
+                .rounded_full()
+                .bg(gpui::white())
+                .shadow_sm(),
+        )
+}
+
+/// The name of the rows below.
+fn heading(p: &Palette, text: impl Into<SharedString>) -> AnyElement {
+    div()
+        .px(px(12.))
+        .mb(px(-8.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(p.dim)
+        .child(text.into())
+        .into_any_element()
+}
+
+/// A status item in Tray, carried to another place in its list.
+#[derive(Clone)]
+struct DraggedRow {
+    list: Place,
+    tile: String,
+    name: SharedString,
+    colors: (Hsla, Hsla),
+}
+
+impl Render for DraggedRow {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(self.colors.0)
+            .text_color(self.colors.1)
+            .font_family(ui_font())
+            .text_size(px(13.))
+            .shadow_md()
+            .child(self.name.clone())
+    }
+}
+
+/// Tray: where the status items are, in their order, and what is kept from
+/// starting. All of it can be done by dragging them in the menu bar too.
+impl SettingsView {
+    /// The tiles of a list in its order, those not running too.
+    fn tray_tiles(&self, list: &Place, cx: &App) -> Vec<String> {
+        let state = self.state.read(cx);
+        let menubar = &state.config.menubar;
+        let mut keys: Vec<String> = Vec::new();
+        let live = state.tray.iter().map(|t| t.key.to_string());
+        keys.extend(live.filter(|k| menubar.place(k) == *list));
+        match list {
+            Place::MenuBar => {
+                keys.extend(menubar.groups.iter().map(|g| g.id.clone()));
+                keys.extend([VOLUME_KEY.into(), KEYBOARD_KEY.into()]);
+                keys.extend(menubar.status_order.iter().cloned());
+                keys.retain(|k| {
+                    menubar.place(k) == Place::MenuBar
+                        && (k.starts_with("tray:")
+                            || k == VOLUME_KEY
+                            || k == KEYBOARD_KEY
+                            || menubar.group(k).is_some())
+                });
+            }
+            Place::ControlCenter => {
+                keys.extend([DND_KEY.into(), KEYBOARD_KEY.into(), FILES_KEY.into()]);
+                // Sound has its own place there, above the tiles.
+                let kept = menubar.control_center.iter();
+                keys.extend(kept.filter(|k| *k != VOLUME_KEY).cloned());
+            }
+            Place::Group(id) => {
+                keys.extend(
+                    menubar
+                        .group(id)
+                        .map(|g| g.items.clone())
+                        .unwrap_or_default(),
+                );
+            }
+        }
+        let mut found: Vec<String> = Vec::new();
+        for key in keys {
+            let tile = match list {
+                Place::MenuBar => key,
+                _ => menubar.tile_of(&key).to_string(),
+            };
+            if !found.contains(&tile) {
+                found.push(tile);
+            }
+        }
+        match list {
+            Place::MenuBar => state.sort_status(&mut found, |k| k),
+            _ => state.sort_tiles(&mut found, |k| k),
+        }
+        found
+    }
+
+    /// Puts a tile where the one at `to` is.
+    fn move_tile(
+        &mut self,
+        list: &Place,
+        tiles: &[String],
+        from: usize,
+        to: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if from == to || !self.can_save(cx) {
+            return;
+        }
+        let (Some(key), Some(onto)) = (tiles.get(from), tiles.get(to)) else {
+            return;
+        };
+        let after = from < to;
+        self.state.update(cx, |state, cx| {
+            if *list == Place::MenuBar {
+                let before = tiles.get(to + usize::from(after)).map(String::as_str);
+                state.move_status(key, before, tiles);
+            } else {
+                let zone = if after { Zone::After } else { Zone::Before };
+                state.edit_items(|m| m.drop_tile(key, onto, zone, tiles), cx);
+            }
+            cx.notify();
+        });
+    }
+
+    /// Reads the file again: with a mistake in it, nothing is written.
+    fn can_save(&mut self, cx: &mut Context<Self>) -> bool {
+        self.reread(cx);
+        self.broken.is_none()
+    }
+
+    /// A status item's name, its icon and how it does.
+    fn describe_item(
+        &self,
+        p: &Palette,
+        key: &str,
+        in_center: bool,
+        cx: &App,
+    ) -> (SharedString, Option<AnyElement>, Option<SharedString>) {
+        let state = self.state.read(cx);
+        let glyph = |path: &'static str| {
+            let icon = svg().path(path).size(px(16.)).text_color(p.text);
+            Some(icon.into_any_element())
+        };
+        let own = match key {
+            VOLUME_KEY => Some(("Sound", "volume-2")),
+            KEYBOARD_KEY => Some(("Keyboard", "keyboard")),
+            DND_KEY => Some(("Do Not Disturb", "moon")),
+            FILES_KEY => Some(("Desktop Files", "desktopfiles")),
+            _ => None,
+        };
+        if let Some((name, icon)) = own {
+            return (name.into(), glyph(paw_ui::status_icon(icon)), None);
+        }
+        if let Some(group) = state.config.menubar.group(key) {
+            let icon = match state.group_icon(group) {
+                GroupIcon::Svg(path) => glyph(path),
+                GroupIcon::Image(image) => Some(img(image).size(px(16.)).into_any_element()),
+            };
+            return (group.name.clone().into(), icon, Some("Group".into()));
+        }
+        let live = state.tray.iter().find(|t| t.key.as_ref() == key);
+        let program = paw_core::tray::program_of(key);
+        let name = crate::companions::title(key, cx)
+            .or_else(|| live.map(|t| t.app.to_string()).filter(|a| !a.is_empty()))
+            .or_else(|| {
+                live.and_then(|t| t.tooltip.lines().next().map(str::to_owned))
+                    .filter(|t| !t.is_empty())
+            })
+            .or_else(|| program.map(str::to_owned))
+            .unwrap_or_else(|| key.strip_prefix("tray:").unwrap_or(key).to_string());
+        let icon = live
+            .and_then(|t| t.icon.clone())
+            .map(|i| img(i).size(px(16.)).into_any_element());
+        use crate::companions::Status;
+        let status = crate::companions::companions(cx)
+            .filter(|_| in_center)
+            .map(|c| c.read(cx).status(key, cx));
+        let mut note = match status {
+            Some(Status::Starting) => "Starting…",
+            Some(Status::Waiting) => "Not running; started again soon",
+            Some(Status::Failed) => "Stopped: it kept ending",
+            _ if live.is_some() => "Running",
+            _ => "Not running",
+        }
+        .to_string();
+        if cfg!(windows) && program.is_some_and(|p| state.program_blocked(p)) {
+            note.push_str("; not opened at login");
+        }
+        (name.into(), icon, Some(note.into()))
+    }
+
+    /// What can be done to a status item: in Control Center, whether it
+    /// starts with the shell; elsewhere, whether it may at login.
+    fn item_control(
+        &self,
+        p: &Palette,
+        key: &str,
+        in_center: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if in_center {
+            let companions = crate::companions::companions(cx)?;
+            let on = companions.read(cx).autostarts(key)?;
+            let id = SharedString::from(format!("autostart-{key}"));
+            let key = key.to_string();
+            let switch = switch_track(p, id, on).on_click(cx.listener(
+                move |view, _: &ClickEvent, _, cx| {
+                    if view.can_save(cx) {
+                        companions.update(cx, |c, cx| c.set_autostart(&key, !on, cx));
+                    }
+                },
+            ));
+            return Some(switch.into_any_element());
+        }
+        // Only on Windows does the shell start programs at login.
+        let program = paw_core::tray::program_of(key)
+            .filter(|_| cfg!(windows))?
+            .to_string();
+        let blocked = self.state.read(cx).program_blocked(&program);
+        let id = SharedString::from(format!("block-{key}"));
+        let label = if blocked { "Allow" } else { "Block" };
+        let control =
+            button(p, id, label).on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                view.block_program(&program, !blocked, cx)
+            }));
+        Some(control.into_any_element())
+    }
+
+    fn block_program(&mut self, program: &str, block: bool, cx: &mut Context<Self>) {
+        if !self.can_save(cx) {
+            return;
+        }
+        self.state.update(cx, |state, cx| {
+            if block {
+                state.block_tray_app(program, cx);
+            } else {
+                state.set_login_blocked(program, false, cx);
+            }
+        });
+    }
+
+    /// The items of one place, a row each; those of a stack move together.
+    fn tray_list(&self, p: &Palette, list: Place, cx: &mut Context<Self>) -> AnyElement {
+        let in_center = list == Place::ControlCenter;
+        let tiles = Rc::new(self.tray_tiles(&list, cx));
+        let mut rows = Vec::new();
+        for (at, tile) in tiles.iter().enumerate() {
+            let items = self.state.read(cx).config.menubar.on_tile(tile);
+            let stacked = items.len() > 1;
+            for key in items {
+                let (name, icon, mut note) = self.describe_item(p, &key, in_center, cx);
+                if stacked {
+                    let running = note.map(|n| format!("{n}; ")).unwrap_or_default();
+                    note = Some(format!("{running}shares a tile").into());
+                }
+                let control = self.item_control(p, &key, in_center, cx);
+                let arrow =
+                    |sign: &'static str, to: Option<usize>| {
+                        let (list, tiles) = (list.clone(), tiles.clone());
+                        div()
+                            .id(SharedString::from(format!("{sign}{key}")))
+                            .size(px(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .text_size(px(12.))
+                            .text_color(p.dim)
+                            .child(sign)
+                            .map(|d| match to {
+                                Some(to) => d.cursor_pointer().hover(|s| s.bg(p.chosen)).on_click(
+                                    cx.listener(move |view, _: &ClickEvent, _, cx| {
+                                        view.move_tile(&list, &tiles, at, to, cx)
+                                    }),
+                                ),
+                                None => d.opacity(0.3),
+                            })
+                    };
+                let up = arrow("↑", at.checked_sub(1));
+                let down = arrow("↓", Some(at + 1).filter(|to| *to < tiles.len()));
+                let dragged = DraggedRow {
+                    list: list.clone(),
+                    tile: tile.clone(),
+                    name: name.clone(),
+                    colors: (p.sidebar, p.text),
+                };
+                let accent = p.accent;
+                let (over_list, over_tile) = (list.clone(), tile.clone());
+                let (drop_list, drop_tiles) = (list.clone(), tiles.clone());
+                rows.push(
+                    div()
+                        .id(SharedString::from(format!("item-{key}")))
+                        .min_h(px(ROW))
+                        .px(px(12.))
+                        .py(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(div().size(px(16.)).flex_none().children(icon))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().text_size(px(13.)).truncate().child(name))
+                                .children(note.map(|n| {
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(p.dim)
+                                        .truncate()
+                                        .child(n)
+                                })),
+                        )
+                        .children(control.map(|c| div().flex_none().child(c)))
+                        .child(div().flex_none().flex().child(up).child(down))
+                        .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                        .drag_over::<DraggedRow>(move |style, dragged, _, _| {
+                            if dragged.list == over_list && dragged.tile != over_tile {
+                                style.bg(accent.opacity(0.25))
+                            } else {
+                                style
+                            }
+                        })
+                        .on_drop(cx.listener(move |view, dragged: &DraggedRow, _, cx| {
+                            if dragged.list != drop_list {
+                                return;
+                            }
+                            if let Some(from) = drop_tiles.iter().position(|t| *t == dragged.tile) {
+                                view.move_tile(&drop_list, &drop_tiles, from, at, cx);
+                            }
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+        group(p, rows)
+    }
+
+    fn tray_page(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let (groups, blocked): (Vec<tiles::Group>, Vec<String>) = {
+            let config = &self.state.read(cx).config;
+            (
+                config.menubar.groups.clone(),
+                config.session.startup_blocked.clone(),
+            )
+        };
+        let mut page = vec![
+            heading(p, "Menu Bar"),
+            self.tray_list(p, Place::MenuBar, cx),
+            footnote(
+                p,
+                if cfg!(windows) {
+                    "From left to right. Drag a row, or use its arrows, to move it. Block quits \
+                     the app and keeps it from opening at login, as dragging its icon to the \
+                     Trash does, or out of the menu bar with the Windows key held."
+                } else {
+                    "From left to right. Drag a row, or use its arrows, to move it."
+                },
+            ),
+        ];
+        for group in groups {
+            page.push(heading(p, format!("Group “{}”", group.name)));
+            page.push(self.tray_list(p, Place::Group(group.id), cx));
+        }
+        page.push(heading(p, "Control Center"));
+        page.push(self.tray_list(p, Place::ControlCenter, cx));
+        page.push(footnote(
+            p,
+            "Apps switched on here are started with PawShell and kept running.",
+        ));
+        if cfg!(windows) {
+            page.push(heading(p, "Not Opened at Login"));
+            let mut rows: Vec<AnyElement> = Vec::new();
+            for program in blocked {
+                let id = SharedString::from(format!("allow-{program}"));
+                let name = program.clone();
+                let allow = button(p, id, "Allow").on_click(cx.listener(
+                    move |view, _: &ClickEvent, _, cx| view.block_program(&program, false, cx),
+                ));
+                rows.push(row(p, name, None, allow.into_any_element()));
+            }
+            if rows.is_empty() {
+                rows.push(row(
+                    p,
+                    "No apps are blocked",
+                    None,
+                    div().into_any_element(),
+                ));
+            }
+            page.push(group(p, rows));
+        }
+        page
+    }
+}
+
 impl SettingsView {
     /// An on/off switch.
     fn switch(
@@ -530,27 +959,7 @@ impl SettingsView {
         restart: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        const W: f32 = 34.;
-        const H: f32 = 20.;
-        const KNOB: f32 = 16.;
-        div()
-            .id(id)
-            .w(px(W))
-            .h(px(H))
-            .rounded_full()
-            .relative()
-            .cursor_pointer()
-            .bg(if on { p.accent } else { p.well })
-            .child(
-                div()
-                    .absolute()
-                    .top(px((H - KNOB) / 2.))
-                    .left(px(if on { W - KNOB - 2. } else { 2. }))
-                    .size(px(KNOB))
-                    .rounded_full()
-                    .bg(gpui::white())
-                    .shadow_sm(),
-            )
+        switch_track(p, id, on)
             .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
                 view.change(|c| set(c, !on), restart, cx);
             }))
@@ -812,6 +1221,7 @@ impl SettingsView {
                     ),
                 ]
             }
+            Section::Tray => self.tray_page(p, cx),
             Section::Dock => {
                 let mut page = vec![
                     group(

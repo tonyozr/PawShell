@@ -1287,16 +1287,32 @@ impl ShellState {
 
     /// Whether a program is kept from starting at sign-in by the shell.
     pub fn login_blocked(&self, exe: &std::path::Path) -> bool {
-        let name = platform::program_name(exe);
+        self.program_blocked(&platform::program_name(exe))
+    }
+
+    /// The same, by its file name.
+    pub fn program_blocked(&self, name: &str) -> bool {
         self.config
             .session
             .startup_blocked
             .iter()
-            .any(|b| b.eq_ignore_ascii_case(&name))
+            .any(|b| b.eq_ignore_ascii_case(name))
+    }
+
+    /// Keeps a program of the tray from starting at sign-in, and quits it.
+    pub fn block_tray_app(&mut self, program: &str, cx: &mut Context<Self>) {
+        self.set_login_blocked(program, true, cx);
+        // One app, one quit (it may have several icons).
+        let icon = self.tray.iter().find(|t| {
+            paw_core::tray::program_of(&t.key).is_some_and(|p| p.eq_ignore_ascii_case(program))
+        });
+        if let Some(icon) = icon {
+            platform::quit_tray_app(icon.id);
+        }
     }
 
     /// Keeps a program (by its file name) from starting at sign-in, or
-    /// lets it again. Kept from it, a program in the tray quits now.
+    /// lets it again.
     pub fn set_login_blocked(&mut self, name: &str, blocked: bool, cx: &mut Context<Self>) {
         let name = name.to_lowercase();
         let update = |list: &mut Vec<String>| {
@@ -1319,20 +1335,6 @@ impl ShellState {
                 "may start"
             }
         );
-        if blocked {
-            let prefix = format!("{name}#");
-            let mut quit: Vec<u64> = self
-                .tray
-                .iter()
-                .filter(|t| t.key.to_lowercase().starts_with(&prefix))
-                .map(|t| t.id)
-                .collect();
-            // One app, one quit (it may have several icons).
-            quit.truncate(1);
-            for id in quit {
-                platform::quit_tray_app(id);
-            }
-        }
         cx.notify();
     }
 

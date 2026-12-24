@@ -115,7 +115,8 @@ fn start(input: Arc<Input>) -> anyhow::Result<()> {
             mask: vec![
                 xinput::XIEventMask::RAW_KEY_PRESS
                     | xinput::XIEventMask::RAW_KEY_RELEASE
-                    | xinput::XIEventMask::RAW_BUTTON_PRESS,
+                    | xinput::XIEventMask::RAW_BUTTON_PRESS
+                    | xinput::XIEventMask::RAW_BUTTON_RELEASE,
             ],
         }],
     )?;
@@ -172,6 +173,8 @@ fn start(input: Arc<Input>) -> anyhow::Result<()> {
                             }
                         }
                     }
+                    // Super pressed while something was dragged.
+                    Event::XinputRawButtonRelease(_) => super_alone = false,
                     Event::XinputRawButtonPress(_) => {
                         super_alone = false;
                         let callbacks = input.callbacks.lock().unwrap();

@@ -36,8 +36,20 @@ While it is not up, Control Center shows a placeholder tile: *Starting…*,
 *Not running*, or *Failed to start*.
 
 OS login items (Startup folder / `Run` on Windows) still work: the shell
-only starts what did not come up. Dropping a tray icon on the dock Trash
-still blocks that executable from session startup.
+only starts what did not come up. Dropping a tray icon on the dock Trash,
+or anywhere out of the menu bar with Super held, quits its program and
+blocks that executable from session startup (`session.startup_blocked`).
+Icons of X clients and StatusNotifierItems name no executable: they cannot
+be blocked.
+
+## In Settings
+
+**Tray** in PawShell Settings lists the status items by where they are (the
+menu bar, each group, Control Center), in their order, those not running
+too. Rows are reordered by dragging or with their arrows; icons sharing a
+tile move together. In Control Center a switch sets `autostart`; elsewhere
+(Windows) **Block** does what the Trash does. The last list is
+`session.startup_blocked`, with **Allow** for each.
 
 ## Shipped with PawShell
 

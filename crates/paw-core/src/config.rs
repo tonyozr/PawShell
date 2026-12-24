@@ -66,7 +66,11 @@ pub struct SessionConfig {
     /// Programs never started at sign-in, whatever the system says (file
     /// names, as `steam.exe`). What does start is set the system's way
     /// (on Windows the Startup folder, `Run` keys, Task Manager's switch).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::tray::read_blocked"
+    )]
     pub startup_blocked: Vec<String>,
     /// Start the programs launched at sign-in with a lowered priority, so
     /// they do not slow down what the user opens first; they get the normal

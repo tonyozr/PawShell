@@ -117,6 +117,26 @@ impl Companions {
             .any(|t| t.key.as_ref() == key)
     }
 
+    /// Whether it is started with the shell; `None` when it is not known.
+    pub fn autostarts(&self, key: &str) -> Option<bool> {
+        self.file.get(key).map(|t| t.autostarts())
+    }
+
+    /// Has it started with the shell, or not. One that runs stays.
+    pub fn set_autostart(&mut self, key: &str, on: bool, cx: &mut Context<Self>) {
+        self.reload();
+        let Some(companion) = self.file.get_mut(key) else {
+            return;
+        };
+        companion.autostart = Some(on);
+        self.save();
+        // Turned on again: tried anew, also after it was given up.
+        if self.runs.get(key).is_some_and(|r| r.child.is_none()) {
+            self.runs.remove(key);
+        }
+        self.state.update(cx, |_, cx| cx.notify());
+    }
+
     pub fn status(&self, key: &str, cx: &App) -> Status {
         if self.is_up(key, cx) {
             return Status::Up;

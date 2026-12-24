@@ -1240,6 +1240,28 @@ fn track_bounds(store: &Rc<RefCell<Vec<Bounds<Pixels>>>>, slot: usize) -> impl I
 }
 
 impl DesktopView {
+    /// The program to be kept from sign-in if the status item `key` is let
+    /// go at `at` (in this window): over the dock's Trash, or with Super
+    /// held anywhere out of the menu bar.
+    fn trashes(
+        &self,
+        key: &str,
+        at: gpui::Point<gpui::Pixels>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<String> {
+        let pulled = window.modifiers().platform;
+        if pulled {
+            // Let go later, the key is not a tap that opens Apps.
+            platform::launcher_key_used();
+        }
+        let height = self.state.read(cx).config.menubar.height;
+        let out = !(0. ..=height).contains(&f32::from(at.y));
+        let trashed = crate::dock::over_trash(window.bounds().origin + at) || (pulled && out);
+        let program = paw_core::tray::program_of(key).filter(|_| trashed)?;
+        Some(program.to_string())
+    }
+
     /// Lights the dock's Trash, or not.
     fn light_trash(&mut self, lit: bool, cx: &mut Context<Self>) {
         if self.state.read(cx).trash_lit != lit {
@@ -1815,9 +1837,11 @@ impl Render for DesktopView {
                     view.show_main_menu(event.position, window, cx);
                 }),
             )
-            // A tray icon dropped on the dock's Trash: its app no longer
-            // starts at sign-in, and quits now.
-            // While one is carried: the Trash lights up under it.
+            // A tray icon dropped on the dock's Trash, or anywhere out of
+            // the menu bar with Super held: its app no longer starts at
+            // sign-in, and quits now.
+            // While one is carried: the Trash lights up when letting go
+            // would do that.
             .on_drag_move::<DraggedStatus>(cx.listener(
                 |view, event: &gpui::DragMoveEvent<DraggedStatus>, window, cx| {
                     let key = event.drag(cx).key.clone();
@@ -1826,9 +1850,9 @@ impl Render for DesktopView {
                         view.dragging_item = item;
                         cx.notify();
                     }
-                    let tray = key.contains('#');
-                    let at = window.bounds().origin + event.event.position;
-                    let lit = tray && crate::dock::over_trash(at);
+                    let lit = view
+                        .trashes(&key, event.event.position, window, cx)
+                        .is_some();
                     view.light_trash(lit, cx);
                 },
             ))
@@ -1841,17 +1865,10 @@ impl Render for DesktopView {
             )
             .on_drop(cx.listener(|view, dragged: &DraggedStatus, window, cx| {
                 view.light_trash(false, cx);
-                let at = window.bounds().origin + window.mouse_position();
-                if !crate::dock::over_trash(at) {
-                    return;
-                }
-                let Some((program, _)) = dragged.key.split_once('#') else {
+                let at = window.mouse_position();
+                let Some(program) = view.trashes(&dragged.key, at, window, cx) else {
                     return;
                 };
-                if program == "unknown" || program.is_empty() {
-                    return;
-                }
-                let program = program.to_string();
                 let app = view
                     .state
                     .read(cx)
@@ -1862,15 +1879,14 @@ impl Render for DesktopView {
                     .filter(|a| !a.is_empty())
                     .unwrap_or_else(|| program.clone());
                 view.state
-                    .update(cx, |state, cx| state.set_login_blocked(&program, true, cx));
+                    .update(cx, |state, cx| state.block_tray_app(&program, cx));
                 // Said so: the icon only disappears once the app has quit.
                 crate::notify::show(
                     paw_core::Notification {
                         app: "PawShell".into(),
                         title: format!("{app} won't open at login"),
                         body: "Moved to the Trash: it quits now. To let it start again, \
-                               use Options in its Dock menu, or session.startup_blocked \
-                               in config.toml."
+                               see Tray in PawShell Settings."
                             .into(),
                         icon: None,
                         target: paw_core::NotificationTarget::None,

@@ -28,6 +28,8 @@ thread_local! {
     static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
     /// Win is down and no other key was pressed since.
     static ALONE: Cell<bool> = const { Cell::new(false) };
+    /// Win was held for something done with the mouse (see [`used`]).
+    static USED: Cell<bool> = const { Cell::new(false) };
     /// Win is down (auto-repeat sends more key-downs while held).
     static HELD: Cell<bool> = const { Cell::new(false) };
 }
@@ -42,6 +44,14 @@ impl Drop for WinKeyWatch {
                 let _ = UnhookWindowsHookEx(hook);
             }
         }
+    }
+}
+
+/// Win, held now, goes with something done with the mouse: releasing it is
+/// not a tap. Call on the thread that watches; the hook sees no mouse.
+pub fn used() {
+    if HELD.get() {
+        USED.set(true);
     }
 }
 
@@ -62,12 +72,15 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             // Only the first key-down starts a tap; repeats change nothing.
             if !HELD.replace(true) {
                 ALONE.set(true);
+                USED.set(false);
             }
         } else if is_win {
             HELD.set(false);
             if ALONE.replace(false) {
+                let used = USED.replace(false);
                 WATCH.with(|w| {
-                    if let Ok(w) = w.try_borrow()
+                    if !used
+                        && let Ok(w) = w.try_borrow()
                         && let Some((_, on_tap)) = w.as_ref()
                     {
                         on_tap();

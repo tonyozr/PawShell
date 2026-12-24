@@ -50,8 +50,8 @@ const HEADER: f32 = 28.;
 /// The icons a group can have, unfolded below its name.
 const CHOICE: f32 = 32.;
 const CHOICES_IN_ROW: usize = 8;
-const DND_KEY: &str = "pawshell:dnd";
-const FILES_KEY: &str = "pawshell:desktopfiles";
+pub(crate) const DND_KEY: &str = "pawshell:dnd";
+pub(crate) const FILES_KEY: &str = "pawshell:desktopfiles";
 /// How often the menu of an icon is looked for, how long it may take to
 /// come, and how long after it a window may.
 const MENU_POLL: Duration = Duration::from_millis(60);

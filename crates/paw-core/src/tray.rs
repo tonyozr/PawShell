@@ -5,6 +5,41 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The program behind a status item, by its file name (`tray:steam.exe#1`
+/// → `steam.exe`): what `session.startup_blocked` lists. `None` for the
+/// shell's own items, and for icons named by something other than a file
+/// (X clients, status notifiers, a program not known).
+pub fn program_of(key: &str) -> Option<&str> {
+    let (program, _) = key.strip_prefix("tray:")?.rsplit_once('#')?;
+    is_program(program).then_some(program)
+}
+
+fn is_program(name: &str) -> bool {
+    !(name.is_empty()
+        || name == "unknown"
+        || name.starts_with("xembed:")
+        || name.starts_with("sni:"))
+}
+
+/// `session.startup_blocked` as read. Versions up to 0.2.5 wrote programs
+/// dropped on the Trash as `tray:steam.exe`, which matched nothing.
+pub(crate) fn read_blocked<'de, D: serde::Deserializer<'de>>(
+    from: D,
+) -> Result<Vec<String>, D::Error> {
+    let mut programs: Vec<String> = Vec::new();
+    for name in Vec::<String>::deserialize(from)? {
+        let name = match name.strip_prefix("tray:") {
+            Some(program) if !is_program(program) => continue,
+            Some(program) => program.to_string(),
+            None => name,
+        };
+        if !programs.iter().any(|p| p.eq_ignore_ascii_case(&name)) {
+            programs.push(name);
+        }
+    }
+    Ok(programs)
+}
+
 /// A tray app whose icon lives in Control Center or in a group.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrayCompanion {
@@ -234,6 +269,34 @@ mod tests {
         assert_eq!(programs(&[], false), ["xstage", "paw-corners"]);
         assert_eq!(programs(&["xstage"], false), ["paw-corners"]);
         assert!(programs(&["xstage", "paw-corners"], false).is_empty());
+    }
+
+    #[test]
+    fn programs_of_status_items() {
+        assert_eq!(program_of("tray:steam.exe#1"), Some("steam.exe"));
+        assert_eq!(program_of("tray:c#.exe#{3d42}"), Some("c#.exe"));
+        for key in [
+            "tray:unknown#1051",
+            "tray:#1",
+            XSTAGE.key,
+            "tray:sni:paw-theme#/StatusNotifierItem",
+            "pawshell:volume",
+            "group:1",
+        ] {
+            assert_eq!(program_of(key), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn programs_blocked_by_older_versions() {
+        let config: crate::config::Config = toml::from_str(
+            r#"
+            [session]
+            startup_blocked = ["a.exe", "tray:A.exe", "tray:b.exe", "tray:xembed:dusk"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.session.startup_blocked, ["a.exe", "b.exe"]);
     }
 
     #[test]

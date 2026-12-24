@@ -334,9 +334,12 @@ fn cards() -> Vec<Card> {
             "Menu Bar",
             "An app out of startup, through the Trash",
             "Drag an app's icon from the right of the menu bar onto the dock's \
-             Trash: the app quits and no longer starts when you sign in.",
+             Trash, or just out of the menu bar with Super (the Windows key) held: \
+             the app quits and no longer starts when you sign in. Tray in Settings \
+             lists such apps, and lets them start again.",
         )
-        .keywords("tray autostart remove startup trash quit"),
+        .keywords("tray autostart remove startup trash quit super windows key block allow")
+        .action("Tray Settings", Action::Settings("tray")),
         Card::new(
             "Menu Bar",
             "Notifications under the clock",

@@ -1141,6 +1141,14 @@ pub fn watch_launcher_key(callback: impl Fn() + Send + 'static) -> Option<KeyWat
     }
 }
 
+/// The launcher key held now is part of a gesture with the mouse: letting
+/// it go is not a tap. To be called on the UI thread. (On X11 the watch
+/// sees the mouse buttons itself.)
+pub fn launcher_key_used() {
+    #[cfg(windows)]
+    paw_win32::win_key::used();
+}
+
 /// The sound output; `None` without a device (or platform support). Blocks
 /// on system calls: call from a background task.
 pub fn audio_state() -> Option<paw_core::AudioState> {
