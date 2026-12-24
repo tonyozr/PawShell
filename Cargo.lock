@@ -3960,7 +3960,7 @@ dependencies = [
 
 [[package]]
 name = "paw-core"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3973,7 +3973,7 @@ dependencies = [
 
 [[package]]
 name = "paw-corners"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -3987,7 +3987,7 @@ dependencies = [
 
 [[package]]
 name = "paw-desktopfiles"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "dirs",
@@ -4001,7 +4001,7 @@ dependencies = [
 
 [[package]]
 name = "paw-freedesktop"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4020,7 +4020,7 @@ dependencies = [
 
 [[package]]
 name = "paw-session"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -4036,7 +4036,7 @@ dependencies = [
 
 [[package]]
 name = "paw-shell"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4065,7 +4065,7 @@ dependencies = [
 
 [[package]]
 name = "paw-theme"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -4077,7 +4077,7 @@ dependencies = [
 
 [[package]]
 name = "paw-ui"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "dirs",
  "gpui",
@@ -4088,7 +4088,7 @@ dependencies = [
 
 [[package]]
 name = "paw-wallpaper"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "base64",
@@ -4104,7 +4104,7 @@ dependencies = [
 
 [[package]]
 name = "paw-widgets"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "async-channel",
  "jiff 0.2.46",
@@ -4116,7 +4116,7 @@ dependencies = [
 
 [[package]]
 name = "paw-win32"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4132,7 +4132,7 @@ dependencies = [
 
 [[package]]
 name = "paw-x11"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4144,7 +4144,7 @@ dependencies = [
 
 [[package]]
 name = "paw-xserver"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4166,7 +4166,7 @@ dependencies = [
 
 [[package]]
 name = "paw-xstage"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "xstage",
 ]
@@ -6811,7 +6811,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "windows 0.62.2",
