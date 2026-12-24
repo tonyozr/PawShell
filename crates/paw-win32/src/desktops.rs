@@ -276,6 +276,8 @@ fn press(vk: VIRTUAL_KEY, times: usize) -> bool {
             ki: KEYBDINPUT {
                 wVk: vk,
                 dwFlags: flags,
+                // Not for the shell's shortcuts.
+                dwExtraInfo: crate::win_key::OURS,
                 ..Default::default()
             },
         },

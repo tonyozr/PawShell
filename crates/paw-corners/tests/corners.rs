@@ -615,3 +615,61 @@ fn every_monitor_has_its_overview() {
     assert!(texts[0].contains("No open windows"), "{}", texts[0]);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The shell's keyboard shortcuts ask for what corners do.
+#[test]
+fn actions_are_asked_for() {
+    let platform = Arc::new(Platform::default());
+    *platform.pointer.lock().unwrap() = (500, 300);
+    let server = paw_xserver::start(platform.clone()).expect("server");
+    let events = server.host_events();
+    let dir = config("asked");
+    let start = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_paw-corners"))
+            .args(args)
+            .env("DISPLAY", &server.env)
+            .env("XAUTHORITY", &server.xauthority)
+            .env("PAWSHELL_CONFIG", dir.join("config.toml"))
+            .spawn()
+            .unwrap()
+    };
+    let overview = |tile: bool| {
+        until("an overview", || match events.try_recv() {
+            Ok(HostEvent::Mapped(id)) => {
+                (server.toplevel(id)?.title == "Hot Corners overview").then_some(id)
+            }
+            Ok(HostEvent::Tray(_)) if !tile => panic!("a tile nobody asked for"),
+            _ => None,
+        })
+    };
+    let gone = |view| {
+        until("no overview", || {
+            server.toplevel(view).is_none().then_some(())
+        })
+    };
+
+    // None runs: one comes for this only, without a tile.
+    let mut alone = Program(start(&["--do", "overview"]));
+    let view = overview(false);
+    std::thread::sleep(Duration::from_millis(500));
+    click(&server, view, 1, 300, 320);
+    gone(view);
+    assert!(until("its end", || alone.0.try_wait().unwrap()).success());
+    assert!(start(&["--do", "next-desktop"]).wait().unwrap().success());
+    until("the next desktop", || {
+        (*platform.current.lock().unwrap() == 1).then_some(())
+    });
+
+    // One runs, its corners off: it does it, and the other leaves.
+    let _program = Program(start(&[]));
+    until("a tray icon", || match events.try_recv() {
+        Ok(HostEvent::Tray(id)) => Some(id),
+        _ => None,
+    });
+    assert!(start(&["--do", "app-windows"]).wait().unwrap().success());
+    let view = overview(true);
+    // Again: it goes.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(start(&["--do", "app-windows"]).wait().unwrap().success());
+    gone(view);
+}

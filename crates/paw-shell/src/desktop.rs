@@ -17,6 +17,7 @@ use gpui::{
     Task, Window, canvas, div, img, point, prelude::FluentBuilder, px, rgb, svg,
 };
 
+use paw_core::shortcuts::Action;
 use paw_core::tiles::{self, Place};
 use paw_core::{AudioState, MenuItem, MenuOpen, TrayClick, WindowId};
 
@@ -24,6 +25,7 @@ use crate::control::Begin;
 use crate::menu::{self, MenuHandle, MenuSearch, OnSelect, Placement};
 use crate::pictures::Layer;
 use crate::platform;
+use crate::shortcuts::hint;
 use crate::state::{GroupIcon, ShellState};
 use crate::theme::{MenuBarColors, ui_font};
 use paw_core::WallpaperFit;
@@ -580,7 +582,7 @@ fn shell_menu() -> Vec<MenuItem> {
             .alternate(MenuItem::command("Edit config.toml…", CMD_SETTINGS_FILE)),
         MenuItem::command("Reload Settings", CMD_RELOAD),
         MenuItem::separator(),
-        MenuItem::command("Lock Screen", CMD_LOCK),
+        MenuItem::command("Lock Screen", CMD_LOCK).shortcut_if(hint(Action::Lock)),
         // These end the session or the machine, or leave PawShell. A click
         // lets go; the row runs only once it has been held down. Restarting
         // the shell keeps the session, so it stays a plain command.
@@ -615,7 +617,7 @@ fn split_screen() -> Option<std::path::PathBuf> {
 
 /// Shown next to "Apps…"; the key only works in shell mode (otherwise
 /// Explorer's Start menu owns it), so it is a hint, not a promise.
-const APPS_SHORTCUT: &str = "⊞";
+const APPS_SHORTCUT: &str = "❖";
 /// The system's own key for it (Windows: Ctrl+Shift+Esc).
 const TASK_MANAGER_SHORTCUT: &str = "⌃⇧⎋";
 
@@ -992,11 +994,11 @@ impl AppMenus {
             items.push(MenuItem::separator());
         }
         items.extend([
-            MenuItem::command(format!("Hide {name}"), APP_HIDE),
-            MenuItem::command("Hide Others", APP_HIDE_OTHERS),
+            MenuItem::command(format!("Hide {name}"), APP_HIDE).shortcut_if(hint(Action::Hide)),
+            MenuItem::command("Hide Others", APP_HIDE_OTHERS).shortcut_if(hint(Action::HideOthers)),
             MenuItem::command("Show All", APP_SHOW_ALL),
             MenuItem::separator(),
-            MenuItem::command(format!("Quit {name}"), APP_QUIT),
+            MenuItem::command(format!("Quit {name}"), APP_QUIT).shortcut_if(hint(Action::Quit)),
         ]);
         items
     }

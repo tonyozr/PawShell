@@ -14,13 +14,14 @@ use std::sync::Arc;
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, RenderImage,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, WindowAppearance,
+    SharedString, StatefulInteractiveElement, Styled, Window, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, hsla,
     img, point, prelude::FluentBuilder, px, size,
 };
 use paw_core::AppEntry;
 
 use crate::platform::{self, ShellRole};
+use crate::scrollbar::Scrollbar;
 use crate::theme::ui_font;
 
 const COLUMNS: usize = 7;
@@ -31,12 +32,6 @@ const PAD: f32 = 22.;
 const HEADER: f32 = 58.;
 const WIDTH: f32 = CELL_W * COLUMNS as f32 + PAD * 2.;
 const HEIGHT: f32 = 640.;
-/// The scrollbar thumb: a thin pill in the list's right padding.
-const THUMB_MIN: f32 = 28.;
-const THUMB_W: f32 = 4.;
-const THUMB_INSET: f32 = 4.;
-/// Space the thumb keeps clear of the top and bottom of the list.
-const THUMB_EDGE: f32 = 6.;
 /// Pixels fetched per icon; drawn at `ICON`, sharp up to 200% scaling.
 const ICON_FETCH: u32 = 128;
 
@@ -133,6 +128,15 @@ pub fn toggle(cx: &mut App) {
     open(cx);
 }
 
+/// Closes it; false when it is not open.
+pub fn close(cx: &mut App) -> bool {
+    OPEN.with(|o| o.borrow_mut().take()).is_some_and(|handle| {
+        handle
+            .update(cx, |_, window, _| window.remove_window())
+            .is_ok()
+    })
+}
+
 fn open(cx: &mut App) {
     open_with_query(String::new(), cx);
 }
@@ -190,17 +194,11 @@ pub struct AppsView {
     query: String,
     selected: usize,
     focus: FocusHandle,
-    scroll: ScrollHandle,
+    scrollbar: Entity<Scrollbar>,
     /// A press on an app (where, window coordinates): moved far enough,
     /// the app is picked up and can be dropped on the dock.
     press: Option<(AppEntry, f32, f32)>,
     dragging: bool,
-    /// While the scrollbar is dragged: where in the thumb the pointer
-    /// grabbed (px below its top), so the thumb stays under the cursor.
-    scroll_grab: Option<f32>,
-    /// Whether the last layout overflowed. The thumb is drawn from the
-    /// previous frame's scroll bounds, so a change asks for another draw.
-    scroll_overflow: bool,
 }
 
 impl AppsView {
@@ -220,11 +218,9 @@ impl AppsView {
             query: String::new(),
             selected: 0,
             focus,
-            scroll: ScrollHandle::new(),
+            scrollbar: Scrollbar::new(PAD, cx),
             press: None,
             dragging: false,
-            scroll_grab: None,
-            scroll_overflow: false,
         }
     }
 
@@ -285,46 +281,6 @@ impl AppsView {
         cx.notify();
     }
 
-    /// A press on the scrollbar. On the thumb, drag from that spot; on the
-    /// track, jump so the thumb's middle meets the pointer.
-    fn scroll_press(&mut self, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
-        let bounds = self.scroll.bounds();
-        let viewport = f32::from(bounds.size.height);
-        let max = f32::from(self.scroll.max_offset().y);
-        let Some(thumb) = thumb(viewport, max, f32::from(self.scroll.offset().y)) else {
-            return;
-        };
-        let local = f32::from(at.y) - f32::from(bounds.origin.y);
-        let grab = if local >= thumb.top && local <= thumb.top + thumb.height {
-            local - thumb.top
-        } else {
-            thumb.height * 0.5
-        };
-        self.scroll_grab = Some(grab);
-        self.place_thumb(local - grab, cx);
-    }
-
-    fn scroll_move(&mut self, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
-        let Some(grab) = self.scroll_grab else {
-            return;
-        };
-        let top = f32::from(self.scroll.bounds().origin.y);
-        self.place_thumb(f32::from(at.y) - top - grab, cx);
-    }
-
-    fn place_thumb(&mut self, top: f32, cx: &mut Context<Self>) {
-        let bounds = self.scroll.bounds();
-        let Some(y) = offset_from_thumb(
-            f32::from(bounds.size.height),
-            f32::from(self.scroll.max_offset().y),
-            top,
-        ) else {
-            return;
-        };
-        self.scroll.set_offset(point(px(0.), px(y)));
-        cx.notify();
-    }
-
     /// Let go: dropped on the dock, the app is pinned there (and this
     /// window, its job done, goes).
     fn drag_release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -348,7 +304,10 @@ impl AppsView {
             return;
         }
         self.selected = index.min(count - 1);
-        self.scroll.scroll_to_item(self.selected / COLUMNS);
+        self.scrollbar
+            .read(cx)
+            .handle()
+            .scroll_to_item(self.selected / COLUMNS);
         cx.notify();
     }
 
@@ -363,7 +322,7 @@ impl AppsView {
                 } else {
                     self.query.clear();
                     self.selected = 0;
-                    self.scroll.scroll_to_item(0);
+                    self.scrollbar.read(cx).handle().scroll_to_item(0);
                 }
             }
             "enter" => {
@@ -395,7 +354,7 @@ impl AppsView {
                     Some(text) if !text.chars().any(char::is_control) => {
                         self.query.push_str(text);
                         self.selected = 0;
-                        self.scroll.scroll_to_item(0);
+                        self.scrollbar.read(cx).handle().scroll_to_item(0);
                     }
                     _ => return,
                 }
@@ -463,9 +422,6 @@ struct Colors {
     line: Hsla,
     selected: Hsla,
     hover: Hsla,
-    /// The scrollbar thumb, and the same thumb under the pointer.
-    thumb: Hsla,
-    thumb_hot: Hsla,
 }
 
 fn colors(appearance: WindowAppearance) -> Colors {
@@ -480,8 +436,6 @@ fn colors(appearance: WindowAppearance) -> Colors {
             line: hsla(0., 0., 1., 0.12),
             selected: hsla(0., 0., 1., 0.20),
             hover: hsla(0., 0., 1., 0.10),
-            thumb: hsla(0., 0., 1., 0.38),
-            thumb_hot: hsla(0., 0., 1., 0.62),
         }
     } else {
         Colors {
@@ -491,49 +445,8 @@ fn colors(appearance: WindowAppearance) -> Colors {
             line: hsla(0., 0., 0., 0.10),
             selected: hsla(0., 0., 0., 0.10),
             hover: hsla(0., 0., 0., 0.05),
-            thumb: hsla(0., 0., 0., 0.32),
-            thumb_hot: hsla(0., 0., 0., 0.52),
         }
     }
-}
-
-/// Where the thin scrollbar's thumb sits in the list. `None` when the list
-/// fits, so no bar is drawn.
-struct Thumb {
-    top: f32,
-    height: f32,
-}
-
-fn thumb_metrics(viewport: f32, max_offset: f32) -> Option<(f32, f32)> {
-    let lane = viewport - THUMB_EDGE * 2.;
-    if lane < 8. || max_offset < 1. {
-        return None;
-    }
-    let content = viewport + max_offset;
-    let height = (viewport * viewport / content).clamp(THUMB_MIN.min(lane), lane);
-    Some((height, lane - height))
-}
-
-fn thumb(viewport: f32, max_offset: f32, offset: f32) -> Option<Thumb> {
-    let (height, travel) = thumb_metrics(viewport, max_offset)?;
-    let shown = (-offset).clamp(0., max_offset);
-    let top = THUMB_EDGE
-        + if travel <= 0. {
-            0.
-        } else {
-            shown / max_offset * travel
-        };
-    Some(Thumb { top, height })
-}
-
-/// Scroll offset (negative, as GPUI keeps it) that puts the thumb at `top`.
-fn offset_from_thumb(viewport: f32, max_offset: f32, top: f32) -> Option<f32> {
-    let (_, travel) = thumb_metrics(viewport, max_offset)?;
-    if travel <= 0. {
-        return Some(0.);
-    }
-    let fraction = ((top - THUMB_EDGE) / travel).clamp(0., 1.);
-    Some(-fraction * max_offset)
 }
 
 impl Render for AppsView {
@@ -583,7 +496,7 @@ impl Render for AppsView {
         let catalog = self.catalog.read(cx);
         let mut grid = div()
             .id("apps-grid")
-            .track_scroll(&self.scroll)
+            .track_scroll(self.scrollbar.read(cx).handle())
             .flex_1()
             .overflow_y_scroll()
             .px(px(PAD))
@@ -699,121 +612,42 @@ impl Render for AppsView {
             .child(header.font_weight(FontWeight::NORMAL))
             .child(div().h(px(1.)).mx(px(PAD)).bg(c.line))
             .child(grid)
-            .child(self.scroll_watch(cx))
-            // GPUI scrolls without painting a bar. A thin one sits in the
-            // list's right padding, and only while the list overflows.
-            .when_some(self.scrollbar(&c, cx), |d, bar| d.child(bar))
+            .child(self.scrollbar.clone())
             // Pressed or dragging, the window holds the pointer: moves
             // outside it come too, but only to a window-wide listener.
-            .when(
-                self.press.is_some() || self.dragging || self.scroll_grab.is_some(),
-                |d| {
-                    let view = cx.entity();
-                    d.child(
-                        gpui::canvas(
-                            |_, _, _| {},
-                            move |_, _, window, _| {
-                                let view = view.clone();
-                                window.on_mouse_event(
-                                    move |event: &gpui::MouseMoveEvent, phase, window, cx| {
-                                        if phase != gpui::DispatchPhase::Bubble
-                                            || event.pressed_button != Some(gpui::MouseButton::Left)
-                                        {
-                                            return;
-                                        }
-                                        view.update(cx, |this, cx| {
-                                            this.drag_move(event.position, window, cx);
-                                            this.scroll_move(event.position, cx);
-                                        });
-                                    },
-                                );
-                            },
-                        )
-                        .absolute()
-                        .size_full(),
+            .when(self.press.is_some() || self.dragging, |d| {
+                let view = cx.entity();
+                d.child(
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            let view = view.clone();
+                            window.on_mouse_event(
+                                move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                                    if phase != gpui::DispatchPhase::Bubble
+                                        || event.pressed_button != Some(gpui::MouseButton::Left)
+                                    {
+                                        return;
+                                    }
+                                    view.update(cx, |this, cx| {
+                                        this.drag_move(event.position, window, cx);
+                                    });
+                                },
+                            );
+                        },
                     )
-                },
-            )
+                    .absolute()
+                    .size_full(),
+                )
+            })
             .on_mouse_up(
                 gpui::MouseButton::Left,
-                cx.listener(|view, _, window, cx| view.pointer_up(window, cx)),
+                cx.listener(|view, _, window, cx| view.drag_release(window, cx)),
             )
             .on_mouse_up_out(
                 gpui::MouseButton::Left,
-                cx.listener(|view, _, window, cx| view.pointer_up(window, cx)),
+                cx.listener(|view, _, window, cx| view.drag_release(window, cx)),
             )
-    }
-}
-
-impl AppsView {
-    /// The thin scrollbar, in the list's right padding. `None` when every
-    /// app fits, so nothing is drawn.
-    fn scrollbar(&self, c: &Colors, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let bounds = self.scroll.bounds();
-        let thumb = thumb(
-            f32::from(bounds.size.height),
-            f32::from(self.scroll.max_offset().y),
-            f32::from(self.scroll.offset().y),
-        )?;
-        let hot = c.thumb_hot;
-        Some(
-            div()
-                .id("apps-scroll")
-                .group("apps-scroll")
-                // Clicks land here; the wheel still scrolls the list beneath.
-                .block_mouse_except_scroll()
-                .absolute()
-                .top(bounds.origin.y)
-                .left(bounds.right() - px(PAD))
-                .w(px(PAD))
-                .h(bounds.size.height)
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(thumb.top))
-                        .right(px(THUMB_INSET))
-                        .w(px(THUMB_W))
-                        .h(px(thumb.height))
-                        .rounded_full()
-                        .bg(c.thumb)
-                        .group_hover("apps-scroll", move |s| s.bg(hot)),
-                )
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
-                        view.scroll_press(event.position, cx);
-                    }),
-                )
-                .into_any_element(),
-        )
-    }
-
-    fn pointer_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let scrolling = self.scroll_grab.take().is_some();
-        self.drag_release(window, cx);
-        if scrolling {
-            cx.notify();
-        }
-    }
-
-    /// After the list is laid out, draw again if overflow appeared or went
-    /// away: the thumb is positioned from the previous frame's bounds.
-    fn scroll_watch(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = cx.entity();
-        gpui::canvas(
-            move |_, _, cx| {
-                view.update(cx, |this, cx| {
-                    let overflows = f32::from(this.scroll.max_offset().y) >= 1.;
-                    if overflows != this.scroll_overflow {
-                        this.scroll_overflow = overflows;
-                        cx.notify();
-                    }
-                });
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size(px(0.))
     }
 }
 
@@ -837,35 +671,5 @@ mod tests {
         assert_eq!(switch_layout("сркщьу").as_deref(), Some("chrome"));
         assert_eq!(switch_layout("ntrcn").as_deref(), Some("текст"));
         assert_eq!(switch_layout("123"), None);
-    }
-
-    #[test]
-    fn scrollbar_hidden_when_the_list_fits() {
-        assert!(thumb(500., 0., 0.).is_none());
-        assert!(thumb(500., 0.4, 0.).is_none());
-    }
-
-    #[test]
-    fn scrollbar_tracks_the_list() {
-        let viewport = 500.;
-        let max = 1000.;
-        let top = thumb(viewport, max, 0.).unwrap();
-        assert_eq!(top.top, THUMB_EDGE);
-        let bottom = thumb(viewport, max, -max).unwrap();
-        let (_, travel) = thumb_metrics(viewport, max).unwrap();
-        assert!((bottom.top - (THUMB_EDGE + travel)).abs() < 0.01);
-        // Dragging the thumb back to where it was restores the offset.
-        let at = thumb(viewport, max, -400.).unwrap();
-        let back = offset_from_thumb(viewport, max, at.top).unwrap();
-        assert!((back + 400.).abs() < 0.01);
-    }
-
-    #[test]
-    fn scrollbar_thumb_stays_short_of_the_lane() {
-        let viewport = 400.;
-        let huge = thumb(viewport, 20_000., 0.).unwrap();
-        assert!((huge.height - THUMB_MIN).abs() < 0.01);
-        let lane = viewport - THUMB_EDGE * 2.;
-        assert!(huge.height <= lane);
     }
 }

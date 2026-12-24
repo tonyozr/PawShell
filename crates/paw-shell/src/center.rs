@@ -41,6 +41,15 @@ fn height_for(count: usize, max: f32) -> f32 {
     (HEADER + body + PAD).min(max)
 }
 
+/// Closes it; false when it is not open.
+pub fn close(cx: &mut App) -> bool {
+    OPEN.with(|o| o.borrow_mut().take()).is_some_and(|handle| {
+        handle
+            .update(cx, |_, window, _| window.remove_window())
+            .is_ok()
+    })
+}
+
 /// Opens Notification Center under `anchor` (the clock, screen
 /// coordinates), or closes it.
 pub fn toggle(anchor: Bounds<Pixels>, cx: &mut App) {

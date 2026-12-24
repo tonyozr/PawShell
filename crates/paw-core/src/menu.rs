@@ -90,6 +90,11 @@ impl MenuItem {
         self
     }
 
+    pub fn shortcut_if(mut self, shortcut: Option<String>) -> Self {
+        self.shortcut = shortcut.or(self.shortcut);
+        self
+    }
+
     pub fn shortcut(mut self, shortcut: impl Into<String>) -> Self {
         self.shortcut = Some(shortcut.into());
         self

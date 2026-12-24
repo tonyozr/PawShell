@@ -136,6 +136,7 @@ impl Card {
             "Apps" => ("sparkle", 330.),
             "Desktop" => ("picture", 190.),
             "Windows" => ("windows", 205.),
+            "Keyboard" => ("keyboard", 330.),
             "Look" => ("sparkle", 38.),
             "Settings" => ("sparkle", 150.),
             "Sign-in" => ("person", 140.),
@@ -383,6 +384,16 @@ fn cards() -> Vec<Card> {
             ),
         )
         .keywords("maximize minimize shortcut hotkey keyboard window menu"),
+        Card::new(
+            "Keyboard",
+            "Super is the main key",
+            "Super (❖) copies with C, closes with W, quits with Q and hides with H; \
+             ❖Tab goes between windows. In terminals ❖C copies, and Ctrl+C still \
+             interrupts. Every one can be changed.",
+        )
+        .keywords("shortcut hotkey keyboard super win key copy paste quit switch")
+        .icon("keyboard")
+        .action("Keyboard Settings", Action::Settings("keyboard")),
         Card::new(
             "Windows",
             "Hide Others",

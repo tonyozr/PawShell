@@ -167,28 +167,63 @@ shell hook (`HSHELL_APPCOMMAND`), and `paw_win32::app_keys` does the rest:
 play, pause, stop, next, previous, wind (or jump ten seconds) in the current
 media session; volume and mute; the microphone's mute; mail, music player,
 browser, This PC and calculator. Without Explorer not even the volume keys
-work by themselves. Simulated keys come the same way, so remote
+work by themselves. Eject is no command of Windows': `paw_win32::eject_key`
+reads it from the keyboard's reports and opens the optical drives.
+Simulated keys come the same way, so remote
 controls (HASS.Agent) depend on it. The dock's menu of the app that plays
 shows the title with Play/Pause, Next and Previous, from the media session on
 Windows and MPRIS elsewhere (`NowPlaying::is_from` finds the app).
 
-### Shortcut profiles (planned)
+On X11 the shell grabs the `XF86` keys (`paw_x11::input`): volume, player,
+microphone, eject, brightness (brightnessctl, light, xbacklight or backlight),
+overview (LaunchA) and Apps (LaunchB, Search). Untested.
 
-**Super** is the key's name here, as on Unix (X11: `Super_L`, `Mod4`): the
-Windows key on PC keyboards, Command on Apple's. Its shortcuts are to come as
-profiles to choose from, not one by one:
+What a key sends is up to the keyboard and its driver, not to PawShell: Apple's
+keyboards send F1 to F12 and Fn apart, and the system's driver makes media keys
+of them. Linux has it (`hid-apple`), FreeBSD since 15.1 (with Fn; without it by
+`hw.hid.hkbd.apple_fn_mode=1`, or `hw.usb.ukbd.apple_fn_mode=1`), Windows with
+Boot Camp's driver. Without one they are F1 to F12.
 
-- *Mac*: Super does what Command does (Super+C copies, Super+Q quits, Super+M
-  minimizes). Terminals need a rule of their own: there Ctrl+C interrupts.
-- *Linux desktops*: the habits of GNOME, KDE Plasma and others.
-- *Windows*: what Explorer did (Super+E, R, D).
+### Keyboard shortcuts
 
-Super tapped alone opens Apps in all of them. On Windows the hook
-(`paw_win32::win_key`) makes the tap look like a combination, or the immersive
-shell would open Start as well.
+**Super** (shown as ❖) is the key's name here, as on Unix (X11: `Super_L`,
+`Mod4`): the Windows key on PC keyboards. The shortcuts with it
+(`paw_core::shortcuts`) make it the main key: Super+C copies, Super+Q
+quits, Super+M minimizes. Settings > Keyboard lists them and records others;
+config.toml (`[shortcuts]`) keeps only what differs from the profile. There is
+one profile so far (`super`) besides `off`; the habits of GNOME, KDE Plasma and
+Explorer may become others.
 
-To leave alone on Windows, where they work without Explorer: Super+L, the
-arrows, Tab, Space, and Super+minus with and without Shift (en and em dash).
+`Keymap::find` says what a combination comes to in the app in front: something
+the shell does (`Deed`), keys for the app instead, or nothing. By the kind of
+app:
+
+- *Ordinary*: editing goes on as Ctrl+C and the like. Other letters and digits
+  go as Ctrl as well (`rest_to_app`).
+- *Tabbed* (browsers, editors): Super+W is Ctrl+W, elsewhere it closes the
+  window.
+- *Terminals*: Super+C is Ctrl+Shift+C (consoles: Ctrl+Insert), and what would
+  do harm there (Ctrl+Z, S, D) goes nowhere.
+- *Except* (`except`: virtual machines, remote desktops): every key as it is.
+
+Combinations without Super are left to apps in full screen.
+
+The platform's own combinations keep working, are not in the list, and are
+what menus show where they did: on Windows Super with the arrows, Space, plus,
+minus (en and em dash), L, period and Enter. Super+Tab is the platform's
+window switcher there (Alt+Tab, held for as long as Super is).
+
+Super tapped alone opens Apps. On Windows the hook (`paw_win32::win_key`, on a
+thread of its own) makes the tap look like a combination, or the immersive
+shell would open Start as well. It does not see the keys of windows run as
+administrator. On X11 (`paw_x11::input`) they are passive grabs, a press that
+is not ours is replayed, and keys for the app are typed with XTEST; what the
+window manager has grabbed stays its own.
+
+Overview, the app's windows and the desktop are Hot Corners' doing:
+`paw-corners --do overview` asks the one that runs, or does it once.
+`PAWSHELL_DEMO_SHORTCUTS` turns the shortcuts on in a shell that is not the
+login one; the installed one's hook then sees the same keys.
 
 ### Folders and the Trash
 
@@ -484,9 +519,8 @@ dragged out of the panel.
   reports no active window, which the tracker ignores while the focus is in
   a window of the shell's own process.
 - Global input without grabs (`paw_x11::input`): XInput 2 raw events on the
-  root window. Super tapped alone opens Apps (Super+key shortcuts stay the
-  window manager's); a button pressed outside the shell's windows closes
-  menus. Ctrl+Shift+Esc is the one passive grab.
+  root window. Super tapped alone opens Apps; a button pressed outside the shell's windows closes
+  menus. The shortcuts are passive grabs, see Keyboard shortcuts.
 - Keyboard layouts: XKB (`_XKB_RULES_NAMES` for the list, the group for the
   one in use); the next one by locking the next group.
 - Global menus (`paw_x11::appmenu`): the window's properties say where its
@@ -771,6 +805,7 @@ differs is where the data comes from and how the shell talks to the system.
 | Force Quit (Alt in the dock menu), "Not Responding" | `TerminateProcess` on the window's program (the app behind `ApplicationFrameHost`); `IsHungAppWindow` | `SIGKILL` to `_NET_WM_PID` (`XKillClient` without one); — hang detection by `_NET_WM_PING` |
 | Task Manager in the paw menu | `taskmgr.exe` | first found: gnome-system-monitor, plasma-systemmonitor, xfce4-taskmanager, mate-system-monitor, lxtask, a terminal with `top` |
 | Ctrl+Shift+Esc opens Task Manager | low-level keyboard hook (shell mode: Explorer is not there to do it) | passive grab (`XGrabKey`) on the root window |
+| Shortcuts with Super | the same hook; keys for apps with `SendInput` | passive grabs (`XGrabKey`), keys for apps with XTEST (untested) |
 | The launcher key opens Apps | Windows key, low-level keyboard hook | Super tapped alone, XInput 2 raw key events |
 | Apps window | `shell:AppsFolder`, plus the Start menu's shortcuts missing there (Explorer keeps that folder up to date, so new apps are not in it while PawShell is the shell) | desktop entries |
 | Pins' and apps' icons | `IShellItemImageFactory`; for Apps folder entries with a time limit (appresolver.dll sometimes hangs), then the program's own icon | icon theme, from the desktop entry |
@@ -850,7 +885,8 @@ Near term
 - [ ] Attention, progress and badges from X11 and D-Bus apps.
 - [x] Apps' own thumbnail toolbar buttons in the dock's menus (Windows).
 - [ ] "Share this window" of calls (Teams), see above.
-- [ ] Shortcut profiles for Super (Mac, Linux desktops, Windows), see above.
+- [x] Keyboard shortcuts with Super.
+- [ ] Shortcut profiles of Linux desktops and Windows, see above.
 - [ ] Dock autohide (a setting); reveal at the screen edge in full screen.
 - [x] Live glass under the dock: Windows.UI.Composition backdrop brush with a
       rounded clip (Windows).

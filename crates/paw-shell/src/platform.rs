@@ -1120,30 +1120,108 @@ pub fn launchable_apps() -> Vec<paw_core::AppEntry> {
     }
 }
 
-/// Keeps watching while alive; see [`watch_launcher_key`].
-pub struct KeyWatch {
+static SHORTCUTS_WORK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells `events` of the launcher key (Super tapped alone) and of the
+/// shell's shortcuts, from now on. Ctrl+Shift+Esc opens the task manager,
+/// as Explorer does on Windows.
+pub fn watch_keyboard(events: async_channel::Sender<paw_core::shortcuts::Pressed>) -> bool {
+    let tell = move |pressed| {
+        let _ = events.try_send(pressed);
+    };
     #[cfg(windows)]
-    _inner: paw_win32::win_key::WinKeyWatch,
+    let works = {
+        thread_local! {
+            static WATCH: std::cell::RefCell<Option<paw_win32::win_key::WinKeyWatch>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let watch = paw_win32::win_key::watch(tell);
+        let works = watch.is_some();
+        WATCH.with(|w| *w.borrow_mut() = watch);
+        works
+    };
+    #[cfg(not(windows))]
+    let works = {
+        paw_x11::input::watch_shortcuts(tell.clone());
+        let launcher = move || tell(paw_core::shortcuts::Pressed::Super);
+        paw_x11::input::watch_keys(launcher, open_task_manager)
+    };
+    SHORTCUTS_WORK.store(works, std::sync::atomic::Ordering::Relaxed);
+    works
 }
 
-/// Calls `callback` when the launcher key (the Windows key, tapped alone)
-/// is pressed. Runs inside a system hook: it must only signal.
-pub fn watch_launcher_key(callback: impl Fn() + Send + 'static) -> Option<KeyWatch> {
+/// Whether the keyboard is watched: not next to Explorer.
+pub fn shortcuts_work() -> bool {
+    SHORTCUTS_WORK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_shortcuts(config: &paw_core::shortcuts::ShortcutsConfig) {
+    let keymap = paw_core::shortcuts::Keymap::new(config);
     #[cfg(windows)]
-    {
-        paw_win32::win_key::watch(callback).map(|w| KeyWatch { _inner: w })
+    paw_win32::win_key::set_keymap(keymap);
+    #[cfg(not(windows))]
+    paw_x11::input::set_keymap(keymap);
+}
+
+/// While `on`, the next combination does nothing but reach Settings: on
+/// Windows as `Pressed::Recorded`, on X11 its window gets the keys.
+pub fn record_shortcut(on: bool) {
+    if !shortcuts_work() {
+        return;
+    }
+    #[cfg(windows)]
+    paw_win32::win_key::record(on);
+    #[cfg(not(windows))]
+    paw_x11::input::suspend_shortcuts(on);
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Screenshot {
+    Screen,
+    /// Chosen with the mouse.
+    Area,
+    /// The program, with all its choices.
+    Tool,
+}
+
+pub fn screenshot(what: Screenshot) {
+    #[cfg(windows)]
+    match what {
+        Screenshot::Screen | Screenshot::Area => launch("ms-screenclip:", &[]),
+        Screenshot::Tool => launch("snippingtool.exe", &[]),
     }
     #[cfg(not(windows))]
     {
-        // Ctrl+Shift+Esc too, as Explorer does on Windows (there a hook of
-        // its own, see `paw_win32::win_key`).
-        paw_x11::input::watch_keys(callback, open_task_manager).then_some(KeyWatch {})
+        let programs: &[(&str, &[&str])] = match what {
+            Screenshot::Screen => &[
+                ("spectacle", &["-f"]),
+                ("gnome-screenshot", &[]),
+                ("xfce4-screenshooter", &["-f"]),
+                ("mate-screenshot", &[]),
+                ("scrot", &[]),
+            ],
+            Screenshot::Area => &[
+                ("spectacle", &["-r"]),
+                ("gnome-screenshot", &["-a"]),
+                ("xfce4-screenshooter", &["-r"]),
+                ("mate-screenshot", &["-a"]),
+                ("flameshot", &["gui"]),
+                ("scrot", &["-s"]),
+            ],
+            Screenshot::Tool => &[
+                ("spectacle", &[]),
+                ("gnome-screenshot", &["-i"]),
+                ("xfce4-screenshooter", &[]),
+                ("mate-screenshot", &["-i"]),
+                ("flameshot", &["launcher"]),
+            ],
+        };
+        launch_first(programs, "screenshot program");
     }
 }
 
 /// The launcher key held now is part of a gesture with the mouse: letting
-/// it go is not a tap. To be called on the UI thread. (On X11 the watch
-/// sees the mouse buttons itself.)
+/// it go is not a tap. (On X11 the watch sees the mouse buttons itself.)
 pub fn launcher_key_used() {
     #[cfg(windows)]
     paw_win32::win_key::used();
@@ -1226,6 +1304,70 @@ fn apply_audio(change: AudioChange) {
             log::warn!("changing sound output: {err}");
         }
     }
+}
+
+/// Louder by so many steps, or quieter: the volume keys, where they come to
+/// the shell itself.
+#[cfg(not(windows))]
+pub fn step_volume(steps: i32) {
+    change_from_now(move |now| {
+        AudioChange::Volume((now.volume + steps as f32 * 0.05).clamp(0., 1.))
+    });
+}
+
+#[cfg(not(windows))]
+pub fn toggle_muted() {
+    change_from_now(|now| AudioChange::Muted(!now.muted));
+}
+
+/// One change after another: each goes by what the last one left.
+#[cfg(not(windows))]
+fn change_from_now(change: impl FnOnce(&paw_core::AudioState) -> AudioChange + Send + 'static) {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    run_detached("paw-volume", move || {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(now) = audio_state() {
+            apply_audio(change(&now));
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn toggle_microphone() {
+    launch_first(
+        &[("pactl", &["set-source-mute", "@DEFAULT_SOURCE@", "toggle"])],
+        "program for the microphone (pactl)",
+    );
+}
+
+/// The display brighter by so many steps, or darker.
+#[cfg(not(windows))]
+pub fn step_brightness(steps: i32) {
+    let programs: &[(&str, &[&str])] = if steps > 0 {
+        &[
+            ("brightnessctl", &["set", "+6%"]),
+            ("light", &["-A", "6"]),
+            ("xbacklight", &["-inc", "6"]),
+            ("backlight", &["incr", "6"]),
+        ]
+    } else {
+        &[
+            ("brightnessctl", &["set", "6%-"]),
+            ("light", &["-U", "6"]),
+            ("xbacklight", &["-dec", "6"]),
+            ("backlight", &["decr", "6"]),
+        ]
+    };
+    launch_first(programs, "program for the brightness (brightnessctl)");
+}
+
+/// Opens the optical drives.
+#[cfg(not(windows))]
+pub fn eject_discs() {
+    launch_first(
+        &[("eject", &[]), ("cdcontrol", &["eject"])],
+        "program that ejects discs",
+    );
 }
 
 /// Opens the system's sound settings.
@@ -1642,17 +1784,23 @@ pub fn open_task_manager() {
             ("x-terminal-emulator", &["-e", "top"]),
             ("xterm", &["-e", "top"]),
         ];
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let found = candidates
-            .iter()
-            .find(|(name, _)| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()));
-        match found {
-            Some((name, args)) => launch(
-                name,
-                &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
-            ),
-            None => log::warn!("no task manager found"),
-        }
+        launch_first(candidates, "task manager");
+    }
+}
+
+/// Starts the first of these programs that is installed.
+#[cfg(not(windows))]
+fn launch_first(programs: &[(&str, &[&str])], what: &str) {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let found = programs
+        .iter()
+        .find(|(name, _)| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()));
+    match found {
+        Some((name, args)) => launch(
+            name,
+            &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+        ),
+        None => log::warn!("no {what} found"),
     }
 }
 
