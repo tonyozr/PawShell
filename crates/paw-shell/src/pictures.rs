@@ -16,11 +16,13 @@
 //! therefore a pile of [`Layer`]s, mostly of one; those under a layer that
 //! has fully arrived are let go. A change during a fade puts one more on
 //! top, and nothing jumps. Only the very first background, when the shell
-//! starts, is there at once: there is nothing before it to fade from.
+//! starts, is there at once: there is nothing before it to fade from. It
+//! is read while the rest of the shell starts ([`First`]), so that the
+//! desktop's window opens with it.
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use gpui::RenderImage;
@@ -79,6 +81,74 @@ impl Picture {
             opaque,
             frost,
         }
+    }
+}
+
+/// The background to start with, being read since early in `main`: a large
+/// HEIC takes a third of a second, about as long as the rest of the start.
+pub struct First {
+    /// The display it is for, if that has a name.
+    pub monitor: Option<String>,
+    read: mpsc::Receiver<FirstRead>,
+}
+
+/// What came of [`First`].
+pub struct FirstRead {
+    key: PictureKey,
+    file: Arc<paw_wallpaper::Source>,
+    picture: Picture,
+}
+
+impl First {
+    /// The desktop comes without its picture rather than later than this (a
+    /// file in the cloud, say).
+    const PATIENCE: Duration = Duration::from_secs(1);
+
+    /// Starts reading what `monitor` is to show. `choose` as for
+    /// [`Board::settle`].
+    pub fn read(
+        monitor: Option<String>,
+        wallpaper: &Wallpaper,
+        choose: impl Fn(&paw_wallpaper::Source) -> (usize, usize) + Send + 'static,
+    ) -> Self {
+        let (done, read) = mpsc::channel();
+        if let Some(version) = wallpaper.version() {
+            // What fails here is tried again, and logged, the usual way.
+            std::thread::spawn(move || {
+                let Ok(file) = paw_wallpaper::Source::open(&version.path) else {
+                    return;
+                };
+                let picture = choose(&file).0;
+                let Ok(decoded) = file.decode(picture) else {
+                    return;
+                };
+                let decoded = Picture::new(decoded);
+                // Written to meanwhile: may be half of each.
+                if WallpaperVersion::of(version.path.clone()) == version {
+                    let _ = done.send(FirstRead {
+                        key: PictureKey {
+                            file: version,
+                            picture,
+                        },
+                        file: Arc::new(file),
+                        picture: decoded,
+                    });
+                }
+            });
+        }
+        Self { monitor, read }
+    }
+
+    /// Waits for what is left of it.
+    pub fn wait(&self) -> Option<FirstRead> {
+        let since = Instant::now();
+        let read = self.read.recv_timeout(Self::PATIENCE).ok();
+        log::info!(
+            "first background: {} after waiting {:?}",
+            if read.is_some() { "ready" } else { "not ready" },
+            since.elapsed()
+        );
+        read
     }
 }
 
@@ -217,6 +287,13 @@ impl<S: Clone, P: Clone> Board<S, P> {
         }
     }
 
+    /// A picture read beforehand. It is let go again unless it is wanted
+    /// when the books are next settled.
+    pub fn add(&mut self, key: PictureKey, file: S, picture: P) {
+        self.files.insert(key.file.clone(), Slot::Ready(file));
+        self.pictures.insert(key, Slot::Ready(picture));
+    }
+
     /// The backgrounds as they are to be now, the common one (`None`)
     /// among them.
     pub fn set(&mut self, wanted: Vec<(Option<String>, Wallpaper)>) {
@@ -234,8 +311,7 @@ impl<S: Clone, P: Clone> Board<S, P> {
                     place.version = version;
                 }
                 None => {
-                    let (layers, started) =
-                        common.clone().expect("the common background is there");
+                    let (layers, started) = common.clone().expect("the common background is there");
                     self.places.insert(
                         id,
                         Place {
@@ -363,6 +439,12 @@ impl<S: Clone, P: Clone> Board<S, P> {
             .expect("the common background is always there")
     }
 
+    /// Whether a display shows a background that was asked for by now, not
+    /// just the plain colour before it.
+    pub fn started(&self, monitor: Option<&str>) -> bool {
+        self.place(monitor).started
+    }
+
     /// What a display shows, or fades to: the background, and its picture
     /// if any.
     pub fn shown(&self, monitor: Option<&str>) -> (&Wallpaper, Option<&P>) {
@@ -395,6 +477,13 @@ impl<S: Clone, P: Clone> Board<S, P> {
                 _ => None,
             })
             .collect()
+    }
+}
+
+impl Board {
+    /// [`Board::add`], of the one the shell starts with.
+    pub fn add_first(&mut self, first: FirstRead) {
+        self.add(first.key, first.file, first.picture);
     }
 }
 
@@ -659,6 +748,27 @@ mod tests {
         }
         assert_eq!(drawn(&board, at(4010)).len(), MAX_LAYERS);
         assert_eq!(drawn(&board, at(4010))[0].1, 1.);
+    }
+
+    #[test]
+    fn read_beforehand_it_is_there_at_once() {
+        let mut board = TestBoard::new();
+        let key = PictureKey {
+            file: WallpaperVersion::of("own".into()),
+            picture: 1,
+        };
+        board.add(key, "own".into(), "own#1".into());
+        board.set(vec![
+            (Some("L".into()), picture("own")),
+            (None, picture("common")),
+        ]);
+        let settled = board.settle(later(), |_| (1, 0));
+        assert!(settled.changed && settled.fade.is_zero());
+        assert_eq!(shown(&board, Some("L")).as_deref(), Some("own#1"));
+        assert!(board.started(Some("L")) && !board.started(None));
+        // Only the other one is still to be read.
+        let common = WallpaperVersion::of("common".into());
+        assert_eq!(settled.jobs, [Job::Open(common)]);
     }
 
     #[test]

@@ -82,6 +82,8 @@ const SLOT_APP: usize = 1;
 /// The paw in the menu bar, in logical pixels: clipped to a circle, about
 /// as tall as the text beside it.
 const PAW_SIZE: f32 = 18.;
+/// How long the menu bar takes to come in when the shell starts.
+const BAR_COMES_IN: Duration = Duration::from_millis(350);
 /// The app's whole menu opened on the desktop: no menu bar title.
 const SLOT_MAIN_MENU: usize = usize::MAX;
 const FIRST_TITLE_SLOT: usize = 2;
@@ -1810,6 +1812,29 @@ impl Render for DesktopView {
         bar = bar.child(clock);
 
         let now = Instant::now();
+        // First the background alone, then the menu bar (and the dock).
+        let come = state.bars_since().map_or(0., |since| {
+            let gone = now.saturating_duration_since(since).as_secs_f32();
+            let left = 1. - (gone / BAR_COMES_IN.as_secs_f32()).min(1.);
+            1. - left * left * left
+        });
+        if come < 1. {
+            bar = bar.top(px((come - 1.) * config.height)).opacity(come);
+        }
+        if state.bars_since().is_some() {
+            if come < 1. {
+                window.request_animation_frame();
+            }
+        } else if self.screen.is_none() && state.background_started(self.monitor.as_deref()) {
+            // This frame is on the screen once the next one has been and
+            // the one after that begins.
+            let state = self.state.clone();
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |_, cx| {
+                    state.update(cx, |state, cx| state.bring_in_bars(cx));
+                });
+            });
+        }
         let wallpapers = state.wallpaper_layers(self.monitor.as_deref(), now);
         if wallpapers.len() > 1 {
             // Another background is fading in.

@@ -114,7 +114,10 @@ or through `org.kde.plasmashell`. The rest is shared:
   of it; the old pictures are let go when the new one covers them. The glass
   of menus and panels fades along. Mica and the menu bar's text, which
   cannot, change half-way. The first background after the shell starts
-  does not fade in: it is there as soon as it is read.
+  does not fade in: it is read while the rest of the shell starts, and the
+  desktop's window opens with it (or without, if that takes over a second).
+  Once it is on the screen the menu bar and the dock slide in; if it is not
+  read in time they come at once.
 
 Light and dark are the look PawShell itself has (`theme::is_dark`), the
 toolkit's where the platform names none.

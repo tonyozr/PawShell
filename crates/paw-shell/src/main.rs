@@ -114,6 +114,8 @@ fn main() {
             .extend([desktop::KEYBOARD_KEY.into(), "tray:demo.exe#1".into()]);
     }
     platform::configure_home(config.desktop.home);
+    // Decoded while everything below starts.
+    let first_background = state::read_first_background(&config);
     let (events_tx, events_rx) = async_channel::unbounded();
     let mut backends = Backends::default();
 
@@ -254,7 +256,7 @@ fn main() {
             platform::watch_do_not_disturb(events_tx.clone());
             drop(events_tx);
             cx.set_global(notify::MenuBarHeight(config.menubar.height));
-            let state = cx.new(|cx| ShellState::new(config, backends, cx));
+            let state = cx.new(|cx| ShellState::new(config, backends, first_background, cx));
             // Dockapps are our widgets; our server's other X clients'
             // windows are drawn by GPUI.
             if let Some(host) = widget_host {

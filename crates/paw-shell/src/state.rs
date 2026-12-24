@@ -14,7 +14,7 @@ use paw_core::{
     WindowId, WindowInfo,
 };
 
-use crate::pictures::{Board, Job, Layer, Picture};
+use crate::pictures::{Board, First, Job, Layer, Picture};
 use crate::platform::{self, PinMatch};
 
 /// Icon size requested from the platform, in physical pixels. Larger than
@@ -163,6 +163,9 @@ pub struct ShellState {
     /// What the desktops show. The common background (the primary
     /// display's) is the one the menu bar and the glass follow.
     pictures: Board,
+    /// Since when the menu bar and the dock are coming in: once the first
+    /// background is on the screen.
+    bars_since: Option<Instant>,
     /// Displays the desktops are on, by platform display id.
     monitors: Vec<String>,
     /// When the wallpapers' pictures were last chosen by the clock, and
@@ -204,8 +207,54 @@ pub struct TrayItem {
     pub command: Option<Vec<String>>,
 }
 
+/// The menu bar and the dock wait no longer than this for the background,
+/// once read, to be drawn.
+const BARS_AT_THE_LATEST: Duration = Duration::from_secs(2);
+
+/// What a display (`None`: any without its own) is to show: the config's
+/// picture, else the platform's.
+fn background(config: &Config, monitor: Option<&str>) -> paw_core::Wallpaper {
+    let system = platform::system_wallpaper(monitor);
+    match &config.desktop.wallpaper {
+        Some(image) => paw_core::Wallpaper {
+            image: Some(image.clone()),
+            fit: config.desktop.wallpaper_fit,
+            color: system.color,
+        },
+        None => system,
+    }
+}
+
+/// The picture of a wallpaper to show, and which if that cannot be read.
+fn choose_picture(
+    source: &paw_wallpaper::Source,
+    mode: Option<WallpaperMode>,
+    conditions: &paw_wallpaper::Conditions,
+) -> (usize, usize) {
+    let primary = source.primary();
+    let choice = source
+        .dynamic()
+        .map(|dynamic| dynamic.choose(mode, primary, conditions).picture);
+    (choice.unwrap_or(primary), primary)
+}
+
+/// Starts reading the primary display's background, for
+/// [`ShellState::new`] to begin with.
+pub fn read_first_background(config: &Config) -> First {
+    let monitor = crate::screens::primary_id().and_then(platform::monitor_name);
+    // Where only the toolkit knows the look, light is a guess; a wrong one
+    // costs no more than the picture being read the usual way.
+    let dark = platform::system_appearance().dark.unwrap_or(false);
+    let conditions = paw_wallpaper::Conditions::now(dark, config.desktop.location);
+    let mode = config.desktop.wallpaper_mode;
+    let wallpaper = background(config, monitor.as_deref());
+    First::read(monitor, &wallpaper, move |source| {
+        choose_picture(source, mode, &conditions)
+    })
+}
+
 impl ShellState {
-    pub fn new(config: Config, backends: Backends, cx: &mut Context<Self>) -> Self {
+    pub fn new(config: Config, backends: Backends, first: First, cx: &mut Context<Self>) -> Self {
         let mut state = ShellState {
             pins: config.dock.pinned.iter().map(platform::pin_match).collect(),
             config,
@@ -223,6 +272,7 @@ impl ShellState {
             active_on: None,
             menu_extras: None,
             pictures: Board::new(),
+            bars_since: None,
             monitors: Vec::new(),
             wallpaper_clock: WallpaperClock::default(),
             primary_scale: 1.,
@@ -233,8 +283,23 @@ impl ShellState {
             wallpaper_luminance: 0.,
             bright_menubar: false,
         };
+        // Before any window opens: the desktop is not to be seen without it.
+        if let Some(read) = first.wait() {
+            state.pictures.add_first(read);
+        } else {
+            // None to be had in time: the bars come without it.
+            state.bars_since = Some(Instant::now());
+        }
+        state.monitors.extend(first.monitor);
         state.reload_appearance(cx);
         Self::watch_wallpaper_files(cx);
+        // Should the desktop's window not get to say that it is drawn, the
+        // shell is not to stay without its menu bar and dock.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(BARS_AT_THE_LATEST).await;
+            let _ = this.update(cx, |state, cx| state.bring_in_bars(cx));
+        })
+        .detach();
         state.load_group_icons(cx);
         state.ensure_icons(cx);
         state
@@ -408,6 +473,25 @@ impl ShellState {
         }
     }
 
+    /// The first background is on the screen: the menu bar and the dock
+    /// come in now.
+    pub fn bring_in_bars(&mut self, cx: &mut Context<Self>) {
+        if self.bars_since.is_none() {
+            self.bars_since = Some(Instant::now());
+            cx.notify();
+        }
+    }
+
+    /// Since when the menu bar and the dock are coming in, if they are.
+    pub fn bars_since(&self) -> Option<Instant> {
+        self.bars_since
+    }
+
+    /// Whether a display's first background is there to be drawn.
+    pub fn background_started(&self, monitor: Option<&str>) -> bool {
+        self.pictures.started(monitor)
+    }
+
     /// The background a display shows, and its picture once decoded.
     pub fn wallpaper_for(&self, monitor: Option<&str>) -> (&paw_core::Wallpaper, Option<&Picture>) {
         self.pictures.shown(monitor)
@@ -433,23 +517,13 @@ impl ShellState {
         if crate::theme::set_appearance(&platform::system_appearance()) {
             cx.refresh_windows();
         }
-        let explicit = self.config.desktop.wallpaper.clone();
-        let fit = self.config.desktop.wallpaper_fit;
-        let pick = |system: paw_core::Wallpaper| match &explicit {
-            Some(image) => paw_core::Wallpaper {
-                image: Some(image.clone()),
-                fit,
-                color: system.color,
-            },
-            None => system,
-        };
-        let common = pick(platform::system_wallpaper(None));
+        let common = background(&self.config, None);
         // Each display by itself, whether its background is the common one or
         // not: one that gets its own, or loses it, fades to the other.
         let mut wanted: Vec<_> = self
             .monitors
             .iter()
-            .map(|m| (Some(m.clone()), pick(platform::system_wallpaper(Some(m)))))
+            .map(|m| (Some(m.clone()), background(&self.config, Some(m))))
             .collect();
         wanted.push((None, common));
         self.pictures.set(wanted);
@@ -467,24 +541,20 @@ impl ShellState {
         let conditions =
             paw_wallpaper::Conditions::now(crate::theme::is_dark(cx), self.config.desktop.location);
         let mode = self.config.desktop.wallpaper_mode;
-        let choose = |source: &paw_wallpaper::Source| {
-            source.dynamic().map(|dynamic| {
-                let choice = dynamic.choose(mode, source.primary(), &conditions);
-                (choice.picture, choice.until)
-            })
-        };
         let until = self
             .pictures
             .files()
             .into_iter()
-            .filter_map(|source| choose(source)?.1)
+            .filter_map(|source| {
+                let dynamic = source.dynamic()?;
+                dynamic.choose(mode, source.primary(), &conditions).until
+            })
             .min();
         self.wallpaper_clock.chosen(&conditions.now, until);
         let now = Instant::now();
-        let settled = self.pictures.settle(now, |source| {
-            let primary = source.primary();
-            (choose(source).map_or(primary, |(p, _)| p), primary)
-        });
+        let settled = self
+            .pictures
+            .settle(now, |source| choose_picture(source, mode, &conditions));
         if !settled.dropped.is_empty() {
             cx.refresh_windows();
             // Off the graphics card too, once every window is drawn anew.

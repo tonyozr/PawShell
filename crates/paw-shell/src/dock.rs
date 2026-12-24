@@ -355,7 +355,8 @@ impl DockView {
             widgets_seen: None,
             fullscreen: false,
             edge_revealed: false,
-            slide_phase: 0.,
+            // Comes in once the background is there.
+            slide_phase: 1.,
             slide_frame: None,
             folder_icons: HashMap::new(),
             trash: None,
@@ -2249,7 +2250,8 @@ impl Render for DockView {
         if self.slide_phase >= 1. {
             self.land();
         }
-        let away = self.fullscreen && !self.edge_revealed && !self.dragged;
+        let waiting = self.state.read(cx).bars_since().is_none();
+        let away = waiting || (self.fullscreen && !self.edge_revealed && !self.dragged);
         let hide_target = if away || self.jump.is_some() { 1. } else { 0. };
         // Reverse along the same curve if the pointer leaves mid-slide.
         if let Some(last) = self.slide_frame {
@@ -2378,8 +2380,9 @@ impl Render for DockView {
             || !self.launching.is_empty()
             || calling
             || self.ui.get(&"tip") > 0.01;
-        // Away for a full-screen app: nothing left to draw or click.
-        let hidden = self.fullscreen && hide > 0.995;
+        // Away for a full-screen app, or not there yet: nothing to draw or
+        // click.
+        let hidden = (self.fullscreen || waiting) && hide > 0.995;
         let pill_shape = if hidden {
             (0, 0, 1, 1, 0)
         } else {
