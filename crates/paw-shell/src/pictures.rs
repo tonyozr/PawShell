@@ -15,7 +15,8 @@
 //! A new background fades in over the one before it. What a display shows is
 //! therefore a pile of [`Layer`]s, mostly of one; those under a layer that
 //! has fully arrived are let go. A change during a fade puts one more on
-//! top, and nothing jumps.
+//! top, and nothing jumps. Only the very first background, when the shell
+//! starts, is there at once: there is nothing before it to fade from.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -153,6 +154,9 @@ struct Place<P> {
     /// Bottom to top, never empty: the last is what is shown, or will be
     /// once it has faded in.
     layers: Vec<Layer<P>>,
+    /// Has shown a background that was asked for, not just the plain colour
+    /// the shell starts with. The first one does not fade in.
+    started: bool,
 }
 
 impl<P> Place<P> {
@@ -204,6 +208,7 @@ impl<S: Clone, P: Clone> Board<S, P> {
                     over: Duration::ZERO,
                 },
             }],
+            started: false,
         };
         Self {
             files: HashMap::new(),
@@ -219,7 +224,8 @@ impl<S: Clone, P: Clone> Board<S, P> {
             .retain(|id, _| wanted.iter().any(|(other, _)| other == id));
         // What a display without a place of its own has shown so far: it goes
         // on from there.
-        let common = self.places.get(&None).map(|p| p.layers.clone());
+        let common = self.places.get(&None);
+        let common = common.map(|p| (p.layers.clone(), p.started));
         for (id, wallpaper) in wanted {
             let version = wallpaper.version();
             match self.places.get_mut(&id) {
@@ -228,13 +234,15 @@ impl<S: Clone, P: Clone> Board<S, P> {
                     place.version = version;
                 }
                 None => {
-                    let layers = common.clone().expect("the common background is there");
+                    let (layers, started) =
+                        common.clone().expect("the common background is there");
                     self.places.insert(
                         id,
                         Place {
                             wanted: wallpaper,
                             version,
                             layers,
+                            started,
                         },
                     );
                 }
@@ -294,7 +302,11 @@ impl<S: Clone, P: Clone> Board<S, P> {
                         (Some(a), Some(b)) => a.file == b.file && a.picture != b.picture,
                         _ => false,
                     };
-                    let over = if another_of_file { SAME_FILE } else { ANOTHER };
+                    let over = match (place.started, another_of_file) {
+                        (false, _) => Duration::ZERO,
+                        (true, true) => SAME_FILE,
+                        (true, false) => ANOTHER,
+                    };
                     place.layers.push(Layer {
                         wallpaper: place.wanted.clone(),
                         picture,
@@ -303,6 +315,7 @@ impl<S: Clone, P: Clone> Board<S, P> {
                     fade = fade.max(over);
                     changed = true;
                 }
+                place.started = true;
             }
             let hidden = place.layers.len() - visible(&place.layers, now).len();
             let too_many = place.layers.len().saturating_sub(MAX_LAYERS);
@@ -619,8 +632,10 @@ mod tests {
                 .collect()
         };
         let mut board = TestBoard::new();
-        show(&mut board, "a", 0, at(0));
-        assert_eq!(drawn(&board, at(800)), [("a#0".to_string(), 1.)]);
+        // The first one is there at once.
+        let first = show(&mut board, "a", 0, at(0));
+        assert!(first.changed && first.fade.is_zero());
+        assert_eq!(drawn(&board, at(0)), [("a#0".to_string(), 1.)]);
 
         // Another file: half there at half the time, the old one below.
         assert_eq!(show(&mut board, "b", 0, at(1000)).fade, ANOTHER);
