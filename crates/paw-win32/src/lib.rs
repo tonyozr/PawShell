@@ -28,6 +28,7 @@ pub mod popups;
 mod process;
 pub mod session;
 pub mod shell_role;
+pub mod shell_windows;
 pub mod startup;
 pub mod system;
 pub mod taskbar;

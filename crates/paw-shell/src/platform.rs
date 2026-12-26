@@ -929,6 +929,8 @@ pub fn enter_shell_mode(desktop: NativeHandle, immersive: bool) {
         if is_shell {
             // Explorer's way for programs to set the background.
             paw_win32::wallpaper_service::start();
+            // And for those that start others as the plain user.
+            paw_win32::shell_windows::start(hwnd);
             paw_win32::mica::start();
         }
         if immersive

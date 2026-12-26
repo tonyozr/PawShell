@@ -487,6 +487,15 @@ dragged out of the panel.
   picture. Where `WallPaper` names the `TranscodedWallpaper` copy,
   `TranscodedImageCache` (undocumented) says what it was made from, and an
   unchanged original is preferred. Slideshows are not supported yet.
+- **Starting programs for others**: a program running as administrator
+  starts another as the plain user by asking the shell: the desktop in
+  `IShellWindows`, its browser, its view, `Shell.Application`,
+  `ShellExecute`. Installers do ("run it now"), and Jottacloud's shortcut.
+  In shell mode PawShell registers its desktop there
+  (`paw_win32::shell_windows`), only for that. Without Explorer the list is
+  kept by a `rundll32` that may outlive the shell and keeps dead entries, the
+  oldest found first, so ours is remembered (volatile
+  `HKCU\Software\PawShell\ShellWindows`) and the next shell removes it.
 - **Notifications**: the shell draws its own banners (`paw-shell/src/notify.rs`)
   from `ShellEvent::Notification`, the same on every platform. Windows feeds
   them, in shell mode only, from tray balloons (`NIF_INFO`; a click sends
