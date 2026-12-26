@@ -162,6 +162,23 @@ fn start_pawshell(cx: &mut App) {
                         code,
                     );
                 }
+                if code == Some(session::SESSION_END_EXIT_CODE) || session::ending() {
+                    // Windows ends us too. A program started now would only
+                    // hold that up, or fail with an error box. Still here
+                    // after a while, with the shutdown called off: go on.
+                    log::info!("the Windows session ends");
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_secs(10))
+                            .await;
+                        if !session::ending() {
+                            break;
+                        }
+                    }
+                    log::warn!("the Windows session did not end; starting PawShell again");
+                    cx.update(start_pawshell);
+                    return;
+                }
                 cx.update(|cx| {
                     if code == Some(RESTART_EXIT_CODE) {
                         start_pawshell(cx);

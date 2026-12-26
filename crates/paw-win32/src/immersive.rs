@@ -450,6 +450,11 @@ fn hook_service() -> Option<*mut c_void> {
 }
 
 unsafe extern "system" fn taskman_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // The session ends for good: go at once (see `end_process`), whichever
+    // of our windows hears of it first.
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_ENDSESSION && w.0 != 0 {
+        end_process(crate::session::SESSION_END_EXIT_CODE);
+    }
     let shellhook = SHELLHOOK.with(|h| h.get());
     if shellhook != 0
         && msg == shellhook

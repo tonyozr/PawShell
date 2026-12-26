@@ -116,6 +116,24 @@ pub fn start_explorer_shell() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Exit code of PawShell when it ends because the Windows session does:
+/// pawsession then neither starts it again nor shows the chooser.
+pub const SESSION_END_EXIT_CODE: i32 = 76;
+
+/// Is the Windows session ending (sign-out, restart, shutdown)?
+pub fn ending() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
+
+/// Is the program quitting because the session ends? Asked while it quits:
+/// GPUI quits right inside `WM_ENDSESSION`, a message sent by the system,
+/// while a quit of our own comes from the message loop.
+pub fn quitting_for_session_end() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::InSendMessage;
+    ending() || unsafe { InSendMessage() }.as_bool()
+}
+
 /// Ends the Windows session.
 pub fn sign_out() -> anyhow::Result<()> {
     unsafe { ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_FLAG_PLANNED) }.context("ExitWindowsEx")

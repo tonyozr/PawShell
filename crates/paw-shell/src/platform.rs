@@ -947,6 +947,23 @@ pub fn exiting() {
     paw_win32::immersive::exiting();
 }
 
+/// When the Windows session ends, GPUI quits the app inside `WM_ENDSESSION`
+/// and then calls `std::process::exit`, which hangs (see `exit`): Windows
+/// said PawShell was keeping the computer from shutting down. So the
+/// process is ended before that.
+pub fn end_with_session(cx: &mut gpui::App) {
+    #[cfg(windows)]
+    cx.on_app_quit(|_| {
+        if paw_win32::session::quitting_for_session_end() {
+            log::info!("the Windows session ends");
+            exit(paw_win32::session::SESSION_END_EXIT_CODE);
+        }
+        async {}
+    })
+    .detach();
+    let _ = cx;
+}
+
 /// Ends the process with `code` (after `exiting`). Use it, not
 /// `std::process::exit`: on Windows the hosted immersive shell's DLLs hang a
 /// normal exit.

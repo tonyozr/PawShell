@@ -59,6 +59,10 @@ What the session takes over from Explorer when PawShell is chosen:
   and `pawsession` starts it again at once. After a crash that happens more
   than 30 s after start, PawShell is restarted. *Quit PawShell*, or a crash
   right at start, brings back the chooser.
+- **Sign-out and shutdown.** PawShell ends at once on `WM_ENDSESSION`,
+  with code 76 (a normal exit hangs in the immersive shell's DLLs, and
+  Windows then says PawShell is holding up the shutdown). `pawsession`
+  starts nothing then, unless the session is still there 10 s later.
 - **Logs.** `%LOCALAPPDATA%\PawShell\session.log` and `pawshell.log`; the
   previous session's logs are kept as `*.old`.
 
