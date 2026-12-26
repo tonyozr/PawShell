@@ -47,7 +47,9 @@ What the session takes over from Explorer when PawShell is chosen:
 - **Startup programs.** About 3 s after PawShell starts, `pawsession`
   runs the `Run` and `RunOnce` keys (HKLM, HKLM WOW64, HKCU) and the Startup
   folders. It skips entries disabled in Task Manager (`StartupApproved`).
-  It does this once per session.
+  It does this once per session. A Store app's startup task runs the
+  program its manifest names, which may be a starter that opens the app in
+  the background, rather than the app itself.
   `cargo run -p paw-win32 --example startup` lists them without starting
   anything.
 - **Notification area.** PawShell creates `Shell_TrayWnd` and broadcasts

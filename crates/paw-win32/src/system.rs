@@ -221,6 +221,52 @@ fn activate(id: &str) -> windows::core::Result<()> {
     Ok(())
 }
 
+// Not in the Windows metadata; as declared in Windows' own Appx PowerShell
+// module, whose Invoke-CommandInDesktopPackage uses it.
+#[windows::core::interface("f158268a-d5a5-45ce-99cf-00d6c3f3fc0a")]
+unsafe trait IDesktopAppXActivator: windows::core::IUnknown {
+    fn activate(
+        &self,
+        app: windows::core::PCWSTR,
+        executable: windows::core::PCWSTR,
+        arguments: windows::core::PCWSTR,
+        process: *mut u64,
+    ) -> windows::core::HRESULT;
+}
+
+/// Starts a program of a Store app's package (its path within the package)
+/// as part of the app `<family>!<app>`.
+pub(crate) fn activate_program(
+    app: &str,
+    executable: &str,
+    arguments: &str,
+) -> windows::core::Result<()> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    };
+    const ACTIVATOR: windows::core::GUID =
+        windows::core::GUID::from_u128(0x168eb462_775f_42ae_9111_d714b2306c2e);
+    let (app, executable, arguments) = (
+        HSTRING::from(app),
+        HSTRING::from(executable),
+        HSTRING::from(arguments),
+    );
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let activator: IDesktopAppXActivator =
+            CoCreateInstance(&ACTIVATOR, None, CLSCTX_INPROC_SERVER)?;
+        let mut process = 0;
+        activator
+            .activate(
+                windows::core::PCWSTR(app.as_ptr()),
+                windows::core::PCWSTR(executable.as_ptr()),
+                windows::core::PCWSTR(arguments.as_ptr()),
+                &mut process,
+            )
+            .ok()
+    }
+}
+
 /// Full path of an executable given by path or by name on `PATH`.
 pub fn resolve_executable(command: &str) -> Option<PathBuf> {
     let path = Path::new(command);

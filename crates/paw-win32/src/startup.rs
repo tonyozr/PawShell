@@ -54,14 +54,29 @@ pub enum Action {
     Command(String),
     /// A file in a Startup folder, opened like a double-click.
     Open(PathBuf),
-    /// A Store app's startup task: the app, `<family>!<app>`.
-    Package(String),
+    /// A Store app's startup task.
+    Package {
+        /// The app, `<family>!<app>`.
+        app: String,
+        /// What the task runs, when that is not simply the app.
+        program: Option<TaskProgram>,
+    },
     /// A `RunOnce` command line: its value is deleted before it runs.
     Once {
         machine: bool,
         value: String,
         command: String,
     },
+}
+
+/// The program a startup task names in the manifest. Often a small starter
+/// that opens the app in the background (Hue Sync's adds `-silent`), so
+/// starting the app instead would show its window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskProgram {
+    /// Relative to the package.
+    pub executable: String,
+    pub parameters: String,
 }
 
 /// Everything set to start at sign-in, without starting anything.
@@ -168,19 +183,7 @@ pub fn run_all(blocked: &[String], low_priority: bool) -> usize {
                     false
                 }
             }
-            Action::Package(app) => {
-                let target = format!("shell:AppsFolder\\{app}");
-                match crate::system::launch(&target, &[]) {
-                    Ok(()) => {
-                        log::info!("startup: {app}");
-                        true
-                    }
-                    Err(err) => {
-                        log::warn!("startup: {app}: {err:#}");
-                        false
-                    }
-                }
-            }
+            Action::Package { app, program } => start_package(&app, program.as_ref()),
             Action::Open(path) => match crate::system::launch(&path.to_string_lossy(), &[]) {
                 Ok(()) => {
                     log::info!("startup: {}", path.display());
@@ -220,12 +223,15 @@ fn package_tasks() -> Vec<StartupItem> {
             // 0 disabled, 1 disabled by the user, 2 enabled, 3 disabled
             // by policy, 4 enabled by policy.
             let disabled = !matches!(state, 2 | 4);
-            let Some(app) = task_app(&family, &task) else {
+            let Some((app, program)) = task_app(&family, &task) else {
                 continue;
             };
             out.push(StartupItem {
                 name: format!("{family} ({task})"),
-                action: Action::Package(format!("{family}!{app}")),
+                action: Action::Package {
+                    app: format!("{family}!{app}"),
+                    program,
+                },
                 disabled,
                 source: Source::Task {
                     key: format!(r"{family_key}\{task}"),
@@ -236,15 +242,78 @@ fn package_tasks() -> Vec<StartupItem> {
     out
 }
 
-/// The application of a package whose manifest declares the startup task.
-fn task_app(family: &str, task: &str) -> Option<String> {
+/// Starts a Store app's task: its own program if it has one, else the app.
+pub fn start_package(app: &str, program: Option<&TaskProgram>) -> bool {
+    if let Some(program) = program {
+        let TaskProgram {
+            executable,
+            parameters,
+        } = program;
+        match crate::system::activate_program(app, executable, parameters) {
+            Ok(()) => {
+                log::info!("startup: {app}: {executable} {parameters}");
+                return true;
+            }
+            Err(err) => log::warn!("startup: {app}: {executable}: {err}; starting the app"),
+        }
+    }
+    match crate::system::launch(&format!("shell:AppsFolder\\{app}"), &[]) {
+        Ok(()) => {
+            log::info!("startup: {app}");
+            true
+        }
+        Err(err) => {
+            log::warn!("startup: {app}: {err:#}");
+            false
+        }
+    }
+}
+
+/// The application of a package whose manifest declares the startup task,
+/// and what the task runs.
+fn task_app(family: &str, task: &str) -> Option<(String, Option<TaskProgram>)> {
     let dir = crate::apps::package_path(family)?;
     let manifest = std::fs::read_to_string(dir.join("AppxManifest.xml")).ok()?;
+    manifest_task(&manifest, task)
+}
+
+fn manifest_task(manifest: &str, task: &str) -> Option<(String, Option<TaskProgram>)> {
     let at = manifest.find(&format!("TaskId=\"{task}\""))?;
     let start = manifest[..at].rfind("<Application ")?;
-    let tag = &manifest[start..start + manifest[start..].find('>')?];
-    let id = tag.find(" Id=\"")? + 5;
-    Some(tag[id..id + tag[id..].find('"')?].to_string())
+    let app = &manifest[start..start + manifest[start..].find('>')?];
+    let id = attribute(app, "Id")?;
+    // `<uap5:Extension …>`, right around the task.
+    let start = start + manifest[start..at].rfind("Extension ")?;
+    let extension = &manifest[start..start + manifest[start..].find('>')?];
+    let own = attribute(app, "Executable");
+    let executable = attribute(extension, "Executable").or_else(|| own.clone());
+    let parameters = attribute(extension, "Parameters").unwrap_or_default();
+    let program = executable
+        .filter(|exe| {
+            !parameters.is_empty() || !own.is_some_and(|own| own.eq_ignore_ascii_case(exe))
+        })
+        .map(|executable| TaskProgram {
+            executable,
+            parameters,
+        });
+    Some((id, program))
+}
+
+/// An attribute of an XML tag, whatever its namespace prefix.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let pattern = format!("{name}=\"");
+    let (at, _) = tag
+        .match_indices(&pattern)
+        .find(|(at, _)| tag[..*at].ends_with(|c: char| c.is_ascii_whitespace() || c == ':'))?;
+    let value = tag[at + pattern.len()..].split('"').next()?;
+    Some(
+        value
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&"),
+    )
 }
 
 fn subkeys(root: HKEY, path: &str) -> Vec<String> {
@@ -537,7 +606,7 @@ impl StartupItem {
                     Some(path.clone())
                 }
             }
-            Action::Package(app) => {
+            Action::Package { app, .. } => {
                 let (family, app) = app.split_once('!')?;
                 let dir = crate::apps::package_path(family)?;
                 let manifest = std::fs::read_to_string(dir.join("AppxManifest.xml")).ok()?;
@@ -745,4 +814,48 @@ fn command_program(command: &str) -> Option<PathBuf> {
         end += 1;
     }
     Some(PathBuf::from(first))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TaskProgram, manifest_task};
+
+    fn manifest(extension: &str) -> String {
+        format!(
+            r#"<Application Id="Other" Executable="Other.exe"></Application>
+            <Application Id="App" Executable="App.exe"><Extensions>
+            <uap:Extension Category="windows.protocol" Executable="No.exe"/>
+            <uap5:Extension Category="windows.startupTask" {extension}>
+            <uap5:StartupTask TaskId="Task" Enabled="false"/>
+            </uap5:Extension></Extensions></Application>"#
+        )
+    }
+
+    fn program(extension: &str) -> Option<TaskProgram> {
+        let (app, program) = manifest_task(&manifest(extension), "Task").unwrap();
+        assert_eq!(app, "App");
+        program
+    }
+
+    #[test]
+    fn startup_tasks_name_their_program() {
+        let task = |executable: &str, parameters: &str| {
+            Some(TaskProgram {
+                executable: executable.into(),
+                parameters: parameters.into(),
+            })
+        };
+        assert_eq!(
+            program(r#"Executable="Starter.exe""#),
+            task("Starter.exe", "")
+        );
+        assert_eq!(
+            program(r#"Executable="App.exe" uap11:Parameters="--at &quot;login&quot;""#),
+            task("App.exe", r#"--at "login""#)
+        );
+        // Just the app: started as any app.
+        assert_eq!(program(r#"Executable="App.exe""#), None);
+        assert_eq!(program(r#"EntryPoint="App.Main""#), None);
+        assert!(manifest_task(&manifest(""), "Missing").is_none());
+    }
 }
