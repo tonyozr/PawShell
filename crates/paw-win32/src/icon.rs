@@ -230,7 +230,7 @@ pub(crate) fn hicon_pixels(icon: HICON) -> Option<IconData> {
 }
 
 /// Reads a bitmap as 32-bit top-down BGRA.
-fn bitmap_pixels(bitmap: HBITMAP) -> Option<IconData> {
+pub(crate) fn bitmap_pixels(bitmap: HBITMAP) -> Option<IconData> {
     if bitmap.is_invalid() {
         return None;
     }

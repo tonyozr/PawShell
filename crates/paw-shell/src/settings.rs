@@ -1635,6 +1635,22 @@ impl SettingsView {
                          config.toml. Until then it is light or dark, as the system is.",
                     ));
                 }
+                page.push(group(
+                    p,
+                    vec![row(
+                        p,
+                        "Shake the mouse to find the pointer",
+                        Some("Move it quickly back and forth, and the pointer grows".into()),
+                        self.switch(
+                            p,
+                            "shake-to-find",
+                            c.pointer.shake_to_find,
+                            |c, v| c.pointer.shake_to_find = v,
+                            false,
+                            cx,
+                        ),
+                    )],
+                ));
                 page.extend(self.widgets_groups(p, cx));
                 if !cfg!(windows) {
                     page.push(group(

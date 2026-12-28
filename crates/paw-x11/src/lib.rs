@@ -16,6 +16,8 @@ pub mod dockapp;
 pub mod dockapps;
 pub mod file_drag;
 pub mod input;
+#[cfg(unix)]
+pub mod pointer;
 pub mod roles;
 pub mod xsettings;
 

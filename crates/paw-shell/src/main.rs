@@ -424,6 +424,7 @@ fn open_surfaces(state: gpui::Entity<ShellState>, cx: &mut App) -> anyhow::Resul
         shortcuts::start(state.clone(), cx);
     }
     let immersive = state.read(cx).config.windows.immersive_shell;
+    platform::set_shake_to_find(state.read(cx).config.pointer.shake_to_find);
 
     // A desktop (wallpaper + menu bar) on every monitor.
     let all = screens::all(cx);

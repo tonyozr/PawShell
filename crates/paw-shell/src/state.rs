@@ -1701,6 +1701,7 @@ impl ShellState {
             || self.config.desktop.location != config.desktop.location;
         let mica_changed = self.config.windows.mica != config.windows.mica;
         self.config = config;
+        platform::set_shake_to_find(self.config.pointer.shake_to_find);
         if desktop_changed {
             self.reload_appearance(cx);
         } else if mica_changed {
@@ -1713,6 +1714,7 @@ impl ShellState {
 
     pub fn reload_config(&mut self, cx: &mut Context<Self>) {
         self.config = Config::load_or_create();
+        platform::set_shake_to_find(self.config.pointer.shake_to_find);
         crate::companions::reload(cx);
         self.group_icons.clear();
         self.load_group_icons(cx);

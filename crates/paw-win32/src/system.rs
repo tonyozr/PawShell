@@ -548,6 +548,12 @@ pub fn pointer_held() -> Option<RECT> {
     if !hidden {
         return None;
     }
+    // Hidden alone is not enough: typing hides it too.
+    pointer_confined().or_else(fullscreen_monitor)
+}
+
+/// Where an app keeps the pointer from leaving, if one does.
+pub fn pointer_confined() -> Option<RECT> {
     let (left, top, w, h) = unsafe {
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -559,12 +565,7 @@ pub fn pointer_held() -> Option<RECT> {
     let mut clip = RECT::default();
     let confined = unsafe { GetClipCursor(&mut clip) }.is_ok()
         && (clip.left > left || clip.top > top || clip.right < left + w || clip.bottom < top + h);
-    // Hidden alone is not enough: typing hides it too.
-    if confined {
-        Some(clip)
-    } else {
-        fullscreen_monitor()
-    }
+    confined.then_some(clip)
 }
 
 /// Mouse capture keeps delivering moves to the desktop even over another app.

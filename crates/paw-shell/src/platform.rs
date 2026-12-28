@@ -972,6 +972,7 @@ pub fn end_with_session(cx: &mut gpui::App) {
 pub fn exit(code: i32) -> ! {
     #[cfg(windows)]
     {
+        paw_win32::pointer::restore();
         paw_win32::detached_menu::restore_all();
         paw_win32::immersive::end_process(code);
     }
@@ -1623,6 +1624,14 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     {
         x11_roles()?.cursor_position()
     }
+}
+
+/// Whether shaking the mouse makes the cursor grow, to find it.
+pub fn set_shake_to_find(on: bool) {
+    #[cfg(windows)]
+    paw_win32::pointer::set_shake_to_find(on);
+    #[cfg(not(windows))]
+    paw_x11::pointer::set_shake_to_find(on);
 }
 
 /// Whether an app has the screen exclusively, so that raising a window over

@@ -98,7 +98,7 @@ mod tests {
         let (mut finder, start) = (Finder::default(), Instant::now());
         let at = |ms: u64| start + Duration::from_millis(ms);
         let mut tick = |ms: u64, pressed| {
-            let x = if ms / 100 % 2 == 0 {
+            let x = if (ms / 100).is_multiple_of(2) {
                 ms % 100
             } else {
                 100 - ms % 100

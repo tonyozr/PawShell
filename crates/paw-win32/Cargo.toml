@@ -9,6 +9,7 @@ repository.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 paw-core.workspace = true
+paw-pointer.workspace = true
 paw-wallpaper.workspace = true
 anyhow.workspace = true
 log.workspace = true
@@ -73,8 +74,10 @@ windows = { workspace = true, features = [
     "Win32_System_WinRT_Graphics_Direct2D",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Magnification",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",

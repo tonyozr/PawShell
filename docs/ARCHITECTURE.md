@@ -251,6 +251,42 @@ window has `_NET_WM_STATE_FULLSCREEN`. Checked four times a second; the
 menu bar lives in the desktop window at the bottom of the z-order, so
 full-screen windows cover it anyway.
 
+### Shake to find the pointer
+
+Shaking the mouse makes the cursor grow (`pointer.shake_to_find`, on by
+default), as on macOS. It is a thread of the shell, not a program.
+
+`paw-pointer` has what is the same everywhere. A shake is quick strokes, each
+turning back on the one before (`shake.rs`); circles count. The first turn
+already starts it, barely, and each next one makes it grow 1.7 times faster
+(`growth.rs`): a mistake is hardly seen, six or seven strokes make it 220
+logical px tall. The picture (`picture.rs`) starts as the cursor on the screen
+and turns into a sharp one: the theme's SVG, a raster one of the theme that is
+large enough, or our own arrow or text cursor in the colours of the one shown.
+
+It must not get in the way. Nothing grows
+
+- while a mouse button is held (drawing, dragging); a press sends a grown
+  cursor back. Keys do not matter.
+- while the cursor is hidden, whether at the start or in the middle of it.
+- over a full-screen app, or where a game keeps the pointer to itself. A
+  maximized window is not full-screen.
+
+The platform's part draws a click-through window that follows the pointer, and
+hides the real cursor meanwhile:
+
+- X11 (`paw_x11::pointer`): XInput 2 raw motion wakes the thread, which then
+  asks for the pointer until it rests. `XFixesHideCursor` ends with the
+  connection, so a crash cannot leave the user without a cursor;
+  `XFixesChangeCursor` would leave every program's cursor changed. A hidden
+  cursor is an empty picture; one hidden with `XFixesHideCursor` by others
+  cannot be told.
+- Windows (`paw_win32::pointer`, untested): `GetCursorPos`, 25 times a second
+  at rest and with each frame while moving; no mouse hook. The cursor is hidden
+  with `MagShowSystemCursor`, and large pictures come from the `.cur` files of
+  the user's scheme. `system::pointer_confined` tells of games in a window,
+  too.
+
 ### Drag and drop between windows
 
 GPUI's drag and drop stays inside one window, so moving things between
@@ -842,6 +878,7 @@ differs is where the data comes from and how the shell talks to the system.
 | Theme's background (Settings → Themes) | read from the applied `.theme` file (`Themes\CurrentTheme`) and set, as Explorer would | not applicable (desktops set the background themselves) |
 | See-through menus, panels and dock | transparent DirectComposition windows | needs a compositing manager (picom); without one the dock is cut to its rounded shape and menus are square |
 | Pointer left the dock after an external drag | `GetCursorPos` | `QueryPointer` |
+| Shake to find the pointer | layered window, `MagShowSystemCursor`, `GetCursorPos` (untested) | override-redirect window, `XFixesHideCursor`, XInput 2 raw motion |
 | Own X server: native windows for X clients | Win32 top-level windows (`EnumWindows`, `PrintWindow`, `SetWindowPos`) | server runs, but no native windows yet (Wayland: foreign-toplevel protocols) |
 
 Platform-only fixes worth knowing when porting: banners must be placed

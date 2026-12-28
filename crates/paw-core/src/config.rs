@@ -13,6 +13,7 @@ pub struct Config {
     pub menubar: MenuBarConfig,
     pub dock: DockConfig,
     pub desktop: DesktopConfig,
+    pub pointer: PointerConfig,
     pub x11: X11Config,
     pub session: SessionConfig,
     pub windows: WindowsConfig,
@@ -243,6 +244,22 @@ pub struct DesktopConfig {
     pub home: HomeDesktop,
 }
 
+/// The mouse pointer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PointerConfig {
+    /// Shaking the mouse makes the cursor grow for a moment, to find it.
+    pub shake_to_find: bool,
+}
+
+impl Default for PointerConfig {
+    fn default() -> Self {
+        Self {
+            shake_to_find: true,
+        }
+    }
+}
+
 /// See [`DesktopConfig::home`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -469,6 +486,16 @@ mod dock_tests {
             Some(crate::WallpaperMode::Dynamic)
         );
         assert_eq!(back.desktop.location.unwrap().longitude, 13.4);
+    }
+
+    #[test]
+    fn shake_to_find_is_on_until_turned_off() {
+        let old: Config = toml::from_str("[dock]\nicon_size = 48.0\n").unwrap();
+        assert!(old.pointer.shake_to_find);
+        let mut config = old;
+        config.pointer.shake_to_find = false;
+        let back: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert!(!back.pointer.shake_to_find);
     }
 
     #[test]

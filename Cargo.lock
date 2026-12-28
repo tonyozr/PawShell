@@ -4133,6 +4133,7 @@ dependencies = [
  "image",
  "log",
  "paw-core",
+ "paw-pointer",
  "paw-wallpaper",
  "windows 0.62.2",
  "windows-core 0.62.2",
@@ -4148,6 +4149,7 @@ dependencies = [
  "libc",
  "log",
  "paw-core",
+ "paw-pointer",
  "x11rb",
 ]
 

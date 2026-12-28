@@ -11,8 +11,9 @@ repository.workspace = true
 paw-core.workspace = true
 anyhow.workspace = true
 log.workspace = true
-x11rb = { workspace = true, features = ["shape", "xinput", "xkb", "composite", "damage", "randr", "xtest"] }
+x11rb = { workspace = true, features = ["shape", "xinput", "xkb", "composite", "damage", "randr", "resource_manager", "xfixes", "xtest"] }
 
 [target.'cfg(unix)'.dependencies]
+paw-pointer.workspace = true
 async-channel.workspace = true
 libc.workspace = true

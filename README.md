@@ -278,6 +278,11 @@ wallpaper_fit = "fill"
 # follow the sun. It is only calculated with, here on this computer.
 # location = { latitude = 59.44, longitude = 24.75 }
 
+[pointer]
+# Shake the mouse, and the cursor grows until it cannot be missed. Not
+# while a mouse button is held, nor in games and other full-screen apps.
+shake_to_find = true
+
 [shortcuts]
 # Super (the Windows key) as the main key: Super+C copies, Super+Q quits.
 # "off" for none. Settings > Keyboard lists them all.
@@ -363,6 +368,7 @@ does it by itself (i3, for one).
 | `paw-xserver`     | own minimal X server whose windows are the platform's (proof of concept) |
 | `paw-freedesktop` | freedesktop services: desktop entries, icon themes, notifications, sound, appearance, session |
 | `paw-wallpaper`   | wallpaper files: HEIC, macOS' dynamic wallpapers, which picture shows when |
+| `paw-pointer`     | shake to find the pointer: what a shake is, how the cursor grows, its picture; the shell's, on any platform |
 | `paw-ui`          | shared GPUI bits: embedded assets (paw animation), icon conversion |
 | `paw-shell`       | the GPUI app: desktop + menu bar (GPUI-drawn menus), dock |
 | `paw-desktopfiles` | desktop directory and volume watcher, X11 previews |
