@@ -1625,6 +1625,32 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     }
 }
 
+/// Whether an app has the screen exclusively, so that raising a window over
+/// it would minimize it.
+pub fn exclusive_fullscreen() -> bool {
+    #[cfg(windows)]
+    {
+        paw_win32::system::exclusive_fullscreen()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Whether an app has the pointer to itself (a game turning the view with
+/// the mouse): where it is then says nothing of what the user points at.
+pub fn pointer_held() -> bool {
+    #[cfg(windows)]
+    {
+        paw_win32::system::pointer_held().is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Whether the Trash has anything in it (`None`: cannot tell).
 pub fn trash_full() -> Option<bool> {
     #[cfg(windows)]

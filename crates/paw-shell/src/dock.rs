@@ -388,6 +388,7 @@ impl DockView {
             }),
             _fullscreen_poll: cx.spawn(async move |this, cx| {
                 let mut screens = Vec::new();
+                let mut exclusive = false;
                 let mut checked = Instant::now();
                 loop {
                     let interval = if !screens.is_empty() || platform::monitors().len() > 1 {
@@ -398,9 +399,13 @@ impl DockView {
                     cx.background_executor().timer(interval).await;
                     if screens.is_empty() || checked.elapsed() >= FULLSCREEN_POLL {
                         screens = platform::fullscreen_screens();
+                        exclusive = platform::exclusive_fullscreen();
                         checked = Instant::now();
                     }
-                    let cursor = platform::cursor_position();
+                    // A game's unseen pointer wanders to the edge by itself,
+                    // and coming out over an exclusive one minimizes it.
+                    let cursor = platform::cursor_position()
+                        .filter(|_| !exclusive && !platform::pointer_held());
                     let alive = this.update(cx, |this, cx| {
                         this.follow_calls(cursor, cx);
                         // The bottom shadow can extend past the display at zero margin.

@@ -518,11 +518,53 @@ pub fn fullscreen_monitor() -> Option<RECT> {
     }
 }
 
+/// Whether a Direct3D app has the screen exclusively: any window raised
+/// over it minimizes it.
+pub fn exclusive_fullscreen() -> bool {
+    use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
+}
+
 /// Where the mouse pointer is (physical px, virtual screen).
 pub fn cursor_position() -> Option<(i32, i32)> {
     let mut at = windows::Win32::Foundation::POINT::default();
     unsafe { GetCursorPos(&mut at).ok()? };
     Some((at.x, at.y))
+}
+
+/// Where an app has the pointer to itself: a game turning the view with
+/// the mouse hides the cursor and only keeps it from leaving the screen, so
+/// it wanders to the edges with nobody pointing there.
+pub fn pointer_held() -> Option<RECT> {
+    let mut cursor = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetCursorInfo(&mut cursor) }.ok()?;
+    // Hidden, or shown with no picture (`SetCursor(NULL)`); not when merely
+    // suppressed (touch, a pen).
+    let hidden =
+        cursor.flags.0 == 0 || (cursor.flags == CURSOR_SHOWING && cursor.hCursor.is_invalid());
+    if !hidden {
+        return None;
+    }
+    let (left, top, w, h) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    let mut clip = RECT::default();
+    let confined = unsafe { GetClipCursor(&mut clip) }.is_ok()
+        && (clip.left > left || clip.top > top || clip.right < left + w || clip.bottom < top + h);
+    // Hidden alone is not enough: typing hides it too.
+    if confined {
+        Some(clip)
+    } else {
+        fullscreen_monitor()
+    }
 }
 
 /// Mouse capture keeps delivering moves to the desktop even over another app.

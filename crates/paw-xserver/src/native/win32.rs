@@ -36,9 +36,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CURSORINFO, CreateIconIndirect, CreateWindowExW, DestroyIcon, DestroyWindow, GetClipCursor,
-    GetCursorInfo, HICON, ICON_BIG, ICON_SMALL, ICONINFO, SM_CXICON, SM_CXSMICON, SMTO_ABORTIFHUNG,
-    SendMessageTimeoutW, WM_SETICON,
+    CreateIconIndirect, CreateWindowExW, DestroyIcon, DestroyWindow, HICON, ICON_BIG, ICON_SMALL,
+    ICONINFO, SM_CXICON, SM_CXSMICON, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETICON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetCursorPos,
@@ -503,33 +502,6 @@ fn make_icon(w: u32, h: u32, argb: &[u32]) -> Option<HICON> {
     icon
 }
 
-/// Where an app has the pointer to itself: a game turning the view with
-/// the mouse hides the cursor and only keeps it from leaving the screen, so
-/// it wanders to the edges with nobody pointing there.
-fn pointer_held(screen: Rect) -> Option<RECT> {
-    let mut cursor = CURSORINFO {
-        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
-        ..Default::default()
-    };
-    unsafe { GetCursorInfo(&mut cursor) }.ok()?;
-    // Not when merely suppressed (touch, a pen).
-    if cursor.flags.0 != 0 {
-        return None;
-    }
-    let mut clip = RECT::default();
-    let confined = unsafe { GetClipCursor(&mut clip) }.is_ok()
-        && (clip.left > screen.x
-            || clip.top > screen.y
-            || clip.right < screen.x + screen.w as i32
-            || clip.bottom < screen.y + screen.h as i32);
-    // Hidden alone is not enough: typing hides it too.
-    if confined {
-        Some(clip)
-    } else {
-        paw_win32::system::fullscreen_monitor()
-    }
-}
-
 /// The pointer as X clients are told it: `at`, in the middle of where an app
 /// holds it, or where it `last` was when Windows does not say.
 fn pointer_told(at: Option<(i32, i32)>, held: Option<RECT>, last: (i32, i32)) -> (i32, i32) {
@@ -678,7 +650,7 @@ impl Native for Win32Windows {
 
     fn pointer(&self) -> (i32, i32) {
         static LAST: std::sync::Mutex<(i32, i32)> = std::sync::Mutex::new((0, 0));
-        let held = pointer_held(self.screen());
+        let held = paw_win32::system::pointer_held();
         let mut p = POINT::default();
         // Refused while another desktop has the input (a UAC prompt, the
         // lock screen).
