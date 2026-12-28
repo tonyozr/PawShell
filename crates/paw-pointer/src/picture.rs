@@ -38,9 +38,10 @@ pub enum Drawing {
 }
 
 /// A raster picture is good enough if it needs no more than this
-/// enlarging: where we have a drawing of ours, and where not.
+/// enlarging: where we have a drawing of ours, and where not. There a soft
+/// picture is still better than an arrow, which means something else.
 const ENLARGED: f32 = 1.7;
-const ENLARGED_OTHER: f32 = 3.;
+const ENLARGED_OTHER: f32 = 8.;
 /// The small picture turns into the large one between these scales.
 const TURNS: (f32, f32) = (1.1, 1.8);
 /// Never less than this many times its size, however big it is already.
@@ -92,7 +93,7 @@ impl Image {
 
     /// The colours inside and along the edge (`#rrggbb`).
     fn colours(&self) -> (String, String) {
-        let (mut inside, mut edge) = ([0u32; 4], [0u32; 4]);
+        let (mut inside, mut edge) = (Vec::new(), Vec::new());
         for y in 0..self.height as i32 {
             for x in 0..self.width as i32 {
                 if self.alpha(x, y) < 200 {
@@ -102,21 +103,26 @@ impl Image {
                 let within = around
                     .map(|(dx, dy)| self.alpha(x + dx, y + dy))
                     .all(|a| a >= 200);
-                let sum = if within { &mut inside } else { &mut edge };
+                let part = if within { &mut inside } else { &mut edge };
                 let at = (y as usize * self.width as usize + x as usize) * 4;
-                for (sum, c) in sum.iter_mut().zip(&self.bgra[at..at + 3]) {
-                    *sum += u32::from(*c);
-                }
-                sum[3] += 1;
+                part.push([2, 1, 0].map(|i| u32::from(self.bgra[at + i])));
             }
         }
         // So thin that it has no inside.
-        if inside[3] == 0 {
+        if inside.is_empty() {
             return ("#000000".into(), "#ffffff".into());
         }
-        let mean = |sum: [u32; 4]| [2, 1, 0].map(|i| sum[i] / sum[3].max(1));
+        // The middle one, not the mean: a thick edge is partly inside, and
+        // white would become grey.
+        let middle = |part: Vec<[u32; 3]>| {
+            [0, 1, 2].map(|i| {
+                let mut values: Vec<u32> = part.iter().map(|c| c[i]).collect();
+                values.sort_unstable();
+                values.get(values.len() / 2).copied().unwrap_or(0)
+            })
+        };
         let light = |c: [u32; 3]| (c[0] * 3 + c[1] * 6 + c[2]) / 10;
-        let (inside, edge) = (mean(inside), mean(edge));
+        let (inside, edge) = (middle(inside), middle(edge));
         let hex = |c: [u32; 3]| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
         // The edge must stand out, or it is not seen on its own colour.
         let edge = if light(inside).abs_diff(light(edge)) > 90 {
@@ -239,6 +245,11 @@ impl Picture {
         } else {
             ENLARGED
         };
+        // The larger, the less its edge is mixed with what is beside it.
+        let colours = match &drawing {
+            Some(Drawing::Raster(image)) if image.seen().is_some() => image.colours(),
+            _ => now.colours(),
+        };
         let theirs = drawing.and_then(|drawing| match drawing {
             Drawing::Svg { data, hot } => render_tall(&data, hot, tall),
             Drawing::Raster(image) => {
@@ -247,7 +258,7 @@ impl Picture {
             }
         });
         let large = theirs.or_else(|| {
-            let (svg, hot) = own(shape, now.colours());
+            let (svg, hot) = own(shape, colours);
             render_tall(svg.as_bytes(), hot, tall)
         })?;
         let large_unit = extent(large.seen()?) / size;
@@ -442,6 +453,27 @@ mod tests {
     }
 
     #[test]
+    fn only_an_arrow_turns_into_ours() {
+        let now = arrow("#ffffff", "#000000");
+        // A bar, wide and low: nothing like an arrow.
+        let bar = || {
+            Drawing::Raster(Image {
+                width: 40,
+                height: 10,
+                hot: (20., 5.),
+                bgra: [255; 4].repeat(400),
+            })
+        };
+        let wide = |shape| {
+            let picture = Picture::new(&now, 1., shape, Some(bar()), 220.).unwrap();
+            let seen = seen_of(&picture, 1.);
+            seen.2 - seen.0 > (seen.3 - seen.1) * 3.
+        };
+        assert!(wide(Shape::Other));
+        assert!(!wide(Shape::Arrow));
+    }
+
+    #[test]
     fn a_large_theme_picture_is_used() {
         let now = arrow("#ffffff", "#000000");
         let (svg, hot) = own(Shape::Arrow, ("#ff0000".into(), "#000000".into()));
@@ -452,8 +484,8 @@ mod tests {
             picture.draw(1.)[(y as usize * picture.size().0 as usize + x as usize) * 4]
         };
         assert!(inside(red(180.)) < 20);
-        // Too small: ours instead, in white.
-        assert!(inside(red(60.)) > 240);
+        // Too small: ours instead, in its colours.
+        assert!(inside(red(60.)) < 20);
         let data = svg.clone().into_bytes();
         assert!(inside(Drawing::Svg { data, hot }) < 20);
     }

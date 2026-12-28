@@ -281,10 +281,11 @@ hides the real cursor meanwhile:
   `XFixesChangeCursor` would leave every program's cursor changed. A hidden
   cursor is an empty picture; one hidden with `XFixesHideCursor` by others
   cannot be told.
-- Windows (`paw_win32::pointer`, untested): `GetCursorPos`, 25 times a second
+- Windows (`paw_win32::pointer`): `GetCursorPos`, 25 times a second
   at rest and with each frame while moving; no mouse hook. The cursor is hidden
   with `MagShowSystemCursor`, and large pictures come from the `.cur` files of
-  the user's scheme. `system::pointer_confined` tells of games in a window,
+  the user's scheme. If the shell dies meanwhile, Windows shows the cursor
+  again. `examples/shake.rs` tries it without the shell. `system::pointer_confined` tells of games in a window,
   too.
 
 ### Drag and drop between windows
@@ -878,7 +879,7 @@ differs is where the data comes from and how the shell talks to the system.
 | Theme's background (Settings → Themes) | read from the applied `.theme` file (`Themes\CurrentTheme`) and set, as Explorer would | not applicable (desktops set the background themselves) |
 | See-through menus, panels and dock | transparent DirectComposition windows | needs a compositing manager (picom); without one the dock is cut to its rounded shape and menus are square |
 | Pointer left the dock after an external drag | `GetCursorPos` | `QueryPointer` |
-| Shake to find the pointer | layered window, `MagShowSystemCursor`, `GetCursorPos` (untested) | override-redirect window, `XFixesHideCursor`, XInput 2 raw motion |
+| Shake to find the pointer | layered window, `MagShowSystemCursor`, `GetCursorPos` | override-redirect window, `XFixesHideCursor`, XInput 2 raw motion |
 | Own X server: native windows for X clients | Win32 top-level windows (`EnumWindows`, `PrintWindow`, `SetWindowPos`) | server runs, but no native windows yet (Wayland: foreign-toplevel protocols) |
 
 Platform-only fixes worth knowing when porting: banners must be placed
