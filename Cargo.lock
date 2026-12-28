@@ -4019,6 +4019,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "paw-pointer"
+version = "0.2.5"
+dependencies = [
+ "resvg",
+ "serde_json",
+ "xcursor",
+]
+
+[[package]]
 name = "paw-session"
 version = "0.2.5"
 dependencies = [
