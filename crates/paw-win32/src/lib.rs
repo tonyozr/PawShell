@@ -27,6 +27,7 @@ pub mod mica;
 pub mod pointer;
 pub mod popups;
 mod process;
+pub mod programs;
 pub mod session;
 pub mod shell_role;
 pub mod shell_windows;

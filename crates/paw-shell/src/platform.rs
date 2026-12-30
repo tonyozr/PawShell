@@ -326,6 +326,8 @@ fn x11_roles() -> Option<&'static paw_x11::roles::RoleClient> {
 pub struct PinMatch {
     pub app: AppId,
     pub exe_name: Option<String>,
+    /// Its program, where it can be told running without windows.
+    pub program: Option<PathBuf>,
 }
 
 /// Whether `app` is the system's file manager, which the dock puts first,
@@ -371,6 +373,7 @@ pub fn pin_match(pin: &PinnedApp) -> PinMatch {
         return PinMatch {
             app: AppId(format!("widget:{id}")),
             exe_name: None,
+            program: None,
         };
     }
     if let Some(id) = &pin.app_id {
@@ -384,11 +387,13 @@ pub fn pin_match(pin: &PinnedApp) -> PinMatch {
             return PinMatch {
                 app: AppId::x11_class(&entry.window_class()),
                 exe_name: None,
+                program: None,
             };
         }
         return PinMatch {
             app: AppId(id.clone()),
             exe_name: None,
+            program: None,
         };
     }
     #[cfg(windows)]
@@ -408,6 +413,7 @@ pub fn pin_match(pin: &PinnedApp) -> PinMatch {
         PinMatch {
             app: AppId::win32_exe(&path.to_string_lossy()),
             exe_name: path.file_name().map(|n| n.to_string_lossy().to_lowercase()),
+            program: paw_win32::programs::tells(&path).then_some(path),
         }
     }
     #[cfg(not(windows))]
@@ -417,6 +423,7 @@ pub fn pin_match(pin: &PinnedApp) -> PinMatch {
             return PinMatch {
                 app: AppId::x11_class(&entry.window_class()),
                 exe_name: entry.program().map(|p| p.to_lowercase()),
+                program: None,
             };
         }
         let name = Path::new(&pin.command)
@@ -426,8 +433,32 @@ pub fn pin_match(pin: &PinnedApp) -> PinMatch {
         PinMatch {
             app: AppId::x11_class(&name),
             exe_name: Some(name),
+            program: None,
         }
     }
+}
+
+/// Which of these programs run, windows or not, by their place in the list.
+/// A process counts for the first it fits. Not for the UI thread.
+pub fn running_programs(programs: &[PathBuf]) -> Vec<usize> {
+    #[cfg(windows)]
+    return paw_win32::programs::running(programs);
+    #[cfg(not(windows))]
+    {
+        let _ = programs;
+        Vec::new()
+    }
+}
+
+/// Quits a program that runs without windows: asked to, ended if it stays;
+/// `force`: ended at once.
+pub fn quit_program(program: PathBuf, force: bool) {
+    #[cfg(windows)]
+    run_detached("paw-quit", move || {
+        paw_win32::programs::quit(&program, force)
+    });
+    #[cfg(not(windows))]
+    let _ = (program, force);
 }
 
 /// Is Alt held right now (for menus opened while it is)?

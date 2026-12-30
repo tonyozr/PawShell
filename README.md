@@ -9,7 +9,8 @@ platforms; Windows is the platform the project grew up on.
   window, takes no screen space, and clicking it never steals focus from the
   active app. It shows the active app's name, its **global menu** (classic
   Win32 `HMENU` menus today), and a clock.
-- **Dock**: pinned and running apps, a dot under running ones, floating above
+- **Dock**: pinned and running apps, a dot under running ones (pinned apps
+  that run without a window too, on Windows), floating above
   all windows without reserving space. Click to focus (or cycle windows),
   middle-click for a new instance, right-click for windows / pin / hide / quit.
 

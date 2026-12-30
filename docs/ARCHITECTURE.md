@@ -164,6 +164,20 @@ laid over the icon). The dock knows nothing of where they come from.
   `_NET_WM_ICON`, and `com.canonical.Unity.LauncherEntry` on D-Bus (progress
   and counts).
 
+### Apps without windows
+
+A pinned app may run with no window to show: it went to the tray, or works
+in the background. It has its dot all the same, and Quit in its menu; a
+click starts it again, which brings most such apps' window back. Nothing
+tells of such programs, so every two seconds the shell looks which pins'
+programs run (`PinMatch::program`). On Windows (`paw_win32::programs`) that
+is a process of this session with the program's file name, in its folder or
+below (Discord starts the one in its version's folder). Left out are
+Explorer, console programs (the ones running are mostly somebody's tools)
+and processes the system has suspended (closed Store apps). Quit closes the
+program's windows, hidden as they are, and ends what is left after four
+seconds, unless it has opened a window by then, perhaps to ask something.
+
 ### Media keys and players
 
 Keys that no app took are the shell's to act on: Windows tells it with the
@@ -853,6 +867,7 @@ differs is where the data comes from and how the shell talks to the system.
 |---|---|---|
 | Hide the dock for full-screen apps | foreground window covers its monitor without a title bar, or `SHQueryUserNotificationState` (D3D full screen, presentation) | active window's `_NET_WM_STATE_FULLSCREEN` (polled; untested) |
 | Force Quit (Alt in the dock menu), "Not Responding" | `TerminateProcess` on the window's program (the app behind `ApplicationFrameHost`); `IsHungAppWindow` | `SIGKILL` to `_NET_WM_PID` (`XKillClient` without one); — hang detection by `_NET_WM_PING` |
+| Pinned apps running without windows: dot, Quit | process list (Toolhelp), every two seconds | — |
 | Task Manager in the paw menu | `taskmgr.exe` | first found: gnome-system-monitor, plasma-systemmonitor, xfce4-taskmanager, mate-system-monitor, lxtask, a terminal with `top` |
 | Ctrl+Shift+Esc opens Task Manager | low-level keyboard hook (shell mode: Explorer is not there to do it) | passive grab (`XGrabKey`) on the root window |
 | Shortcuts with Super | the same hook; keys for apps with `SendInput` | passive grabs (`XGrabKey`), keys for apps with XTEST (untested) |

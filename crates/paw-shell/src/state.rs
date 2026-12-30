@@ -1,7 +1,7 @@
 //! The shell's model: windows reported by all backends, grouped into apps
 //! and merged with the user's pinned apps. Views observe this entity.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -105,8 +105,17 @@ pub struct DockItem {
     pub name: SharedString,
     pub pin: Option<usize>,
     pub windows: Vec<WindowId>,
+    /// Its program runs, with windows or without. Known of pins only.
+    pub in_background: bool,
     pub active: bool,
     pub icon: Option<Arc<RenderImage>>,
+}
+
+impl DockItem {
+    /// Runs, though it may have no windows.
+    pub fn is_running(&self) -> bool {
+        self.in_background || !self.windows.is_empty()
+    }
 }
 
 /// What an app told of a window, or of all an app's windows together.
@@ -138,6 +147,8 @@ pub struct ShellState {
     pub config: Config,
     pub backends: Backends,
     pins: Vec<PinMatch>,
+    /// Pinned apps whose programs run, with windows or without.
+    running: HashSet<AppId>,
     windows: HashMap<WindowId, WindowInfo>,
     /// Windows in the order they first appeared (dock order of running apps).
     order: Vec<WindowId>,
@@ -211,6 +222,9 @@ pub struct TrayItem {
 /// once read, to be drawn.
 const BARS_AT_THE_LATEST: Duration = Duration::from_secs(2);
 
+/// How often to look which pinned apps' programs run.
+const PROGRAMS_POLL: Duration = Duration::from_secs(2);
+
 /// What a display (`None`: any without its own) is to show: the config's
 /// picture, else the platform's.
 fn background(config: &Config, monitor: Option<&str>) -> paw_core::Wallpaper {
@@ -257,6 +271,7 @@ impl ShellState {
     pub fn new(config: Config, backends: Backends, first: First, cx: &mut Context<Self>) -> Self {
         let mut state = ShellState {
             pins: config.dock.pinned.iter().map(platform::pin_match).collect(),
+            running: HashSet::new(),
             config,
             backends,
             windows: HashMap::new(),
@@ -293,6 +308,7 @@ impl ShellState {
         state.monitors.extend(first.monitor);
         state.reload_appearance(cx);
         Self::watch_wallpaper_files(cx);
+        Self::watch_programs(cx);
         // Should the desktop's window not get to say that it is drawn, the
         // shell is not to stay without its menu bar and dock.
         cx.spawn(async move |this, cx| {
@@ -303,6 +319,40 @@ impl ShellState {
         state.load_group_icons(cx);
         state.ensure_icons(cx);
         state
+    }
+
+    /// Keeps an eye on which pinned apps run: one may have no windows (it
+    /// went to the tray, say), and nothing tells of those.
+    fn watch_programs(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(pins) = this.update(cx, |state, _| {
+                    (state.pins.iter())
+                        .filter_map(|pin| Some((pin.app.clone(), pin.program.clone()?)))
+                        .collect::<Vec<_>>()
+                }) else {
+                    break;
+                };
+                let running = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let (apps, programs): (Vec<_>, Vec<_>) = pins.into_iter().unzip();
+                        platform::running_programs(&programs)
+                            .into_iter()
+                            .map(|i| apps[i].clone())
+                            .collect::<HashSet<_>>()
+                    })
+                    .await;
+                let _ = this.update(cx, |state, cx| {
+                    if state.running != running {
+                        state.running = running;
+                        cx.notify();
+                    }
+                });
+                cx.background_executor().timer(PROGRAMS_POLL).await;
+            }
+        })
+        .detach();
     }
 
     pub fn apply(&mut self, event: ShellEvent, cx: &mut Context<Self>) {
@@ -1124,6 +1174,8 @@ impl ShellState {
 
     pub fn dock_items(&self) -> Vec<DockItem> {
         let active_app = self.active_window().map(|w| w.app.clone());
+        // Two pins of one app: the first has its windows, and this.
+        let mut in_background = self.running.clone();
         let mut items: Vec<DockItem> = self
             .config
             .dock
@@ -1137,6 +1189,7 @@ impl ShellState {
                 name: pin.name.clone().into(),
                 pin: Some(i),
                 windows: Vec::new(),
+                in_background: in_background.remove(&matcher.app),
                 active: false,
                 icon: None,
             })
@@ -1159,6 +1212,7 @@ impl ShellState {
                             name: info.app_name.clone().into(),
                             pin: None,
                             windows: Vec::new(),
+                            in_background: false,
                             active: false,
                             icon: None,
                         });
@@ -1462,6 +1516,18 @@ impl ShellState {
             if let Some(backend) = self.backends.get(id.backend) {
                 backend.force_quit(*id);
             }
+        }
+    }
+
+    /// Quits a pinned app that runs without windows.
+    pub fn quit_in_background(&self, item: &DockItem, force: bool) {
+        let program = item
+            .pin
+            .and_then(|i| self.pins.get(i))
+            .filter(|pin| pin.app == item.app)
+            .and_then(|pin| pin.program.clone());
+        if let Some(program) = program {
+            platform::quit_program(program, force);
         }
     }
 

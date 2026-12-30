@@ -1054,7 +1054,7 @@ impl DockView {
     /// Opens an app's menu, once known whether the app plays something. A
     /// player slow to answer does not hold the menu up.
     fn ask_context_menu(&mut self, item: DockItem, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        if item.windows.is_empty() {
+        if !item.is_running() {
             return self.show_context_menu(item, None, event, cx);
         }
         self.tip_hidden = true;
@@ -1227,9 +1227,11 @@ impl DockView {
             }
             items.push(MenuItem::submenu("Options", options));
         }
-        if !item.windows.is_empty() {
+        if item.is_running() {
             items.push(MenuItem::separator());
-            add(&mut items, "Hide".into(), Action::Hide);
+            if !item.windows.is_empty() {
+                add(&mut items, "Hide".into(), Action::Hide);
+            }
             if force {
                 add(&mut items, "Force Quit".into(), Action::ForceQuit);
             } else {
@@ -1263,6 +1265,10 @@ impl DockView {
                     }
                     Action::TogglePin => s.toggle_pin(&item, cx),
                     Action::Hide => s.minimize_windows(&item.windows),
+                    Action::Quit if item.windows.is_empty() => s.quit_in_background(&item, false),
+                    Action::ForceQuit if item.windows.is_empty() => {
+                        s.quit_in_background(&item, true)
+                    }
                     Action::Quit => s.close_windows(&item.windows),
                     Action::ForceQuit => s.force_quit_windows(&item.windows),
                     Action::OpenAtLogin(on) => {
@@ -2211,7 +2217,7 @@ impl Render for DockView {
             if let Kind::App(item) = &slot.kind
                 && !self.leaving.contains(&slot.key)
             {
-                let running = !item.windows.is_empty();
+                let running = item.is_running();
                 self.dots
                     .go(slot.key.clone(), if running { 1. } else { 0. }, DOT_FEEL);
                 let m = self.state.read(cx).marks(&item.windows);

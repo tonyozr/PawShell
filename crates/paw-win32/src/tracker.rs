@@ -573,7 +573,7 @@ pub fn hand_focus_on(shell: u32) {
     }
 }
 
-fn is_app_window(window: HWND) -> bool {
+pub(crate) fn is_app_window(window: HWND) -> bool {
     app_window(window).is_some_and(|place| place != Place::Hidden)
 }
 
