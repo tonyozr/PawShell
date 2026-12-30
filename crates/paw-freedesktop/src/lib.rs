@@ -17,6 +17,7 @@
 //!   service expose it (GNOME show-banners, Plasma `Inhibited`, XFCE).
 //! - [`openbox`]: the window manager's theme and title bars, as the home
 //!   desktop has them.
+//! - [`usage`]: apps used most, finding files.
 //! - [`session`]: lock, sign out, restart, shut down (logind).
 
 #![cfg(unix)]
@@ -32,6 +33,7 @@ pub mod notify;
 pub mod openbox;
 pub mod session;
 pub mod tray;
+pub mod usage;
 
 use std::process::{Command, Stdio};
 

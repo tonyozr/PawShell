@@ -8,6 +8,7 @@
 
 pub mod appearance;
 pub mod backend;
+pub mod catalog;
 pub mod config;
 #[cfg(any(target_os = "linux", test))]
 pub mod dot_hidden;
@@ -19,6 +20,7 @@ pub mod model;
 pub mod shortcuts;
 pub mod tiles;
 pub mod tray;
+pub mod usage;
 pub mod wallpaper;
 pub mod widgets;
 

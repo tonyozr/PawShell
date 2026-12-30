@@ -330,6 +330,18 @@ pub struct PinMatch {
     pub program: Option<PathBuf>,
 }
 
+/// Pinned programs that an update has moved: their pins follow.
+pub fn follow_updates(pins: &mut [PinnedApp]) {
+    #[cfg(windows)]
+    for pin in pins {
+        if let Some(now) = paw_win32::apps::moved_program(Path::new(&pin.command)) {
+            pin.command = now.to_string_lossy().into_owned();
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = pins;
+}
+
 /// Whether `app` is the system's file manager, which the dock puts first,
 /// before the Apps button (the Finder's place): Explorer on Windows, the
 /// default app for folders (`inode/directory`) on freedesktop systems.
@@ -1160,15 +1172,90 @@ pub fn power(action: Power) {
     });
 }
 
-pub fn launchable_apps() -> Vec<paw_core::AppEntry> {
+/// The installed apps and what the system knows of them. Slow: not for the
+/// UI thread, and so are the next ones.
+pub fn installed_apps() -> paw_core::catalog::Installed {
+    #[cfg(windows)]
+    return paw_win32::usage::installed();
+    #[cfg(not(windows))]
+    paw_freedesktop::apps::installed()
+}
+
+/// Files that may match one of the queries, by the system's own search.
+pub fn find_files(queries: &[String], limit: usize) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    let mut found = paw_win32::usage::find_files(queries, limit);
+    #[cfg(not(windows))]
+    let mut found = paw_freedesktop::usage::find_files(queries, limit);
+    // An index remembers deleted files for a while.
+    found.retain(|f| f.exists());
+    found
+}
+
+/// The program behind an entry of the Apps window that can be shown in its
+/// folder (Store apps' folders are closed to the user).
+pub fn program_of_app(target: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        paw_win32::apps::launchable()
+        let store = paw_win32::apps::folder_id(target).is_some_and(|id| id.contains('!'));
+        (!store)
+            .then(|| paw_win32::apps::executable_of(target))
+            .flatten()
     }
     #[cfg(not(windows))]
-    {
-        paw_freedesktop::apps::launchable()
+    Some(target.to_path_buf())
+}
+
+/// What to tell the properties of when nothing else is known of an app: its
+/// program, a Store app's too, or the folder of one without a program (a
+/// web app the browser made a package of).
+pub fn file_of_app(target: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(program) = paw_win32::apps::executable_of(target) {
+        return program;
     }
+    #[cfg(windows)]
+    if let Some(folder) = paw_win32::apps::package_folder(target) {
+        return folder;
+    }
+    target.to_path_buf()
+}
+
+/// Opens the system's window about a file: what it is, where a shortcut
+/// leads.
+pub fn show_properties(path: PathBuf) {
+    run_detached("paw-properties", move || {
+        #[cfg(windows)]
+        paw_win32::system::show_properties(&path);
+        #[cfg(not(windows))]
+        paw_freedesktop::apps::show_properties(&path);
+    });
+}
+
+/// Whether [`launch_elevated`] works here.
+pub const ELEVATES: bool = cfg!(windows);
+
+/// Starts an app as administrator; the system asks the user first.
+pub fn launch_elevated(target: &Path) {
+    #[cfg(windows)]
+    {
+        let target = target.to_string_lossy().into_owned();
+        run_detached("paw-launch", move || {
+            if let Err(err) = paw_win32::system::launch_elevated(&target) {
+                log::warn!("as administrator: {err:#}");
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = target;
+}
+
+/// Uninstalls an app, or starts what does. Slow: not for the UI thread.
+pub fn uninstall(removal: &paw_core::catalog::Removal) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    return paw_win32::uninstall::uninstall(removal);
+    #[cfg(not(windows))]
+    anyhow::bail!("nothing uninstalls {} here", removal.name)
 }
 
 static SHORTCUTS_WORK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

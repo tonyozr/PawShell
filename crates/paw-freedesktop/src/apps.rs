@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use paw_core::AppEntry;
+use paw_core::catalog::{Category, Installed};
 
 #[derive(Clone, Debug, Default)]
 pub struct DesktopEntry {
@@ -23,6 +24,7 @@ pub struct DesktopEntry {
     /// Listed in the Apps window (not `NoDisplay`, shown in this desktop).
     pub listed: bool,
     pub startup_wm_class: Option<String>,
+    pub category: Option<Category>,
 }
 
 impl DesktopEntry {
@@ -196,6 +198,10 @@ fn parse(path: &Path, id: String, desktops: &[String]) -> Option<DesktopEntry> {
         }
     });
     let exec = keys.get("Exec").cloned().unwrap_or_default();
+    let categories: Vec<&str> = keys
+        .get("Categories")
+        .map(|v| v.split(';').map(str::trim).collect())
+        .unwrap_or_default();
     Some(DesktopEntry {
         id,
         path: path.to_path_buf(),
@@ -208,6 +214,7 @@ fn parse(path: &Path, id: String, desktops: &[String]) -> Option<DesktopEntry> {
         exec,
         icon: keys.get("Icon").cloned().filter(|s| !s.is_empty()),
         terminal: flag("Terminal"),
+        category: Category::of_desktop_entry(&categories),
         startup_wm_class: keys
             .get("StartupWMClass")
             .cloned()
@@ -492,6 +499,53 @@ pub fn launchable() -> Vec<AppEntry> {
             children: Vec::new(),
         })
         .collect()
+}
+
+/// The same, with how much each is used and where it is in the menu (which
+/// is made of the categories).
+pub fn installed() -> Installed {
+    let entries = entries();
+    let categories: HashMap<PathBuf, Category> = (entries.iter())
+        .filter_map(|e| Some((e.path.clone(), e.category?)))
+        .collect();
+    Installed {
+        apps: launchable(),
+        usage: crate::usage::of_apps(),
+        folders: (categories.iter())
+            .map(|(path, category)| (path.clone(), vec![category.name().to_string()]))
+            .collect(),
+        categories,
+        // An app's target is its desktop entry already.
+        shortcuts: HashMap::new(),
+        // Packages are the distribution's to remove.
+        removals: HashMap::new(),
+    }
+}
+
+/// Has the file manager open its window about a file.
+pub fn show_properties(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    const MANAGER: &str = "org.freedesktop.FileManager1";
+    let mut uri = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-_.~".contains(&byte) {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    let shown = zbus::blocking::Connection::session().and_then(|bus| {
+        bus.call_method(
+            Some(MANAGER),
+            "/org/freedesktop/FileManager1",
+            Some(MANAGER),
+            "ShowItemProperties",
+            &(vec![uri], ""),
+        )
+    });
+    if let Err(err) = shown {
+        log::warn!("properties of {}: {err}", path.display());
+    }
 }
 
 #[cfg(test)]

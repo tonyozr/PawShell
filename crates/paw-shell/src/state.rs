@@ -111,6 +111,18 @@ pub struct DockItem {
     pub icon: Option<Arc<RenderImage>>,
 }
 
+/// A pin for an app of the Apps window.
+fn entry_pin(name: &str, target: &std::path::Path) -> PinnedApp {
+    PinnedApp {
+        name: name.to_string(),
+        command: target.to_string_lossy().into_owned(),
+        args: Vec::new(),
+        app_id: None,
+        icon: None,
+        widget: None,
+    }
+}
+
 impl DockItem {
     /// Runs, though it may have no windows.
     pub fn is_running(&self) -> bool {
@@ -268,7 +280,13 @@ pub fn read_first_background(config: &Config) -> First {
 }
 
 impl ShellState {
-    pub fn new(config: Config, backends: Backends, first: First, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        mut config: Config,
+        backends: Backends,
+        first: First,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        platform::follow_updates(&mut config.dock.pinned);
         let mut state = ShellState {
             pins: config.dock.pinned.iter().map(platform::pin_match).collect(),
             running: HashSet::new(),
@@ -1417,6 +1435,9 @@ impl ShellState {
             platform::launch(&entry.to_string_lossy(), &[]);
             return;
         }
+        // It may have been updated since the shell started.
+        let mut pin = pin.clone();
+        platform::follow_updates(std::slice::from_mut(&mut pin));
         platform::launch(&pin.command, &pin.args);
     }
 
@@ -1606,14 +1627,7 @@ impl ShellState {
         index: usize,
         cx: &mut Context<Self>,
     ) -> AppId {
-        let pin = PinnedApp {
-            name: name.to_string(),
-            command: target.to_string_lossy().into_owned(),
-            args: Vec::new(),
-            app_id: None,
-            icon: None,
-            widget: None,
-        };
+        let pin = entry_pin(name, target);
         let matcher = platform::pin_match(&pin);
         if let Some(from) = self.pins.iter().position(|p| p.app == matcher.app) {
             self.move_pin(from, index, cx);
@@ -1633,6 +1647,37 @@ impl ShellState {
     }
 
     /// Moves the pin at `from` to `to` (an index in the list without it).
+    /// Whether an app of the Apps window is kept in the dock.
+    pub fn pin_of_entry(&self, target: &std::path::Path) -> Option<usize> {
+        let command = target.to_string_lossy();
+        let pinned = &self.config.dock.pinned;
+        pinned
+            .iter()
+            .position(|p| p.command.eq_ignore_ascii_case(&command))
+            .or_else(|| {
+                let app = platform::pin_match(&entry_pin("", target)).app;
+                self.pins.iter().position(|p| p.app == app)
+            })
+    }
+
+    /// Changes what the Apps window shows, here and in the file.
+    pub fn edit_apps(
+        &mut self,
+        edit: impl Fn(&mut paw_core::catalog::AppsConfig),
+        cx: &mut Context<Self>,
+    ) {
+        edit(&mut self.config.apps);
+        // A file that cannot be read is not written over.
+        let saved = Config::load().and_then(|mut on_disk| {
+            edit(&mut on_disk.apps);
+            on_disk.save()
+        });
+        if let Err(err) = saved {
+            log::error!("saving hidden apps: {err:#}");
+        }
+        cx.notify();
+    }
+
     pub fn move_pin(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
         if from >= self.pins.len() {
             return;
@@ -1767,6 +1812,7 @@ impl ShellState {
             || self.config.desktop.location != config.desktop.location;
         let mica_changed = self.config.windows.mica != config.windows.mica;
         self.config = config;
+        platform::follow_updates(&mut self.config.dock.pinned);
         platform::set_shake_to_find(self.config.pointer.shake_to_find);
         if desktop_changed {
             self.reload_appearance(cx);
@@ -1780,6 +1826,7 @@ impl ShellState {
 
     pub fn reload_config(&mut self, cx: &mut Context<Self>) {
         self.config = Config::load_or_create();
+        platform::follow_updates(&mut self.config.dock.pinned);
         platform::set_shake_to_find(self.config.pointer.shake_to_find);
         crate::companions::reload(cx);
         self.group_icons.clear();

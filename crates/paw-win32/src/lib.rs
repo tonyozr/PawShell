@@ -6,6 +6,7 @@
 //! started by Winlogon instead of `explorer.exe` ("shell mode").
 #![cfg(windows)]
 
+mod app_groups;
 mod app_keys;
 pub mod appearance;
 pub mod apps;
@@ -38,6 +39,8 @@ pub mod toasts;
 mod tracker;
 pub mod trash;
 pub mod tray;
+pub mod uninstall;
+pub mod usage;
 pub mod wallpaper;
 pub mod wallpaper_service;
 pub mod win_key;

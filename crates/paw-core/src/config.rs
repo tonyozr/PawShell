@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     pub menubar: MenuBarConfig,
     pub dock: DockConfig,
+    /// The Apps window (see `catalog`).
+    pub apps: crate::catalog::AppsConfig,
     pub desktop: DesktopConfig,
     pub pointer: PointerConfig,
     pub x11: X11Config,

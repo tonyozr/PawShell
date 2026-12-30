@@ -186,7 +186,7 @@ pub enum TrayClick {
 
 /// An entry of the installed-applications list (Start menu on Windows,
 /// `.desktop` files on Unix): a launchable item or a folder.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AppEntry {
     pub name: String,
     /// What to open; empty for folders.

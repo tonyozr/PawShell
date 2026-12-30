@@ -1507,6 +1507,37 @@ impl SettingsView {
                         p,
                         "Drag an app into the dock to keep it there, out of it to remove it.",
                     ),
+                    group(
+                        p,
+                        vec![
+                            row(
+                                p,
+                                "Frequently used apps first",
+                                Some("In the Apps window, as the system counts them".into()),
+                                self.switch(
+                                    p,
+                                    "apps-frequent",
+                                    c.apps.frequent,
+                                    |c, v| c.apps.frequent = v,
+                                    false,
+                                    cx,
+                                ),
+                            ),
+                            row(
+                                p,
+                                "Find files in the Apps window",
+                                Some("By their names, with the system's own search".into()),
+                                self.switch(
+                                    p,
+                                    "apps-files",
+                                    c.apps.files,
+                                    |c, v| c.apps.files = v,
+                                    false,
+                                    cx,
+                                ),
+                            ),
+                        ],
+                    ),
                 ];
                 if cfg!(windows) {
                     page.insert(

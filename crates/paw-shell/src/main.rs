@@ -3,6 +3,7 @@
 
 mod about;
 mod apps;
+mod apps_cache;
 mod center;
 mod companions;
 mod control;
@@ -314,7 +315,7 @@ fn main() {
             .detach();
 
             // Warm the Apps window's list and icons in the background.
-            apps::refresh(cx);
+            apps::start(state.clone(), cx);
             // Development aid: open Apps with a query, to look at it
             // without touching keyboard or mouse.
             if std::env::var_os("PAWSHELL_DEMO_NOTIFY").is_some() {

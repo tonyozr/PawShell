@@ -245,6 +245,27 @@ fn cards() -> Vec<Card> {
         .keywords("pin keep remove reorder drag favorite"),
         Card::new(
             "Dock",
+            "Hide what you never open",
+            "Right-click an app in the Apps window to hide it, or everything in its \
+             menu folder with it. The number of hidden apps at the top brings them back.",
+        )
+        .keywords("apps launcher hide unhide folder clean"),
+        Card::new(
+            "Dock",
+            "See what an app's icon stands for",
+            "Right-click an app in the Apps window and hold Alt: Properties tells what \
+             file or shortcut it is and where it leads.",
+        )
+        .keywords("apps launcher alt properties shortcut target folder"),
+        Card::new(
+            "Dock",
+            "Find files with the apps",
+            "Type in the Apps window to find files by name too. Tab goes through the \
+             categories.",
+        )
+        .keywords("apps launcher search file category filter"),
+        Card::new(
+            "Dock",
             "A middle click for another window",
             "Middle-click an app kept in the dock to start one more of it. A plain \
              click brings the app forward; clicking again goes through its windows.",

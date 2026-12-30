@@ -144,6 +144,79 @@ pub fn desktop_color() -> u32 {
 ///
 /// Runs a nested message loop: call it on a worker thread, not a UI thread.
 pub fn launch(command: &str, args: &[String]) -> anyhow::Result<()> {
+    execute(command, &quoted(args), w!("open"))
+}
+
+/// Opens the property sheet of a file, and returns when it is closed: the
+/// sheet may live on this thread, which has to be its own.
+pub fn show_properties(path: &Path) {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Shell::{SHOP_FILEPATH, SHObjectProperties};
+    use windows::core::BOOL;
+    unsafe extern "system" fn visible(window: HWND, found: LPARAM) -> BOOL {
+        let shown = unsafe { IsWindowVisible(window) }.as_bool();
+        if shown {
+            unsafe { *(found.0 as *mut bool) = true };
+        }
+        (!shown).into()
+    }
+    /// How long the sheet may take to show.
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let file = HSTRING::from(path.as_os_str());
+        if !SHObjectProperties(None, SHOP_FILEPATH, &file, None).as_bool() {
+            log::warn!("no properties of {}", path.display());
+            return;
+        }
+        let since = std::time::Instant::now();
+        loop {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let mut open = false;
+            let _ = EnumThreadWindows(
+                GetCurrentThreadId(),
+                Some(visible),
+                LPARAM(&raw mut open as isize),
+            );
+            if !open && since.elapsed() > PATIENCE {
+                return;
+            }
+            MsgWaitForMultipleObjectsEx(None, 500, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        }
+    }
+}
+
+/// Starts a program as administrator; Windows asks the user first.
+pub fn launch_elevated(command: &str) -> anyhow::Result<()> {
+    execute(command, "", w!("runas"))
+}
+
+/// Starts a program with arguments as they were written for it.
+pub fn run(program: &str, arguments: &str) -> anyhow::Result<()> {
+    execute(program, arguments, w!("open"))
+}
+
+fn quoted(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if a.contains(' ') && !a.starts_with('"') {
+                format!("\"{a}\"")
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn execute(command: &str, params: &str, verb: windows::core::PCWSTR) -> anyhow::Result<()> {
+    let elevated = verb != w!("open");
     // As ShellExecute's documentation asks; repeated calls are harmless.
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(
@@ -155,7 +228,8 @@ pub fn launch(command: &str, args: &[String]) -> anyhow::Result<()> {
     // A Store app (`shell:AppsFolder\<family>!<app>`): through the
     // activation manager. ShellExecute of it needs Explorer for some apps
     // ("Class not registered").
-    if args.is_empty()
+    if params.is_empty()
+        && !elevated
         && let Some(id) = command.get(17..).filter(|id| {
             command[..17].eq_ignore_ascii_case("shell:AppsFolder\\") && id.contains('!')
         })
@@ -165,21 +239,11 @@ pub fn launch(command: &str, args: &[String]) -> anyhow::Result<()> {
             Err(err) => log::warn!("activating {id}: {err}; trying ShellExecute"),
         }
     }
-    let params = args
-        .iter()
-        .map(|a| {
-            if a.contains(' ') && !a.starts_with('"') {
-                format!("\"{a}\"")
-            } else {
-                a.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
     // ShellExecuteEx, without its error dialogs: so a failure (a packaged
     // app that cannot start without Explorer, say) comes back to us.
     use windows::Win32::UI::Shell::{
-        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+        SEE_MASK_FLAG_LOG_USAGE, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+        ShellExecuteExW,
     };
     let file = HSTRING::from(command);
     let params = HSTRING::from(params);
@@ -188,8 +252,9 @@ pub fn launch(command: &str, args: &[String]) -> anyhow::Result<()> {
     let directory = HSTRING::from(home().to_string_lossy().as_ref());
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
-        lpVerb: w!("open"),
+        // Counted, as what Start starts is (see `usage`).
+        fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC | SEE_MASK_FLAG_LOG_USAGE,
+        lpVerb: verb,
         lpFile: windows::core::PCWSTR(file.as_ptr()),
         lpParameters: windows::core::PCWSTR(params.as_ptr()),
         lpDirectory: windows::core::PCWSTR(directory.as_ptr()),
@@ -197,7 +262,7 @@ pub fn launch(command: &str, args: &[String]) -> anyhow::Result<()> {
         ..Default::default()
     };
     unsafe { ShellExecuteExW(&mut info) }
-        .map_err(|err| anyhow::anyhow!("ShellExecuteEx({command}): {err}"))
+        .map_err(|err| anyhow::Error::new(err).context(format!("ShellExecuteEx({command})")))
 }
 
 /// The user's folder (`%USERPROFILE%`).

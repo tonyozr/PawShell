@@ -178,6 +178,48 @@ and processes the system has suspended (closed Store apps). Quit closes the
 program's windows, hidden as they are, and ends what is left after four
 seconds, unless it has opened a window by then, perhaps to ask something.
 
+### The Apps window
+
+One grid without sections: only the order changes. Apps used more come
+first, as many as there are, then the rest by name; a query sorts by how well
+the name matches, then by use, and files found by name follow the apps. What
+is used and found is the platform's to tell; its layout is not taken over,
+and recent files are not shown. The chips under the search field filter by
+category. An app can be hidden alone or with a folder of the menu, at any
+level (`[apps]` in the config; `paw_core::catalog`). With Alt held its menu
+is about the files behind the app: Properties of its shortcut (where that
+leads) and the shortcut's own folder.
+
+Reading all this takes seconds, so the list and icons are kept on disk
+(`apps_cache`, in the user's cache folder): after a restart they are there at
+once, and what has changed is replaced as the system answers, the apps used
+most first.
+
+On Windows (`paw_win32::usage`, `app_groups`):
+
+- Use is what `UserAssist` in the registry counts: runs, halved every 30
+  days since the last. Windows counts what is started with
+  `SEE_MASK_FLAG_LOG_USAGE`, which the shell sets. With `Start_TrackProgs`
+  off nothing is told.
+- Files come from Windows Search, through its OLE DB provider.
+- Apps have no categories there. They are guessed from the file types and
+  links an app is recommended for, Game Bar's list of games, and Windows' own
+  folders of the Start menu; the rest are under Other.
+- Uninstall (`uninstall`) starts the uninstaller the app's program
+  registered, or removes its package. The program is told by a web app's id,
+  a Steam game's number, its folder or its name; where that is not certain,
+  and for parts of Windows, the menu has no Uninstall.
+- Explorer is what keeps `shell:AppsFolder` up to date. Without it, apps
+  missing there are added from the Start menu, and those whose program or
+  package is gone are left out. A Store app pinned by its program's path,
+  which has the version in it, is followed to its new folder
+  (`apps::moved_program`).
+
+On freedesktop systems (`paw_freedesktop::usage`) use is GNOME Shell's
+`application_state`, categories (which are the menu's folders too) are the
+desktop entries' `Categories`, and files are found by the first there is of
+`localsearch`, `tracker3`, `baloosearch6`, `baloosearch` and `plocate`.
+
 ### Media keys and players
 
 Keys that no app took are the shell's to act on: Windows tells it with the
@@ -868,6 +910,11 @@ differs is where the data comes from and how the shell talks to the system.
 | Hide the dock for full-screen apps | foreground window covers its monitor without a title bar, or `SHQueryUserNotificationState` (D3D full screen, presentation) | active window's `_NET_WM_STATE_FULLSCREEN` (polled; untested) |
 | Force Quit (Alt in the dock menu), "Not Responding" | `TerminateProcess` on the window's program (the app behind `ApplicationFrameHost`); `IsHungAppWindow` | `SIGKILL` to `_NET_WM_PID` (`XKillClient` without one); — hang detection by `_NET_WM_PING` |
 | Pinned apps running without windows: dot, Quit | process list (Toolhelp), every two seconds | — |
+| Apps window: used more first | `UserAssist` counts in the registry | GNOME Shell's `application_state` (untested); — Plasma |
+| Apps window: files | Windows Search | `localsearch`/`tracker3`, `baloosearch`, `plocate` (untested) |
+| Apps window: Properties (Alt in the menu) | `SHObjectProperties` | `org.freedesktop.FileManager1` (untested) |
+| Apps window: Uninstall | registered uninstallers, `PackageManager` | — |
+| Apps window: categories | guessed from file types and links, Game Bar, system folders | `Categories` of desktop entries (untested) |
 | Task Manager in the paw menu | `taskmgr.exe` | first found: gnome-system-monitor, plasma-systemmonitor, xfce4-taskmanager, mate-system-monitor, lxtask, a terminal with `top` |
 | Ctrl+Shift+Esc opens Task Manager | low-level keyboard hook (shell mode: Explorer is not there to do it) | passive grab (`XGrabKey`) on the root window |
 | Shortcuts with Super | the same hook; keys for apps with `SendInput` | passive grabs (`XGrabKey`), keys for apps with XTEST (untested) |

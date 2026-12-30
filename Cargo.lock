@@ -4068,6 +4068,7 @@ dependencies = [
  "paw-xserver",
  "raw-window-handle",
  "rustix",
+ "serde_json",
  "windows 0.62.2",
  "x11rb",
 ]

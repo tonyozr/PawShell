@@ -1,11 +1,13 @@
 //! Installed applications: the Start menu's shortcut folders (per user and
 //! for all users), merged into one tree.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use paw_core::AppEntry;
 use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+use windows::Win32::Storage::Packaging::Appx::GetPackagesByPackageFamily;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, IEnumShellItems, IShellItem, IShellItem2, SHCreateItemFromParsingName,
@@ -13,7 +15,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{GUID, HSTRING, Interface, PWSTR};
 
-fn roots() -> Vec<PathBuf> {
+pub(crate) fn roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(data) = std::env::var("ProgramData") {
         roots.push(Path::new(&data).join(r"Microsoft\Windows\Start Menu\Programs"));
@@ -31,9 +33,16 @@ fn roots() -> Vec<PathBuf> {
 /// so without it newly installed apps are missing there: their Start menu
 /// shortcuts are added. Falls back to the Start menu folders.
 pub fn launchable() -> Vec<AppEntry> {
+    launchable_with_programs().0
+}
+
+/// The same, and what the ones made from shortcuts start, by target.
+pub(crate) fn launchable_with_programs() -> (Vec<AppEntry>, HashMap<PathBuf, Started>) {
+    let mut programs = HashMap::new();
     let mut apps = match apps_folder() {
         Ok((mut apps, known)) if !apps.is_empty() => {
-            let missing = missing_shortcuts(&apps, known);
+            programs = known;
+            let missing = missing_shortcuts(&apps, &mut programs);
             apps.extend(missing);
             apps
         }
@@ -50,7 +59,7 @@ pub fn launchable() -> Vec<AppEntry> {
     // Same name twice: keep the real app over a browser's web app.
     apps.sort_by_key(|a| (a.name.to_lowercase(), is_web_app(a)));
     apps.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
-    apps
+    (apps, programs)
 }
 
 fn is_web_app(app: &AppEntry) -> bool {
@@ -59,11 +68,15 @@ fn is_web_app(app: &AppEntry) -> bool {
 }
 
 /// What a shortcut starts: the program and its arguments, in lower case.
-type Started = (String, String);
+pub(crate) type Started = (String, String);
 
 /// Start menu shortcuts to programs the Apps folder does not list, under
-/// any name (`known`: what its entries start).
-fn missing_shortcuts(listed: &[AppEntry], mut known: HashSet<Started>) -> Vec<AppEntry> {
+/// any name (`programs`: what its entries start; these are added).
+fn missing_shortcuts(
+    listed: &[AppEntry],
+    programs: &mut HashMap<PathBuf, Started>,
+) -> Vec<AppEntry> {
+    let mut known: HashSet<Started> = programs.values().cloned().collect();
     let names: HashSet<String> = listed.iter().map(|a| a.name.to_lowercase()).collect();
     let mut shortcuts = Vec::new();
     for root in roots() {
@@ -87,7 +100,8 @@ fn missing_shortcuts(listed: &[AppEntry], mut known: HashSet<Started>) -> Vec<Ap
                 has_extension(program, &["exe", "com", "bat", "cmd", "msc"])
                     && !is_uninstaller(&what)
                     && program.is_file()
-                    && known.insert(what)
+                    && known.insert(what.clone())
+                    && programs.insert(app.target.clone(), what).is_none()
             })
     });
     shortcuts
@@ -107,7 +121,7 @@ fn is_uninstaller((program, arguments): &Started) -> bool {
         || arguments.contains("uninstall")
 }
 
-fn started(item: &IShellItem2) -> Option<Started> {
+pub(crate) fn started(item: &IShellItem2) -> Option<Started> {
     let program = item_text(item, &LINK_TARGET)?;
     let arguments = item_text(item, &LINK_ARGUMENTS).unwrap_or_default();
     Some((program.to_lowercase(), arguments.trim().to_lowercase()))
@@ -124,7 +138,7 @@ const LINK_ARGUMENTS: PROPERTYKEY = PROPERTYKEY {
     pid: 100,
 };
 
-fn shell_item(path: &Path) -> Option<IShellItem2> {
+pub(crate) fn shell_item(path: &Path) -> Option<IShellItem2> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()
@@ -137,14 +151,14 @@ fn item_text(item: &IShellItem2, key: &PROPERTYKEY) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn shown_name(path: &Path) -> Option<String> {
+pub(crate) fn shown_name(path: &Path) -> Option<String> {
     let item = shell_item(path)?;
     let name = unsafe { take(item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?) };
     (!name.is_empty()).then_some(name)
 }
 
 /// Copies a string the shell allocated, and frees it.
-unsafe fn take(text: PWSTR) -> String {
+pub(crate) unsafe fn take(text: PWSTR) -> String {
     let s = unsafe { text.to_string() }.unwrap_or_default();
     unsafe { CoTaskMemFree(Some(text.0 as *const _)) };
     s
@@ -161,14 +175,14 @@ fn flatten(entries: Vec<AppEntry>, out: &mut Vec<AppEntry>) {
 }
 
 /// The Apps folder's entries, and what those made from shortcuts start.
-fn apps_folder() -> anyhow::Result<(Vec<AppEntry>, HashSet<Started>)> {
+fn apps_folder() -> anyhow::Result<(Vec<AppEntry>, HashMap<PathBuf, Started>)> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let folder: IShellItem =
             SHCreateItemFromParsingName(&HSTRING::from("shell:AppsFolder"), None)?;
         let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
         let mut out = Vec::new();
-        let mut known = HashSet::new();
+        let mut known = HashMap::new();
         loop {
             let mut batch = [None];
             let mut fetched = 0;
@@ -183,7 +197,12 @@ fn apps_folder() -> anyhow::Result<(Vec<AppEntry>, HashSet<Started>)> {
                 continue;
             };
             let (name, id) = (take(name), take(id));
-            known.extend(item.cast().ok().and_then(|item| started(&item)));
+            let target = PathBuf::from(format!("shell:AppsFolder\\{id}"));
+            let what = item.cast().ok().and_then(|item| started(&item));
+            if is_gone(&id, what.as_ref().map(|(program, _)| Path::new(program))) {
+                continue;
+            }
+            known.extend(what.map(|what| (target.clone(), what)));
             // Web links and documents pinned to Start are not apps.
             let lower = id.to_lowercase();
             if lower.starts_with("http")
@@ -197,12 +216,38 @@ fn apps_folder() -> anyhow::Result<(Vec<AppEntry>, HashSet<Started>)> {
             }
             out.push(AppEntry {
                 name,
-                target: PathBuf::from(format!("shell:AppsFolder\\{id}")),
+                target,
                 children: Vec::new(),
             });
         }
         Ok((out, known))
     }
+}
+
+/// Whether an Apps folder entry is of an app no longer installed: it is
+/// Explorer that takes those out too.
+fn is_gone(id: &str, program: Option<&Path>) -> bool {
+    if let Some((family, _)) = id.split_once('!')
+        && family.rsplit_once('_').is_some_and(|(_, p)| p.len() == 13)
+    {
+        return !has_package(family);
+    }
+    // Only when that is certain, and not on the network: that may take long.
+    program.is_some_and(|p| {
+        p.is_absolute()
+            && !p.to_string_lossy().starts_with(r"\\")
+            && matches!(p.try_exists(), Ok(false))
+    })
+}
+
+/// Whether the user has a Store package of this family.
+fn has_package(family: &str) -> bool {
+    let (mut count, mut length) = (0, 0);
+    let result = unsafe {
+        GetPackagesByPackageFamily(&HSTRING::from(family), &mut count, None, &mut length, None)
+    };
+    // Told how many there are, without room for their names.
+    count > 0 || !matches!(result, ERROR_SUCCESS | ERROR_INSUFFICIENT_BUFFER)
 }
 
 /// The application tree, sorted, with single-item folders flattened and
@@ -215,7 +260,7 @@ pub fn installed() -> Vec<AppEntry> {
     finish(all)
 }
 
-fn scan(dir: &Path, depth: usize) -> Vec<AppEntry> {
+pub(crate) fn scan(dir: &Path, depth: usize) -> Vec<AppEntry> {
     let mut out = Vec::new();
     let Ok(read) = std::fs::read_dir(dir) else {
         return out;
@@ -321,7 +366,6 @@ fn finish(entries: Vec<AppEntry>) -> Vec<AppEntry> {
 /// (`{GUID}\dir\app.exe`), or a Store app's executable read from its
 /// package manifest. `None` when there is none to find.
 pub fn executable_of(target: &Path) -> Option<PathBuf> {
-    let text = target.to_string_lossy();
     let exe = |p: PathBuf| (has_extension(&p, &["exe"]) && p.is_file()).then_some(p);
     // A desktop app's shortcut: where it points.
     if let Some(found) = shell_item(target)
@@ -330,30 +374,14 @@ pub fn executable_of(target: &Path) -> Option<PathBuf> {
     {
         return Some(found);
     }
-    let id = text
-        .strip_prefix("shell:AppsFolder\\")
-        .or_else(|| text.strip_prefix("shell:appsfolder\\"))?;
+    let id = folder_id(target)?;
     // `{known folder}\rest`.
     if let Some(rest) = id.strip_prefix('{')
         && let Some((guid, path)) = rest.split_once("}\\")
         && let Ok(guid) = GUID::try_from(guid)
+        && let Some(found) = known_folder(&guid).and_then(|f| exe(f.join(path)))
     {
-        let folder = unsafe {
-            windows::Win32::UI::Shell::SHGetKnownFolderPath(
-                &guid,
-                windows::Win32::UI::Shell::KNOWN_FOLDER_FLAG(0),
-                None,
-            )
-            .ok()
-            .map(|s| {
-                let p = s.to_string().unwrap_or_default();
-                CoTaskMemFree(Some(s.0 as *const _));
-                p
-            })
-        };
-        if let Some(found) = folder.and_then(|f| exe(Path::new(&f).join(path))) {
-            return Some(found);
-        }
+        return Some(found);
     }
     // A Store app: `<family>!<app>`.
     let (family, app) = id.split_once('!')?;
@@ -361,6 +389,48 @@ pub fn executable_of(target: &Path) -> Option<PathBuf> {
     let manifest = std::fs::read_to_string(dir.join("AppxManifest.xml")).ok()?;
     let executable = manifest_executable(&manifest, app)?;
     exe(dir.join(executable))
+}
+
+/// The folder of a Store app's package.
+pub fn package_folder(target: &Path) -> Option<PathBuf> {
+    let (family, _) = folder_id(target)?.split_once('!')?;
+    package_path(family)
+}
+
+/// The id of an Apps folder entry (`shell:AppsFolder\<id>`).
+pub fn folder_id(target: &Path) -> Option<&str> {
+    let text = target.to_str()?;
+    text.strip_prefix("shell:AppsFolder\\")
+        .or_else(|| text.strip_prefix("shell:appsfolder\\"))
+}
+
+pub(crate) fn known_folder(guid: &GUID) -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::{KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
+    let path = unsafe { take(SHGetKnownFolderPath(guid, KNOWN_FOLDER_FLAG(0), None).ok()?) };
+    Some(path.into())
+}
+
+/// Where a Store app's program is now, if it is no longer at `path`: every
+/// update moves it to a new folder, named after the version.
+pub fn moved_program(path: &Path) -> Option<PathBuf> {
+    let (family, rest) = in_package(path.to_str()?)?;
+    if path.exists() {
+        return None;
+    }
+    let now = package_path(&family)?.join(rest);
+    now.is_file().then_some(now)
+}
+
+/// The package family of a program in a package's folder, and the rest of
+/// its path: `…\windowsapps\some.app_1.2_x64__hash\app.exe` is `app.exe` of
+/// `some.app_hash`.
+pub(crate) fn in_package(program: &str) -> Option<(String, &str)> {
+    const PARENT: &str = r"\windowsapps\";
+    let at = program.to_ascii_lowercase().find(PARENT)? + PARENT.len();
+    let (package, rest) = program[at..].split_once('\\')?;
+    let (name, _) = package.split_once('_')?;
+    let (_, hash) = package.rsplit_once('_')?;
+    Some((format!("{name}_{hash}"), rest))
 }
 
 /// Install folder of the (first) package of a package family.
@@ -404,21 +474,38 @@ pub(crate) fn package_path(family: &str) -> Option<PathBuf> {
 
 /// The `Executable` of `<Application Id="app" …>` in a package manifest.
 pub(crate) fn manifest_executable(manifest: &str, app: &str) -> Option<String> {
-    let attribute = |tag: &str, name: &str| -> Option<String> {
-        let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
-        let end = tag[at..].find('"')?;
-        Some(tag[at..at + end].to_string())
-    };
+    attribute(manifest_app(manifest, app)?, "Executable").map(|e| e.replace('/', "\\"))
+}
+
+/// The small logo of an app in a package manifest, as it is named there.
+pub(crate) fn manifest_logo(manifest: &str, app: &str) -> Option<String> {
+    attribute(manifest_app(manifest, app)?, "Square44x44Logo").map(|e| e.replace('/', "\\"))
+}
+
+/// The part of a package manifest that is about one of its apps.
+fn manifest_app<'a>(manifest: &'a str, app: &str) -> Option<&'a str> {
     let mut rest = manifest;
     while let Some(start) = rest.find("<Application ") {
-        let tag_end = rest[start..].find('>')? + start;
-        let tag = &rest[start..tag_end];
+        rest = &rest[start..];
+        let tag = &rest[..rest.find('>')?];
         if attribute(tag, "Id").as_deref() == Some(app) {
-            return attribute(tag, "Executable").map(|e| e.replace('/', "\\"));
+            return Some(&rest[..rest.find("</Application>").unwrap_or(tag.len())]);
         }
-        rest = &rest[tag_end..];
+        rest = &rest[tag.len()..];
     }
     None
+}
+
+/// The first attribute of this name.
+fn attribute(xml: &str, name: &str) -> Option<String> {
+    let at = xml
+        .match_indices(&format!("{name}=\""))
+        .find(|(at, _)| xml[..*at].ends_with(char::is_whitespace))?
+        .0
+        + name.len()
+        + 2;
+    let end = xml[at..].find('"')?;
+    Some(xml[at..at + end].to_string())
 }
 
 #[cfg(test)]
@@ -436,12 +523,41 @@ mod tests {
 
     /// Prints what the Apps folder lacks on this computer.
     #[test]
+    fn follows_updated_packages() {
+        let old = r"C:\Program Files\WindowsApps\Some.App_1.2.0.0_x64__0123456789abc\app\x.exe";
+        assert_eq!(
+            super::in_package(old),
+            Some(("Some.App_0123456789abc".into(), r"app\x.exe"))
+        );
+        assert_eq!(super::in_package(r"C:\Program Files\x\x.exe"), None);
+        // One that is not installed is nowhere.
+        assert_eq!(super::moved_program(std::path::Path::new(old)), None);
+    }
+
+    #[test]
+    fn tells_apps_that_are_gone() {
+        let here = std::env::current_exe().unwrap();
+        assert!(!super::is_gone("Some.App", Some(&here)));
+        assert!(super::is_gone(
+            "Some.App",
+            Some(&here.with_extension("gone"))
+        ));
+        // Nothing known, or on the network: kept.
+        assert!(!super::is_gone("Some.App", None));
+        assert!(!super::is_gone(
+            "x",
+            Some(std::path::Path::new(r"\\server\share\x.exe"))
+        ));
+        assert!(super::is_gone("No.Such.App_0123456789abc!App", None));
+    }
+
+    #[test]
     #[ignore = "reads this computer's Start menu"]
     fn lists_missing_shortcuts() {
         let start = std::time::Instant::now();
-        let (listed, known) = super::apps_folder().unwrap();
+        let (listed, mut known) = super::apps_folder().unwrap();
         let folder = start.elapsed();
-        for app in super::missing_shortcuts(&listed, known) {
+        for app in super::missing_shortcuts(&listed, &mut known) {
             let exe = super::executable_of(&app.target);
             println!("{} | {} | {exe:?}", app.name, app.target.display());
         }

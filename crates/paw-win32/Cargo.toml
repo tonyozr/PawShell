@@ -12,6 +12,7 @@ paw-core.workspace = true
 paw-pointer.workspace = true
 paw-wallpaper.workspace = true
 anyhow.workspace = true
+image.workspace = true
 log.workspace = true
 windows-core.workspace = true
 windows-numerics = "0.3"
@@ -36,6 +37,7 @@ windows = { workspace = true, features = [
     "UI_Notifications",
     "UI_Notifications_Management",
     "ApplicationModel",
+    "Management_Deployment",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
@@ -92,4 +94,3 @@ async-channel.workspace = true
 
 [dev-dependencies]
 env_logger.workspace = true
-image.workspace = true

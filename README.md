@@ -13,6 +13,10 @@ platforms; Windows is the platform the project grew up on.
   that run without a window too, on Windows), floating above
   all windows without reserving space. Click to focus (or cycle windows),
   middle-click for a new instance, right-click for windows / pin / hide / quit.
+- **Apps**: every installed app in one grid, those you use more first. Type
+  to find apps and files, or pick a category. Right-click an app to keep it
+  in the dock, show it in its folder, or hide it, alone or with everything in
+  its menu folder.
 
 ## Run
 
@@ -318,6 +322,16 @@ blur = true
 # on one to move them there), and the Trash after them.
 folders = ['C:\Users\me\Downloads']
 trash = true
+
+[apps]
+# Put the apps used more first (else all are by name), as the system counts
+# them, and find files too.
+frequent = true
+files = true
+# Hidden from the Apps window: apps, by what starts them, and whole folders
+# of the menu. A right click there does both, and brings them back.
+hidden = []
+hidden_folders = ['Administrative Tools']
 
 [[dock.pinned]]
 name = "Terminal"

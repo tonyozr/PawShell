@@ -57,6 +57,73 @@ pub(crate) fn app_id_icon(app_id: &str, size: u32) -> Option<IconData> {
     app_icon(HSTRING::from(format!("shell:AppsFolder\\{app_id}")), size)
 }
 
+/// The logo in a Store app's package, for when Windows gives no icon
+/// (`app_id`: `<family>!<app>`).
+fn package_logo(app_id: &str, size: u32) -> Option<IconData> {
+    let (family, app) = app_id.split_once('!')?;
+    let package = crate::apps::package_path(family)?;
+    let manifest = std::fs::read_to_string(package.join("AppxManifest.xml")).ok()?;
+    let logo = package.join(crate::apps::manifest_logo(&manifest, app)?);
+    // The manifest names a picture that is there in many sizes.
+    let names: Vec<String> = std::fs::read_dir(logo.parent()?)
+        .ok()?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let best = best_logo(&names, logo.file_stem()?.to_str()?, size)?;
+    let mut picture = image::open(logo.with_file_name(best)).ok()?;
+    if picture.width() > size {
+        picture = picture.resize(size, size, image::imageops::FilterType::Lanczos3);
+    }
+    let picture = picture.to_rgba8();
+    let (width, height) = picture.dimensions();
+    let mut bgra = picture.into_raw();
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Some(IconData {
+        width,
+        height,
+        bgra,
+    })
+}
+
+/// Of the files of a logo (`Logo.targetsize-48_altform-unplated.png`,
+/// `Logo.scale-200.png`), the smallest one that is `size` px, else the
+/// largest; without a plate if there is one.
+fn best_logo<'a>(names: &'a [String], logo: &str, size: u32) -> Option<&'a str> {
+    /// What the logo is at scale 100.
+    const SIDE: u32 = 44;
+    let of = |name: &str| -> Option<(bool, i64, bool)> {
+        let lower = name.to_ascii_lowercase();
+        let rest = lower
+            .strip_prefix(&logo.to_ascii_lowercase())?
+            .strip_suffix(".png")?;
+        if !(rest.is_empty() || rest.starts_with('.')) || rest.contains("contrast-") {
+            return None;
+        }
+        let number = |key: &str| -> Option<u32> {
+            let at = rest.find(key)? + key.len();
+            let digits = rest[at..].split(|c: char| !c.is_ascii_digit()).next()?;
+            digits.parse().ok()
+        };
+        let side = number("targetsize-")
+            .or_else(|| Some(number("scale-")? * SIDE / 100))
+            .unwrap_or(SIDE);
+        let enough = side >= size;
+        let near = if enough {
+            -i64::from(side)
+        } else {
+            side.into()
+        };
+        Some((enough, near, rest.contains("altform-unplated")))
+    };
+    (names.iter())
+        .filter_map(|name| Some((of(name)?, name.as_str())))
+        .max_by_key(|(fit, _)| *fit)
+        .map(|(_, name)| name)
+}
+
 /// How long the Apps folder may take for one icon (usually 10 to 100 ms).
 const APP_ICON_WAIT: Duration = Duration::from_secs(3);
 
@@ -66,8 +133,17 @@ static STUCK: AtomicUsize = AtomicUsize::new(0);
 /// An icon from the Apps folder. Windows' code behind it (appresolver.dll)
 /// sometimes waits for its own background work forever, whatever thread
 /// asks: so each request has a thread of its own and a time limit, and
-/// while one is stuck no more are made.
+/// while one is stuck no more are made. Store apps' logos are then taken
+/// from their packages.
 fn app_icon(parsing_name: HSTRING, size: u32) -> Option<IconData> {
+    let name = parsing_name.to_string();
+    shell_app_icon(parsing_name, size).or_else(|| {
+        let id = crate::apps::folder_id(Path::new(&name))?;
+        package_logo(id, size)
+    })
+}
+
+fn shell_app_icon(parsing_name: HSTRING, size: u32) -> Option<IconData> {
     #[derive(Default)]
     struct Request {
         answer: Option<Option<IconData>>,
@@ -456,5 +532,45 @@ fn make_hicon(icon: &IconData) -> Option<HICON> {
         let _ = DeleteObject(HGDIOBJ(color.0));
         let _ = DeleteObject(HGDIOBJ(mask.0));
         made.ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn picks_a_logo() {
+        let names = |list: &[&str]| -> Vec<String> { list.iter().map(|n| n.to_string()).collect() };
+        let all = names(&[
+            "Logo.scale-400.png",
+            "Logo.targetsize-48_altform-unplated.png",
+            "Logo.targetsize-256.png",
+            "Logo.targetsize-256_altform-unplated.png",
+            "Logo.targetsize-256_contrast-black.png",
+            "LogoWide.targetsize-256.png",
+        ]);
+        let best = |size| super::best_logo(&all, "Logo", size);
+        assert_eq!(best(48), Some("Logo.targetsize-48_altform-unplated.png"));
+        assert_eq!(best(128), Some("Logo.scale-400.png"));
+        assert_eq!(best(200), Some("Logo.targetsize-256_altform-unplated.png"));
+        // None that large: the largest.
+        assert_eq!(best(512), Some("Logo.targetsize-256_altform-unplated.png"));
+        assert_eq!(
+            super::best_logo(&names(&["logo.png"]), "Logo", 128),
+            Some("logo.png")
+        );
+        assert_eq!(super::best_logo(&all, "Other", 128), None);
+    }
+
+    #[test]
+    #[ignore = "looks at the apps of this computer"]
+    fn logos_of_packages() {
+        for id in [
+            "Microsoft.SecHealthUI_8wekyb3d8bbwe!SecHealthUI",
+            "Microsoft.WindowsStore_8wekyb3d8bbwe!App",
+        ] {
+            let icon = super::package_logo(id, 128).unwrap();
+            assert_eq!((icon.width, icon.height), (128, 128), "{id}");
+            assert!(!icon.is_fully_transparent(), "{id}");
+        }
     }
 }
