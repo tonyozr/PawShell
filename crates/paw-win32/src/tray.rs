@@ -579,6 +579,7 @@ pub fn click(id: u64, kind: TrayClick) {
         let mut cursor = POINT::default();
         if GetCursorPos(&mut cursor).is_ok() {
             place_at_click(id, cursor);
+            crate::popups::keep_below(pid, cursor);
         }
         let post = |mouse: u32| {
             let (wparam, lparam) = if owner.version >= 4 {

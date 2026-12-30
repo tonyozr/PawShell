@@ -422,7 +422,9 @@ dragged out of the panel.
   `menubar.status_order` and changed by dragging them.
   `Shell_NotifyIconGetRect` is answered with where the icon or its tile was
   last drawn, or the point of the click if that was elsewhere: Tauri apps
-  ignore clicks on their icon without it.
+  ignore clicks on their icon without it. A menu that opens upwards, made
+  for a taskbar at the bottom, is moved from the top of the screen to under
+  the pointer (`paw-win32/src/popups.rs`).
 - **Sound** (`paw-win32/src/audio.rs`): Core Audio for volume and mute of the
   default output; the output is switched through `IPolicyConfig` (the
   undocumented interface Windows' own settings use).
