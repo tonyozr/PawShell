@@ -7,6 +7,10 @@
 //! 64-bit apps send the same layout. Explorer's taskbar is that window
 //! normally; without Explorer, PawShell creates one and shows the icons in
 //! the menu bar. Clicks go back as the app's callback message.
+//!
+//! `Shell_NotifyIconGetRect` asks the same window where an icon is
+//! (`dwData == 3`). Some apps ignore clicks on their icon without an answer
+//! (Tauri's `tray-icon`), so the UI reports where it draws each one.
 
 /// Size asked for a sharper copy of an icon (twice the 16 px it is shown at).
 const LARGE_ICON_SIZE: i32 = 32;
@@ -20,6 +24,7 @@ use std::sync::Mutex;
 
 use paw_core::{EventSender, Notification, NotificationTarget, ShellEvent, TrayClick, TrayIcon};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -73,6 +78,23 @@ struct TrayNotifyData {
     data: NotifyIconData32,
 }
 
+/// `Shell_NotifyIconGetRect`'s question, as it travels in `WM_COPYDATA`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IconIdentifier32 {
+    signature: u32,
+    /// What to tell: [`ASKS_ORIGIN`] or [`ASKS_SIZE`].
+    message: u32,
+    cb_size: u32,
+    padding: u32,
+    hwnd: u32,
+    uid: u32,
+    guid: [u8; 16],
+}
+
+const ASKS_ORIGIN: u32 = 1;
+const ASKS_SIZE: u32 = 2;
+
 /// What we remember about an icon to send clicks back.
 #[derive(Clone, Copy)]
 struct Owner {
@@ -111,6 +133,10 @@ thread_local! {
 
 /// Owners by icon id, readable from the UI thread for clicks.
 static OWNERS: Mutex<Option<HashMap<u64, Owner>>> = Mutex::new(None);
+
+/// Where the icons are on the screen (pixels), by icon id: as last drawn, or
+/// where the click was if that is elsewhere.
+static PLACES: Mutex<Option<HashMap<u64, RECT>>> = Mutex::new(None);
 
 /// Creates the `Shell_TrayWnd` window on its own thread. Call only when no
 /// other shell provides one.
@@ -203,8 +229,16 @@ unsafe extern "system" fn wnd_proc(
                     return LRESULT(ok as isize);
                 }
             }
-            // AppBar messages (dwData 0) and icon-rect queries (3): not
-            // supported; answer "no".
+            if copy.dwData == 3 && copy.cbData as usize >= std::mem::size_of::<IconIdentifier32>() {
+                let asked =
+                    unsafe { std::ptr::read_unaligned(copy.lpData as *const IconIdentifier32) };
+                if asked.signature == SIGNATURE {
+                    let place =
+                        HOST.with(|h| h.borrow().as_ref().and_then(|host| host.place(&asked)));
+                    return LRESULT(place.unwrap_or(0));
+                }
+            }
+            // AppBar messages (dwData 0): not supported; answer "no".
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == SWEEP_TIMER => {
@@ -222,13 +256,31 @@ unsafe extern "system" fn wnd_proc(
 impl Host {
     fn find(&self, data: &NotifyIconData32) -> Option<u64> {
         let guid = (data.flags & NIF_GUID != 0).then_some(data.guid);
+        self.find_by(data.hwnd, data.uid, guid)
+    }
+
+    fn find_by(&self, hwnd: u32, uid: u32, guid: Option<[u8; 16]>) -> Option<u64> {
         self.entries
             .iter()
             .find(|(_, e)| match (guid, e.guid) {
                 (Some(g), Some(eg)) => g == eg,
-                _ => e.owner.hwnd == data.hwnd && e.owner.uid == data.uid,
+                _ => e.owner.hwnd == hwnd && e.owner.uid == uid,
             })
             .map(|(id, _)| *id)
+    }
+
+    /// An icon's origin or size, packed as the shell expects it.
+    /// `None` for icons not known or not drawn yet.
+    fn place(&self, asked: &IconIdentifier32) -> Option<isize> {
+        let guid = (asked.guid != [0; 16]).then_some(asked.guid);
+        let id = self.find_by(asked.hwnd, asked.uid, guid)?;
+        let place = PLACES.lock().unwrap().as_ref()?.get(&id).copied()?;
+        let (x, y) = match asked.message {
+            ASKS_ORIGIN => (place.left, place.top),
+            ASKS_SIZE => (place.right - place.left, place.bottom - place.top),
+            _ => return None,
+        };
+        Some(((x as u16 as u32) | ((y as u16 as u32) << 16)) as isize)
     }
 
     fn handle(&mut self, message: u32, data: &NotifyIconData32) -> bool {
@@ -422,6 +474,9 @@ impl Host {
             if let Some(owners) = OWNERS.lock().unwrap().as_mut() {
                 owners.remove(&id);
             }
+            if let Some(places) = PLACES.lock().unwrap().as_mut() {
+                places.remove(&id);
+            }
             if entry.shown {
                 let _ = self.events.send_blocking(ShellEvent::TrayRemoved(id));
             }
@@ -448,6 +503,58 @@ pub fn owner_pid(id: u64) -> Option<u32> {
     Some(crate::process::window_pid(crate::hwnd(owner.hwnd as u64))).filter(|pid| *pid != 0)
 }
 
+/// Remembers where icon `id` is drawn: `rect` is left, top, right, bottom in
+/// pixels of `window`'s client area.
+pub fn set_place(id: u64, window: isize, rect: [i32; 4]) {
+    let mut origin = POINT::default();
+    if !unsafe { ClientToScreen(HWND(window as *mut _), &mut origin) }.as_bool() {
+        return;
+    }
+    let [left, top, right, bottom] = rect;
+    store_place(
+        id,
+        RECT {
+            left: origin.x + left,
+            top: origin.y + top,
+            right: origin.x + right,
+            bottom: origin.y + bottom,
+        },
+    );
+}
+
+fn store_place(id: u64, place: RECT) {
+    // Not one of ours (an icon of the X server), or gone already.
+    let owners = OWNERS.lock().unwrap();
+    if owners.as_ref().is_some_and(|o| o.contains_key(&id)) {
+        PLACES
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(id, place);
+    }
+}
+
+/// The icon is where it was clicked, if it was not drawn there last (never
+/// drawn, or shown in several places).
+fn place_at_click(id: u64, at: POINT) {
+    let known = PLACES.lock().unwrap().as_ref().is_some_and(|places| {
+        places
+            .get(&id)
+            .is_some_and(|p| (p.left..p.right).contains(&at.x) && (p.top..p.bottom).contains(&at.y))
+    });
+    if !known {
+        store_place(
+            id,
+            RECT {
+                left: at.x,
+                top: at.y,
+                right: at.x + 1,
+                bottom: at.y + 1,
+            },
+        );
+    }
+}
+
 /// Sends a click on icon `id` to its application.
 pub fn click(id: u64, kind: TrayClick) {
     let Some(owner) = OWNERS
@@ -470,7 +577,9 @@ pub fn click(id: u64, kind: TrayClick) {
         let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid);
 
         let mut cursor = POINT::default();
-        let _ = GetCursorPos(&mut cursor);
+        if GetCursorPos(&mut cursor).is_ok() {
+            place_at_click(id, cursor);
+        }
         let post = |mouse: u32| {
             let (wparam, lparam) = if owner.version >= 4 {
                 (
@@ -607,6 +716,51 @@ mod tests {
         // NOTIFYICONDATAW with 32-bit handles, as Shell_NotifyIcon sends it.
         assert_eq!(std::mem::size_of::<NotifyIconData32>(), 956);
         assert_eq!(std::mem::size_of::<TrayNotifyData>(), 964);
+        assert_eq!(std::mem::size_of::<IconIdentifier32>(), 40);
+    }
+
+    #[test]
+    fn tells_where_an_icon_is() {
+        let (tx, _rx) = async_channel::unbounded();
+        let mut host = Host {
+            events: tx,
+            entries: HashMap::new(),
+            // Not an id of the other tests: places are shared.
+            next_id: 1000,
+            exe_icons: HashMap::new(),
+        };
+        host.handle(NIM_ADD, &data(5, NIF_MESSAGE, ""));
+        let ask = |host: &Host, uid, message| {
+            host.place(&IconIdentifier32 {
+                signature: SIGNATURE,
+                message,
+                cb_size: 40,
+                padding: 0,
+                hwnd: 0x1234,
+                uid,
+                guid: [0; 16],
+            })
+        };
+        assert_eq!(ask(&host, 5, ASKS_ORIGIN), None);
+
+        let drawn = RECT {
+            left: -20,
+            top: 4,
+            right: 10,
+            bottom: 28,
+        };
+        store_place(1000, drawn);
+        // A click on it changes nothing, one elsewhere moves it there.
+        place_at_click(1000, POINT { x: 0, y: 10 });
+        assert_eq!(ask(&host, 5, ASKS_ORIGIN), Some(0x0004_ffec));
+        assert_eq!(ask(&host, 5, ASKS_SIZE), Some(0x0018_001e));
+        assert_eq!(ask(&host, 6, ASKS_ORIGIN), None);
+        place_at_click(1000, POINT { x: 100, y: 200 });
+        assert_eq!(ask(&host, 5, ASKS_ORIGIN), Some(0x00c8_0064));
+
+        host.handle(NIM_DELETE, &data(5, 0, ""));
+        store_place(1000, drawn);
+        assert!(!PLACES.lock().unwrap().as_ref().unwrap().contains_key(&1000));
     }
 
     #[test]

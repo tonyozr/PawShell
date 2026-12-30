@@ -420,6 +420,9 @@ dragged out of the panel.
   icon is just that), toned down until hovered. Each icon has a stable key
   (`exe#uid` / `exe#{guid}`); the order of status items is kept in
   `menubar.status_order` and changed by dragging them.
+  `Shell_NotifyIconGetRect` is answered with where the icon or its tile was
+  last drawn, or the point of the click if that was elsewhere: Tauri apps
+  ignore clicks on their icon without it.
 - **Sound** (`paw-win32/src/audio.rs`): Core Audio for volume and mute of the
   default output; the output is switched through `IPolicyConfig` (the
   undocumented interface Windows' own settings use).

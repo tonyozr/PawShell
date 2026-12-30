@@ -1068,6 +1068,28 @@ pub fn tray_click(id: u64, kind: paw_core::TrayClick, window: &gpui::Window) {
     let _ = (id, kind, window);
 }
 
+/// Laid over a tray icon, tells its app where on the screen it is.
+pub fn tray_place(id: u64) -> impl gpui::IntoElement {
+    use gpui::Styled as _;
+    gpui::canvas(
+        move |bounds, window, _| {
+            #[cfg(windows)]
+            if let NativeHandle::Win32(native) = native_handle(window) {
+                let scale = window.scale_factor();
+                let px = |v: gpui::Pixels| (f32::from(v) * scale).round() as i32;
+                let rect = [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()];
+                paw_win32::tray::set_place(id, native, rect.map(px));
+            }
+            let _ = (id, bounds, window);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 /// Tells whether the menu asked of a tray icon is open. Menus we draw
 /// ourselves are not its business (`menu::any_open`).
 pub struct TrayMenuWatch {

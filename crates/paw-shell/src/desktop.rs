@@ -1526,6 +1526,7 @@ impl Render for DesktopView {
                             Some(icon) => img(icon.clone()).size(px(16.)).into_any_element(),
                             None => div().size(px(16.)).into_any_element(),
                         })
+                        .child(platform::tray_place(id))
                         // A click, not a press: a press may start a drag.
                         .on_click(move |event: &ClickEvent, window, cx| {
                             if event.is_right_click() {

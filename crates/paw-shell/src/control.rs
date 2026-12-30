@@ -1080,6 +1080,7 @@ impl ControlCenter {
                     }
                 })),
             TileKind::Tray { id, .. } => element
+                .child(platform::tray_place(id))
                 .on_click(cx.listener(move |view, event: &ClickEvent, window, _| {
                     if event.is_right_click() || view.resizing.is_some() {
                         return;
