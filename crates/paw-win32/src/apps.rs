@@ -17,15 +17,33 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{GUID, HSTRING, Interface, PWSTR};
 
-pub(crate) fn roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Ok(data) = std::env::var("ProgramData") {
-        roots.push(Path::new(&data).join(r"Microsoft\Windows\Start Menu\Programs"));
+/// The Start menu's folders: for all users, and the user's own.
+fn menus() -> Vec<PathBuf> {
+    ["ProgramData", "APPDATA"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .map(|data| Path::new(&data).join(r"Microsoft\Windows\Start Menu"))
+        .collect()
+}
+
+/// Everything in the Start menu, unmerged: see [`scan_menus`].
+pub(crate) fn start_menu() -> Vec<AppEntry> {
+    scan_menus(&menus())
+}
+
+/// What is in the menus' `Programs` folders, then what is beside those:
+/// some installers put their shortcuts there. `Programs` itself is not a
+/// folder of the result.
+fn scan_menus(menus: &[PathBuf]) -> Vec<AppEntry> {
+    const PROGRAMS: &str = "Programs";
+    let mut out = Vec::new();
+    for menu in menus {
+        out.extend(scan(&menu.join(PROGRAMS), 0, None));
     }
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        roots.push(Path::new(&appdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+    for menu in menus {
+        out.extend(scan(menu, 0, Some(PROGRAMS)));
     }
-    roots
+    out
 }
 
 /// Every launchable app, flat and sorted: the shell's Apps folder (what
@@ -81,9 +99,7 @@ fn missing_shortcuts(
     let mut known: HashSet<Started> = programs.values().cloned().collect();
     let names: HashSet<String> = listed.iter().map(|a| a.name.to_lowercase()).collect();
     let mut shortcuts = Vec::new();
-    for root in roots() {
-        flatten(scan(&root, 0), &mut shortcuts);
-    }
+    flatten(start_menu(), &mut shortcuts);
     shortcuts.retain_mut(|app| {
         if !has_extension(&app.target, &["lnk"]) || names.contains(&app.name.to_lowercase()) {
             return false;
@@ -256,13 +272,12 @@ fn has_package(family: &str) -> bool {
 /// uninstallers, help files and similar clutter left out.
 pub fn installed() -> Vec<AppEntry> {
     let mut all = Vec::new();
-    for root in roots() {
-        merge(&mut all, scan(&root, 0));
-    }
+    merge(&mut all, start_menu());
     finish(all)
 }
 
-pub(crate) fn scan(dir: &Path, depth: usize) -> Vec<AppEntry> {
+/// The apps in a folder and those in it, but for its folder `skip`.
+fn scan(dir: &Path, depth: usize, skip: Option<&str>) -> Vec<AppEntry> {
     let mut out = Vec::new();
     let Ok(read) = std::fs::read_dir(dir) else {
         return out;
@@ -277,8 +292,9 @@ pub(crate) fn scan(dir: &Path, depth: usize) -> Vec<AppEntry> {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         if kind.is_dir() {
-            if depth < 3 && name != "Startup" {
-                let children = scan(&path, depth + 1);
+            if depth < 3 && name != "Startup" && !skip.is_some_and(|s| name.eq_ignore_ascii_case(s))
+            {
+                let children = scan(&path, depth + 1, None);
                 if !children.is_empty() {
                     out.push(AppEntry {
                         name: path.file_name().unwrap().to_string_lossy().into_owned(),
@@ -587,6 +603,35 @@ mod tests {
         ] {
             assert!(!names_app(args), "{args}");
         }
+    }
+
+    #[test]
+    fn finds_shortcuts_beside_programs() {
+        let dir = std::env::temp_dir().join(format!("paw-start-menu-{}", std::process::id()));
+        let menus = [dir.join("all"), dir.join("own")];
+        for file in [
+            r"all\Loose.lnk",
+            r"all\Kit\Beside.lnk",
+            r"own\Programs\Usual.lnk",
+            r"own\Programs\Kit\Programs\Deep.lnk",
+        ] {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let found = super::scan_menus(&menus);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let mut top: Vec<_> = found.iter().map(|e| e.name.as_str()).collect();
+        top[..2].sort();
+        top[2..].sort();
+        // `Programs` first, and not as a folder.
+        assert_eq!(top, ["Kit", "Usual", "Kit", "Loose"]);
+        let mut flat = Vec::new();
+        super::flatten(found, &mut flat);
+        let mut names: Vec<_> = flat.iter().map(|e| e.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Beside", "Deep", "Loose", "Usual"]);
     }
 
     #[test]

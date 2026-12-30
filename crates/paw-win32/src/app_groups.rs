@@ -38,21 +38,19 @@ pub fn folders(
         apps.iter().map(|a| (a.name.to_lowercase(), a)).collect();
     let by_start: HashMap<&Started, &PathBuf> = programs.iter().map(|(t, s)| (s, t)).collect();
     let mut found: HashMap<PathBuf, (PathBuf, Vec<String>)> = HashMap::new();
-    for root in apps::roots() {
-        in_folders(apps::scan(&root, 0), &mut Vec::new(), &mut |link, path| {
-            let target = by_name
-                .get(&link.name.to_lowercase())
-                .map(|app| app.target.clone())
-                .or_else(|| {
-                    let start = apps::started(&apps::shell_item(&link.target)?)?;
-                    by_start.get(&start).map(|t| (*t).clone())
-                });
-            if let Some(target) = target {
-                let here = (link.target.clone(), path.to_vec());
-                found.entry(target).or_insert(here);
-            }
-        });
-    }
+    in_folders(apps::start_menu(), &mut Vec::new(), &mut |link, path| {
+        let target = by_name
+            .get(&link.name.to_lowercase())
+            .map(|app| app.target.clone())
+            .or_else(|| {
+                let start = apps::started(&apps::shell_item(&link.target)?)?;
+                by_start.get(&start).map(|t| (*t).clone())
+            });
+        if let Some(target) = target {
+            let here = (link.target.clone(), path.to_vec());
+            found.entry(target).or_insert(here);
+        }
+    });
     found
 }
 
