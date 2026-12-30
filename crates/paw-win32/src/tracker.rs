@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use paw_core::{
     AppId, BackendKind, EventSender, IconData, MenuOpen, ShellEvent, WindowBackend, WindowId,
@@ -24,7 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, w};
 
 use crate::desktops::{self, Place};
-use crate::{from_wide, hwnd, icon, menu, process};
+use crate::system::hosted_app;
+use crate::{from_wide, hwnd, icon, menu, process, programs};
 
 /// Window classes that are never app windows.
 const IGNORED_CLASSES: &[&str] = &[
@@ -63,6 +64,8 @@ pub fn start(events: EventSender, skip_exes: Vec<String>) -> anyhow::Result<Win3
                 own_pid: unsafe { GetCurrentProcessId() },
                 windows: HashMap::new(),
                 processes: HashMap::new(),
+                marked: HashMap::new(),
+                framed: HashMap::new(),
                 active: None,
             };
             TRACKER.with(|t| *t.borrow_mut() = Some(state));
@@ -89,12 +92,26 @@ struct ProcessInfo {
     name: String,
 }
 
+impl ProcessInfo {
+    fn of(path: PathBuf) -> Self {
+        ProcessInfo {
+            app: AppId::win32_exe(&path.to_string_lossy()),
+            name: process::app_display_name(&path),
+            path,
+        }
+    }
+}
+
 struct Tracker {
     events: EventSender,
     skip_exes: HashSet<String>,
     own_pid: u32,
     windows: HashMap<isize, WindowInfo>,
     processes: HashMap<u32, Option<ProcessInfo>>,
+    /// Programs windows say they belong to; `None`: not to be taken so.
+    marked: HashMap<PathBuf, Option<ProcessInfo>>,
+    /// Store apps in frames, by their ids.
+    framed: HashMap<String, ProcessInfo>,
     active: Option<WindowId>,
 }
 
@@ -278,19 +295,22 @@ impl Tracker {
         }
         // A Store app's frame shown before its app is in it (Settings, for
         // a second or so) was taken for ApplicationFrameHost's own: nothing
-        // tells when the app moves in, so look again.
-        let frames: Vec<isize> = self
+        // tells when the app moves in, so look again. Nor when a window
+        // says which app it is of, which may be after it is shown.
+        let unsettled: Vec<isize> = self
             .windows
             .iter()
-            .filter(|(_, info)| {
-                info.exe_path
-                    .as_ref()
-                    .and_then(|p| p.file_name())
-                    .is_some_and(|n| n.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
+            .filter(|&(&h, info)| {
+                info.exe_path.as_ref().is_some_and(|path| {
+                    path.file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
+                        || other_program(HWND(h as *mut _), path).is_some()
+                        || (!info.app.is_win32_app() && hosted_app(h as usize as u64).is_some())
+                })
             })
             .map(|(&h, _)| h)
             .collect();
-        for h in frames {
+        for h in unsettled {
             self.refresh(HWND(h as *mut _));
         }
         let live: HashSet<u32> = self
@@ -432,9 +452,25 @@ impl Tracker {
             });
         }
         let host_path = self.process(pid)?.path.clone();
+        // A Store app's frame says whose it is from the start; the app itself
+        // is in it only a second later, and not while it is minimized.
+        if let Some(framed) = frame_app(window, &host_path).and_then(|id| self.framed(&id)) {
+            return Some(WindowInfo {
+                id: WindowId {
+                    backend: BackendKind::Win32,
+                    raw: window.0 as usize as u64,
+                },
+                app: framed.app.clone(),
+                app_name: framed.name.clone(),
+                title: window_title(window),
+                minimized: unsafe { IsIconic(window).as_bool() },
+                elsewhere,
+                exe_path: Some(framed.path.clone()),
+            });
+        }
         let app_pid = process::effective_pid(window, pid, &host_path);
         let process = self.process(app_pid)?;
-        let (app, app_name, exe_path) = (
+        let (mut app, mut app_name, mut exe_path) = (
             process.app.clone(),
             process.name.clone(),
             process.path.clone(),
@@ -445,6 +481,29 @@ impl Tracker {
             .unwrap_or_default();
         if self.skip_exes.contains(&exe_name) {
             return None;
+        }
+        // An app inside another's program.
+        if let Some(hosted) = hosted_app(window.0 as usize as u64) {
+            let title = window_title(window);
+            return Some(WindowInfo {
+                id: WindowId {
+                    backend: BackendKind::Win32,
+                    raw: window.0 as usize as u64,
+                },
+                app: hosted.app,
+                app_name: hosted.name.unwrap_or_else(|| title.clone()),
+                title,
+                minimized: unsafe { IsIconic(window).as_bool() },
+                elsewhere,
+                exe_path: Some(hosted.program),
+            });
+        }
+        // One of several programs that make up an app (Steam's windows are
+        // its web helper's): grouped as the taskbar does.
+        if let Some(marked) = self.marked(window, &exe_path) {
+            app = marked.app.clone();
+            app_name = marked.name.clone();
+            exe_path = marked.path.clone();
         }
         Some(WindowInfo {
             id: WindowId {
@@ -465,14 +524,44 @@ impl Tracker {
             .entry(pid)
             .or_insert_with(|| {
                 let path = process::image_path(pid)?;
-                Some(ProcessInfo {
-                    app: AppId::win32_exe(&path.to_string_lossy()),
-                    name: process::app_display_name(&path),
-                    path,
-                })
+                Some(ProcessInfo::of(path))
             })
             .as_ref()
     }
+
+    /// The Store app of this id.
+    fn framed(&mut self, id: &str) -> Option<&ProcessInfo> {
+        // An update moves its program.
+        if (self.framed.get(id)).is_none_or(|known| !known.path.is_file()) {
+            let program = crate::apps::packaged_executable(id)?;
+            self.framed.insert(id.to_string(), ProcessInfo::of(program));
+        }
+        self.framed.get(id)
+    }
+
+    /// The app a window of `path`'s process says it is of, if another.
+    fn marked(&mut self, window: HWND, path: &Path) -> Option<&ProcessInfo> {
+        let program = other_program(window, path)?;
+        self.marked
+            .entry(program)
+            .or_insert_with_key(|program| {
+                programs::tells(program).then(|| ProcessInfo::of(program.clone()))
+            })
+            .as_ref()
+    }
+}
+
+/// The id of the Store app a frame of ApplicationFrameHost's (`host`) is for.
+fn frame_app(window: HWND, host: &Path) -> Option<String> {
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    process::is_frame_host(host)
+        .then(|| crate::system::window_property(window, &PKEY_AppUserModel_ID))?
+}
+
+/// The program a window says it is of, if not `path`, its process's.
+fn other_program(window: HWND, path: &Path) -> Option<PathBuf> {
+    crate::system::marked_program(window)
+        .filter(|p| !p.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
 }
 
 fn top_level_windows() -> Vec<HWND> {
@@ -508,27 +597,13 @@ pub(crate) fn badged_icon(window: HWND) -> Option<IconData> {
 /// AppUserModelID is `PawShell.X11.<class>` (the taskbar gives it a button
 /// of its own by that), its relaunch name the class as the client wrote it.
 fn x11_class(window: HWND) -> Option<String> {
+    use crate::system::window_property;
     use windows::Win32::Storage::EnhancedStorage::{
         PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchDisplayNameResource,
     };
-    use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
-    use windows::Win32::UI::Shell::PropertiesSystem::{
-        IPropertyStore, SHGetPropertyStoreForWindow,
-    };
-    unsafe {
-        let store = SHGetPropertyStoreForWindow::<IPropertyStore>(window).ok()?;
-        let read = |key| -> Option<String> {
-            let value = store.GetValue(key).ok()?;
-            let text = PropVariantToStringAlloc(&value).ok()?;
-            let out = text.to_string().ok();
-            CoTaskMemFree(Some(text.0 as *const _));
-            out.filter(|s| !s.is_empty())
-        };
-        let id = read(&PKEY_AppUserModel_ID)?;
-        let class = id.strip_prefix("PawShell.X11.")?.to_string();
-        Some(read(&PKEY_AppUserModel_RelaunchDisplayNameResource).unwrap_or(class))
-    }
+    let id = window_property(window, &PKEY_AppUserModel_ID)?;
+    let class = id.strip_prefix("PawShell.X11.")?.to_string();
+    Some(window_property(window, &PKEY_AppUserModel_RelaunchDisplayNameResource).unwrap_or(class))
 }
 
 fn window_title(window: HWND) -> String {
@@ -629,8 +704,28 @@ impl WindowBackend for Win32Backend {
 
     fn force_quit(&self, window: WindowId) {
         let h = hwnd(window.raw);
+        // Its process is another app's: only the window can go.
+        if hosted_app(window.raw).is_some() {
+            self.close(window);
+            return;
+        }
         let host_pid = process::window_pid(h);
-        // A Store app's frame belongs to ApplicationFrameHost: end the app.
+        // A Store app's frame belongs to ApplicationFrameHost: end the app,
+        // which is not in it while minimized. Never the host: it has the
+        // other apps' frames too.
+        if let Some(host) = process::image_path(host_pid)
+            && process::is_frame_host(&host)
+            && process::effective_pid(h, host_pid, &host) == host_pid
+        {
+            if let Some(program) =
+                frame_app(h, &host).and_then(|id| crate::apps::packaged_executable(&id))
+            {
+                programs::quit(&program, true);
+            }
+            // The system may have frozen it, which `quit` passes over.
+            self.close(window);
+            return;
+        }
         let pid = process::image_path(host_pid)
             .map(|path| process::effective_pid(h, host_pid, &path))
             .unwrap_or(host_pid);
@@ -654,10 +749,28 @@ impl WindowBackend for Win32Backend {
         if x11_class(h).is_some() || crate::shell_role::is_marked_app_window(h) {
             return icon::window_hicon(h);
         }
+        if let Some(app) = hosted_app(window.raw) {
+            // Its own, or its Apps folder entry's.
+            let path = app.icon.unwrap_or(app.program);
+            return icon::file_icon(&path, size).or_else(|| icon::window_hicon(h));
+        }
         let host_pid = process::window_pid(h);
+        if let Some(icon) = process::image_path(host_pid)
+            .and_then(|host| frame_app(h, &host))
+            .and_then(|id| icon::app_id_icon(&id, size))
+        {
+            return Some(icon);
+        }
         let pid = process::image_path(host_pid)
             .map(|path| process::effective_pid(h, host_pid, &path))
             .unwrap_or(host_pid);
+        // The app's it says it is of, as it is grouped.
+        let marked = process::image_path(pid)
+            .and_then(|path| other_program(h, &path))
+            .filter(|program| programs::tells(program));
+        if let Some(icon) = marked.and_then(|program| icon::file_icon(&program, size)) {
+            return Some(icon);
+        }
         icon::packaged_app_icon(pid, size)
             .or_else(|| icon::file_icon(&process::image_path(pid)?, size))
             .or_else(|| icon::window_hicon(h))

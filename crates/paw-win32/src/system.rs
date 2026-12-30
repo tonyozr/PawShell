@@ -2,11 +2,13 @@
 
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, PROPERTYKEY, RECT};
 use windows::Win32::Graphics::Gdi::{COLOR_BACKGROUND, GetSysColor};
 use windows::Win32::Storage::FileSystem::SearchPathW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, w};
+
+use paw_core::AppId;
 
 use crate::from_wide;
 
@@ -683,6 +685,120 @@ pub fn relaunch_args(window: u64, exe: &Path) -> Vec<String> {
 
 fn relaunch_command(window: HWND) -> Option<String> {
     use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_RelaunchCommand;
+    window_property(window, &PKEY_AppUserModel_RelaunchCommand)
+}
+
+/// The program a window says it belongs to, whichever process it is of
+/// (Steam's are `steamwebhelper.exe`'s and name `steam.exe`): that of its
+/// relaunch command, which counts only next to an AppUserModelID, as for the
+/// taskbar. Whether there is such a program is not looked at.
+pub(crate) fn marked_program(window: HWND) -> Option<PathBuf> {
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    window_property(window, &PKEY_AppUserModel_ID)?;
+    program_alone(&relaunch_command(window)?)
+}
+
+/// An app of its own whose windows are another program's.
+pub struct HostedApp {
+    pub app: AppId,
+    pub name: Option<String>,
+    /// What starts it: a program whose arguments say which app, or an Apps
+    /// folder entry.
+    pub program: PathBuf,
+    pub icon: Option<PathBuf>,
+}
+
+/// Whether a window of `process` that `command` starts again is of another
+/// app: Claude's artifacts, Chrome's web apps (`chrome_proxy.exe --app-id=…`).
+/// Not when the command starts the program itself: it does so, or tells a
+/// launcher to (Discord's `Update.exe --processStart Discord.exe`,
+/// Sandboxie's `Start.exe`).
+fn is_hosted(process: &Path, command: &[String]) -> bool {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let own = name(process);
+    let Some((launcher, args)) = command.split_first() else {
+        return false;
+    };
+    let launcher = Path::new(launcher);
+    if !launcher.is_absolute() || name(launcher).is_none_or(|n| !n.ends_with(".exe")) {
+        return false;
+    }
+    if name(launcher) == own {
+        // A browser that starts its web apps without a launcher.
+        return args.iter().any(|a| crate::apps::names_app(a));
+    }
+    !args.is_empty() && !args.iter().any(|a| name(Path::new(a)) == own)
+}
+
+/// The app of its own a window is of, as the window tells the taskbar, when
+/// its process is another app's. Such a window has a name and an icon to show
+/// besides its id and command; or only the id, of an app's shortcut (Chrome's
+/// web apps).
+pub fn hosted_app(window: u64) -> Option<HostedApp> {
+    use windows::Win32::Storage::EnhancedStorage::{
+        PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchDisplayNameResource,
+        PKEY_AppUserModel_RelaunchIconResource,
+    };
+    let hwnd = HWND(window as *mut _);
+    let id = window_property(hwnd, &PKEY_AppUserModel_ID)?;
+    let Some(command) = relaunch_command(hwnd) else {
+        let entry = PathBuf::from(format!("shell:AppsFolder\\{id}"));
+        return Some(HostedApp {
+            app: AppId::win32_app(&id),
+            name: Some(crate::apps::hosted_name(&entry)?),
+            program: entry,
+            icon: None,
+        });
+    };
+    let command = split_command_line(&command);
+    let name = window_property(hwnd, &PKEY_AppUserModel_RelaunchDisplayNameResource)?;
+    let icon = window_property(hwnd, &PKEY_AppUserModel_RelaunchIconResource)?;
+    let pid = crate::process::window_pid(hwnd);
+    if !is_hosted(&crate::process::image_path(pid)?, &command)
+        || crate::process::app_user_model_id(pid).is_some_and(|own| own.eq_ignore_ascii_case(&id))
+    {
+        return None;
+    }
+    Some(HostedApp {
+        app: AppId::win32_app(&id),
+        name: Some(name).filter(|name| !name.starts_with('@')),
+        program: command.into_iter().next()?.into(),
+        icon: Some(icon_file(&icon)),
+    })
+}
+
+/// The file of an icon resource (`C:\\app.ico,0`).
+fn icon_file(resource: &str) -> PathBuf {
+    match resource.rsplit_once(',') {
+        Some((file, index)) if index.trim().parse::<i32>().is_ok() => file.into(),
+        _ => resource.into(),
+    }
+}
+
+/// The program of a command that is nothing but its path, in quotes or not
+/// (Steam's has spaces and no quotes). One with arguments may be of a
+/// launcher that stands for many apps: `chrome_proxy.exe --app-id=…`,
+/// `Update.exe --processStart …`, Sandboxie's `Start.exe /box:…`.
+fn program_alone(command: &str) -> Option<PathBuf> {
+    let command = command.trim();
+    let path = command
+        .strip_prefix('"')
+        .and_then(|c| c.strip_suffix('"'))
+        .unwrap_or(command);
+    let program = Path::new(path);
+    // A quote, a second drive or something after the program: arguments.
+    let one = !path.contains('"')
+        && path.matches(':').count() == 1
+        && !path.to_lowercase().contains(".exe ");
+    (one && program.is_absolute()
+        && program
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe")))
+    .then(|| program.to_path_buf())
+}
+
+/// A text among the properties a window has set for the taskbar.
+pub(crate) fn window_property(window: HWND, key: &PROPERTYKEY) -> Option<String> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
     use windows::Win32::UI::Shell::PropertiesSystem::{
@@ -690,7 +806,7 @@ fn relaunch_command(window: HWND) -> Option<String> {
     };
     unsafe {
         let store = SHGetPropertyStoreForWindow::<IPropertyStore>(window).ok()?;
-        let value = store.GetValue(&PKEY_AppUserModel_RelaunchCommand).ok()?;
+        let value = store.GetValue(key).ok()?;
         let text = PropVariantToStringAlloc(&value).ok()?;
         let out = text.to_string().ok();
         CoTaskMemFree(Some(text.0 as *const _));
@@ -762,6 +878,84 @@ pub(crate) fn split_command_line(line: &str) -> Vec<String> {
             .collect();
         let _ = LocalFree(Some(HLOCAL(argv as *mut _)));
         out
+    }
+}
+
+#[cfg(test)]
+mod marked_program_tests {
+    use super::*;
+
+    #[test]
+    fn a_command_without_arguments_names_the_app() {
+        let steam = r"C:\Program Files (x86)\Steam\steam.exe";
+        assert_eq!(program_alone(steam), Some(PathBuf::from(steam)));
+        assert_eq!(
+            program_alone(&format!(" \"{steam}\" ")),
+            Some(PathBuf::from(steam))
+        );
+    }
+
+    #[test]
+    fn a_window_may_be_of_an_app_inside_another() {
+        let hosted = |process: &str, command: &str| {
+            is_hosted(Path::new(process), &split_command_line(command))
+        };
+        assert!(hosted(
+            r"C:\Program Files\WindowsApps\Claude_1_x64__h\app\claude.exe",
+            r#""C:\Users\me\WindowsApps\Claude_h\claude-desktop.exe" --artifact-app=a0"#,
+        ));
+        let chrome = r"C:\Program Files\Chrome\Application\chrome.exe";
+        for program in ["chrome_proxy.exe", "chrome.exe"] {
+            assert!(hosted(
+                chrome,
+                &format!(
+                    r#""C:\Program Files\Chrome\Application\{program}" --profile-directory=Default --app-id=abc"#
+                ),
+            ));
+        }
+        let discord = r"C:\Users\me\Discord\app-1.0\Discord.exe";
+        for (process, command) in [
+            (
+                chrome,
+                r#""C:\Program Files\Chrome\Application\chrome.exe" --profile-directory=Default"#,
+            ),
+            (
+                discord,
+                r"C:\Users\me\Discord\Update.exe --processStart Discord.exe",
+            ),
+            (
+                discord,
+                r#""C:\Sandboxie\Start.exe" /box:D "C:\Users\me\Discord\app-1.0\Discord.exe""#,
+            ),
+            // `marked_program`'s, and nothing to go by.
+            (chrome, r"C:\Other\other.exe"),
+            (chrome, "other.exe --app"),
+            (chrome, ""),
+        ] {
+            assert!(!hosted(process, command), "{command}");
+        }
+    }
+
+    #[test]
+    fn an_icon_resource_names_its_file() {
+        assert_eq!(icon_file(r"C:\a\b.ico,0"), Path::new(r"C:\a\b.ico"));
+        assert_eq!(icon_file(r"C:\a\b.exe,-12"), Path::new(r"C:\a\b.exe"));
+        assert_eq!(icon_file(r"C:\a, b\c.ico"), Path::new(r"C:\a, b\c.ico"));
+    }
+
+    #[test]
+    fn launchers_and_other_commands_do_not() {
+        for command in [
+            r#""C:\Chrome\chrome_proxy.exe" --profile-directory=Default --app-id=abc"#,
+            r"C:\Discord\Update.exe --processStart Discord.exe",
+            r#""C:\Sandboxie-Plus\Start.exe" /box:Discord "C:\Discord\Discord.exe""#,
+            r"C:\Launcher\start.exe C:\App\app.exe",
+            "steam.exe",
+            "steam://open/main",
+            "",
+        ] {
+            assert_eq!(program_alone(command), None, "{command}");
+        }
     }
 }
 

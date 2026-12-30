@@ -13,10 +13,11 @@ fn main() -> anyhow::Result<()> {
             ShellEvent::WindowUpserted(w) => {
                 let menu = backend.menu_titles(w.id);
                 println!(
-                    "{:<14} {:<28} {:?}{}",
+                    "{:<14} {:<28} {:?} {}{}",
                     w.id.to_string(),
                     w.app_name,
                     w.title.chars().take(50).collect::<String>(),
+                    w.app.0,
                     if menu.is_empty() {
                         String::new()
                     } else {

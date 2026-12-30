@@ -3,6 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use paw_core::AppEntry;
 use windows::Win32::Foundation::PROPERTYKEY;
@@ -383,12 +385,53 @@ pub fn executable_of(target: &Path) -> Option<PathBuf> {
     {
         return Some(found);
     }
-    // A Store app: `<family>!<app>`.
+    packaged_executable(id)
+}
+
+/// The executable of a Store app (`<family>!<app>`), from its package.
+pub(crate) fn packaged_executable(id: &str) -> Option<PathBuf> {
     let (family, app) = id.split_once('!')?;
     let dir = package_path(family)?;
     let manifest = std::fs::read_to_string(dir.join("AppxManifest.xml")).ok()?;
-    let executable = manifest_executable(&manifest, app)?;
-    exe(dir.join(executable))
+    let program = dir.join(manifest_executable(&manifest, app)?);
+    (has_extension(&program, &["exe"]) && program.is_file()).then_some(program)
+}
+
+/// The id of an Apps folder entry that is one of the apps inside a program
+/// (a web app of Chrome's, an artifact of Claude's): the program does not
+/// tell which.
+pub fn hosted_id(target: &Path) -> Option<&str> {
+    let id = folder_id(target)?;
+    let arguments = item_text(&shell_item(target)?, &LINK_ARGUMENTS)?;
+    names_app(&arguments).then_some(id)
+}
+
+/// The name of such an entry; `None` for others. Remembered, as this is asked
+/// of windows over and over: that there is none only for a while, as an app
+/// may have been installed just now.
+pub(crate) fn hosted_name(target: &Path) -> Option<String> {
+    const FORGET: Duration = Duration::from_secs(30);
+    type Known = HashMap<PathBuf, (Instant, Option<String>)>;
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+    if let Some((at, name)) = KNOWN.lock().unwrap().get_or_insert_default().get(target)
+        && (name.is_some() || at.elapsed() < FORGET)
+    {
+        return name.clone();
+    }
+    // Not under the lock: the system may take its time.
+    let name = hosted_id(target).and_then(|_| shown_name(target));
+    (KNOWN.lock().unwrap().get_or_insert_default())
+        .insert(target.to_path_buf(), (Instant::now(), name.clone()));
+    name
+}
+
+/// Whether arguments say which app to start: `--app-id=…`,
+/// `--artifact-app=…`. Others only say how (`--profile-directory=…`).
+pub(crate) fn names_app(arguments: &str) -> bool {
+    arguments
+        .split_whitespace()
+        .filter_map(|a| a.strip_prefix("--")?.split_once('='))
+        .any(|(option, _)| option.split('-').any(|word| word == "app"))
 }
 
 /// The folder of a Store app's package.
@@ -477,6 +520,14 @@ pub(crate) fn manifest_executable(manifest: &str, app: &str) -> Option<String> {
     attribute(manifest_app(manifest, app)?, "Executable").map(|e| e.replace('/', "\\"))
 }
 
+/// Whether an app in a package manifest is a desktop program, not one whose
+/// life the system runs (those name a class of theirs as `EntryPoint`).
+pub(crate) fn manifest_is_desktop(manifest: &str, app: &str) -> bool {
+    manifest_app(manifest, app)
+        .and_then(|of| attribute(&of[..of.find('>').unwrap_or(of.len())], "EntryPoint"))
+        .is_none_or(|entry| entry.eq_ignore_ascii_case("Windows.FullTrustApplication"))
+}
+
 /// The small logo of an app in a package manifest, as it is named there.
 pub(crate) fn manifest_logo(manifest: &str, app: &str) -> Option<String> {
     attribute(manifest_app(manifest, app)?, "Square44x44Logo").map(|e| e.replace('/', "\\"))
@@ -510,6 +561,34 @@ fn attribute(xml: &str, name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::names_app;
+
+    #[test]
+    fn tells_desktop_programs_in_packages() {
+        let m = r#"<Application Id="App" Executable="WinStore.App.exe" EntryPoint="WinStore.App">
+            <Extension EntryPoint="Windows.FullTrustApplication" /></Application>
+            <Application Id="Files" Executable="Files.exe" EntryPoint="Windows.FullTrustApplication">
+            </Application><Application Id="New" Executable="new.exe" uap10:TrustLevel="mediumIL">
+            <Extension EntryPoint="New.Task" /></Application>"#;
+        assert!(!super::manifest_is_desktop(m, "App"));
+        assert!(super::manifest_is_desktop(m, "Files"));
+        assert!(super::manifest_is_desktop(m, "New"));
+    }
+
+    #[test]
+    fn some_arguments_name_the_app() {
+        assert!(names_app(" --profile-directory=Default --app-id=agim"));
+        assert!(names_app("--artifact-app=16a0"));
+        for args in [
+            "",
+            "-Console",
+            "--source-shortcut-location=start-menu",
+            "--disable-features=msHubAppsSidebarRetirement",
+        ] {
+            assert!(!names_app(args), "{args}");
+        }
+    }
+
     #[test]
     fn knows_uninstallers() {
         let is = |program: &str, arguments: &str| {

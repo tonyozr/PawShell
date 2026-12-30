@@ -25,7 +25,10 @@ impl fmt::Display for WindowId {
 /// Stable identity of an application. Windows with the same `AppId` are
 /// grouped under one dock item.
 ///
-/// * Win32: `win32:` + lowercased full path of the process image.
+/// * Win32: `win32:` + lowercased full path of the process image, or of the
+///   program the window says it belongs to.
+/// * Win32, an app inside another's program (an artifact installed from Claude):
+///   `win32-app:` + its lowercased AppUserModelID.
 /// * X11: `x11:` + lowercased `WM_CLASS` class part.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct AppId(pub String);
@@ -33,6 +36,15 @@ pub struct AppId(pub String);
 impl AppId {
     pub fn win32_exe(path: &str) -> Self {
         AppId(format!("win32:{}", path.to_lowercase()))
+    }
+
+    pub fn win32_app(id: &str) -> Self {
+        AppId(format!("win32-app:{}", id.to_lowercase()))
+    }
+
+    /// Of [`Self::win32_app`]: its program is not what tells it.
+    pub fn is_win32_app(&self) -> bool {
+        self.0.starts_with("win32-app:")
     }
 
     pub fn x11_class(class: &str) -> Self {
@@ -51,7 +63,8 @@ pub struct WindowInfo {
     pub minimized: bool,
     /// On a virtual desktop that is not shown now.
     pub elsewhere: bool,
-    /// Executable that owns the window, when the backend knows it.
+    /// The app's executable, when the backend knows it (on Windows not always
+    /// the one whose process has the window).
     pub exe_path: Option<PathBuf>,
 }
 

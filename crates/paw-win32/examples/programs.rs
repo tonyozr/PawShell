@@ -17,6 +17,7 @@ fn main() {
     let programs: Vec<PathBuf> = args
         .iter()
         .map(|a| paw_win32::apps::executable_of(Path::new(a)).unwrap_or_else(|| a.into()))
+        .map(|p: PathBuf| paw_win32::programs::started_by(&p).unwrap_or(p))
         .collect();
     let started = std::time::Instant::now();
     let running = paw_win32::programs::running(&programs);

@@ -61,14 +61,17 @@ pub fn app_user_model_id(pid: u32) -> Option<String> {
     }
 }
 
+/// Whether this is the program that has the frames of UWP apps.
+pub fn is_frame_host(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
+}
+
 /// UWP apps are hosted by `ApplicationFrameHost.exe`; the real process owns
 /// the `Windows.UI.Core.CoreWindow` child. Returns the pid that should be
 /// used to identify the app owning `hwnd`.
 pub fn effective_pid(hwnd: HWND, pid: u32, path: &Path) -> u32 {
-    let is_frame_host = path
-        .file_name()
-        .is_some_and(|n| n.eq_ignore_ascii_case("ApplicationFrameHost.exe"));
-    if !is_frame_host {
+    if !is_frame_host(path) {
         return pid;
     }
     struct Search {

@@ -172,7 +172,11 @@ click starts it again, which brings most such apps' window back. Nothing
 tells of such programs, so every two seconds the shell looks which pins'
 programs run (`PinMatch::program`). On Windows (`paw_win32::programs`) that
 is a process of this session with the program's file name, in its folder or
-below (Discord starts the one in its version's folder). Left out are
+below (Discord starts the one in its version's folder). For a packaged app
+any process from its package that has the app's id counts too (Files leaves
+only `Files.App.Server.exe` running), but not for UWP apps, whose helpers
+outlive them (the Store's). A pinned `…Starter.exe` or `…Launcher.exe` stands
+for the program of that name next to it (`HueSync.exe`). Left out are
 Explorer, console programs (the ones running are mostly somebody's tools)
 and processes the system has suspended (closed Store apps). Quit closes the
 program's windows, hidden as they are, and ends what is left after four
@@ -365,10 +369,23 @@ dragged out of the panel.
 - **Window tracking**: `SetWinEventHook` (out of context) on foreground,
   minimize, create/show/hide/destroy, name change and cloak events. Works with
   and without Explorer. Taskbar rules: visible, unowned or `WS_EX_APPWINDOW`,
-  not a tool window, not DWM-cloaked. UWP frames are resolved to the real app
-  process through their `CoreWindow` child.
+  not a tool window, not DWM-cloaked. UWP frames are resolved to the app by
+  their AppUserModelID, there from the start; the `CoreWindow` child comes a
+  second later and is gone while minimized, so it is only the fallback.
 - **Identity**: `AppId` = image path. Pins also match by executable file name
-  (System32 `notepad.exe` launches the packaged Notepad).
+  (System32 `notepad.exe` launches the packaged Notepad). A window that names
+  another program for the taskbar (an AppUserModelID and a relaunch command)
+  is that program's: Steam's windows are `steamwebhelper.exe`'s and say
+  `steam.exe`. Only a command without arguments counts: with them it may be a
+  launcher's (Sandboxie's `Start.exe /box:…`).
+  A window with an id, a name and an icon of its own, started by a command
+  that is not its program's, is an app inside another's program (Claude's
+  installed artifacts, Chrome's web apps): its id is the AppUserModelID. The
+  command is the program's when it starts it or tells a launcher to (Discord's
+  `Update.exe`, Sandboxie's `Start.exe`). A web app's window may give the id
+  alone: its Apps folder entry has the rest. Pins of Apps folder entries whose
+  arguments name an app (`--app-id=…`) are matched by that id too. Force Quit closes such an app's
+  window: the process is the other app's.
 - **Icons**: `IShellItemImageFactory` (large alpha icons); packaged apps via
   their AppUserModelID in `shell:AppsFolder`; `WM_GETICON` as a fallback.
 - **Global menu**: `GetMenu` of the active window. Before reading a submenu,

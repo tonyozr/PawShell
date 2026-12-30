@@ -422,9 +422,17 @@ pub fn pin_match(pin: &PinnedApp) -> PinMatch {
             paw_win32::system::resolve_executable(&pin.command)
         };
         let path = resolved.unwrap_or_else(|| PathBuf::from(&pin.command));
+        let exe_name = path.file_name().map(|n| n.to_string_lossy().to_lowercase());
+        // A program that only starts the app's own.
+        let path = paw_win32::programs::started_by(&path).unwrap_or(path);
         PinMatch {
-            app: AppId::win32_exe(&path.to_string_lossy()),
-            exe_name: path.file_name().map(|n| n.to_string_lossy().to_lowercase()),
+            // By the id its windows give, where several apps start with one
+            // program; by that program's name still, if they give none.
+            app: match paw_win32::apps::hosted_id(Path::new(&pin.command)) {
+                Some(id) => AppId::win32_app(id),
+                None => AppId::win32_exe(&path.to_string_lossy()),
+            },
+            exe_name,
             program: paw_win32::programs::tells(&path).then_some(path),
         }
     }
@@ -508,6 +516,18 @@ pub fn set_opens_at_login(exe: &Path, args: &[String], name: &str, on: bool) -> 
     {
         let _ = (exe, args, name, on);
         anyhow::bail!("not on this system")
+    }
+}
+
+/// The icon file a window names for its app, when that app runs inside
+/// another's program (whose icon would be wrong).
+pub fn hosted_app_icon(window: u64) -> Option<PathBuf> {
+    #[cfg(windows)]
+    return paw_win32::system::hosted_app(window)?.icon;
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        None
     }
 }
 

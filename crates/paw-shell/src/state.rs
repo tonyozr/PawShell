@@ -1185,8 +1185,10 @@ impl ShellState {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().to_lowercase());
+        // An app inside another's program: the program says nothing.
+        let by_name = !info.app.is_win32_app();
         self.pins.iter().position(|pin| {
-            pin.app == info.app || (pin.exe_name.is_some() && pin.exe_name == exe_name)
+            pin.app == info.app || (by_name && pin.exe_name.is_some() && pin.exe_name == exe_name)
         })
     }
 
@@ -1453,7 +1455,9 @@ impl ShellState {
             .windows
             .iter()
             .find_map(|id| Some((id, self.windows.get(id)?)))?;
-        let exe = info.exe_path.clone()?;
+        // An Apps folder entry (an app inside another's program) is none.
+        let exe = (info.exe_path.clone())
+            .filter(|exe| !platform::is_shell_target(&exe.to_string_lossy()))?;
         let args = match id.backend {
             BackendKind::Win32 => platform::relaunch_args(id.raw, &exe),
             _ => Vec::new(),
@@ -1587,8 +1591,8 @@ impl ShellState {
                 name: info.app_name.clone(),
                 command: exe.to_string_lossy().into_owned(),
                 args: platform::relaunch_args(info.id.raw, exe),
-                app_id: None,
-                icon: None,
+                app_id: info.app.is_win32_app().then(|| info.app.0.clone()),
+                icon: platform::hosted_app_icon(info.id.raw),
                 widget: None,
             },
             // X11 apps are matched by WM_CLASS, which need not be the

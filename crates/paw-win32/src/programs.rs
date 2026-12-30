@@ -1,7 +1,9 @@
 //! Programs that run without windows to show: whether they do, and
 //! quitting them.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
@@ -19,7 +21,7 @@ use windows::Win32::UI::Shell::{SHGFI_EXETYPE, SHGetFileInfoW};
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, PostMessageW, WM_CLOSE};
 use windows::core::{BOOL, HSTRING, Owned};
 
-use crate::{from_wide, process, tracker};
+use crate::{apps, from_wide, process, tracker};
 
 /// A program asked to close has this long to do it.
 const CLOSES_IN: Duration = Duration::from_secs(4);
@@ -33,6 +35,23 @@ pub fn tells(program: &Path) -> bool {
         .file_name()
         .is_none_or(|n| n.eq_ignore_ascii_case("explorer.exe"));
     !explorer && program.is_file() && !is_console(program)
+}
+
+/// The program that `program` only starts before it ends, by their names:
+/// `HueSyncStarter.exe` next to `HueSync.exe`. The shortcut is the starter's,
+/// the windows are the other's.
+pub fn started_by(program: &Path) -> Option<PathBuf> {
+    let main = program.with_file_name(main_name(program.file_stem()?.to_str()?)?);
+    tells(&main).then_some(main)
+}
+
+fn main_name(starter: &str) -> Option<String> {
+    let lower = starter.to_ascii_lowercase();
+    let main = ["starter", "launcher"]
+        .iter()
+        .find_map(|end| lower.strip_suffix(end))?
+        .trim_end_matches([' ', '-', '_', '.']);
+    (!main.is_empty()).then(|| format!("{}.exe", &starter[..main.len()]))
 }
 
 fn is_console(program: &Path) -> bool {
@@ -53,6 +72,39 @@ fn is_of(program: &Path, path: &Path) -> bool {
         && program.parent().is_some_and(|dir| path.starts_with(dir))
 }
 
+/// The program of the packaged app a process is of, when it is another of the
+/// package's (Files leaves `Files.App.Server.exe` running without its
+/// `Files.exe`), as family and path in the package. Not for the system's
+/// processes that work for an app (`dllhost.exe` has Notepad's id while
+/// Notepad does not run): those are not in its package. Nor for apps whose
+/// life the system runs: the Store's `StoreDesktopExtension.exe` stays long
+/// after the Store is closed.
+fn packaged_main(pid: u32, path: &Path) -> Option<(String, String)> {
+    /// By the package's folder (another with every version) and the app.
+    type Known = HashMap<(PathBuf, String), Option<String>>;
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+    let text = path.to_str()?;
+    let (family, rest) = apps::in_package(text)?;
+    let id = process::app_user_model_id(pid)?;
+    let (of, app) = id.split_once('!')?;
+    if !of.eq_ignore_ascii_case(&family) {
+        return None;
+    }
+    let folder = PathBuf::from(&text[..text.len() - rest.len()]);
+    let mut known = KNOWN.lock().unwrap();
+    let main = known
+        .get_or_insert_default()
+        .entry((folder, app.to_string()))
+        .or_insert_with_key(|(folder, app)| {
+            let manifest = std::fs::read_to_string(folder.join("AppxManifest.xml")).ok()?;
+            apps::manifest_is_desktop(&manifest, app)
+                .then(|| apps::manifest_executable(&manifest, app))?
+                .map(|main| main.to_lowercase())
+        })
+        .clone()?;
+    Some((family.to_lowercase(), main))
+}
+
 /// This session's processes of `programs`, each with the place in the list
 /// of the first program it fits.
 fn processes(programs: &[PathBuf]) -> Vec<(usize, u32)> {
@@ -60,6 +112,15 @@ fn processes(programs: &[PathBuf]) -> Vec<(usize, u32)> {
         .iter()
         .filter_map(|p| Some(p.file_name()?.to_string_lossy().to_lowercase()))
         .collect();
+    // Those of packaged apps, as `packaged_main` tells them.
+    let packaged: Vec<Option<(String, String)>> = programs
+        .iter()
+        .map(|p| {
+            let (family, rest) = apps::in_package(p.to_str()?)?;
+            Some((family.to_lowercase(), rest.to_lowercase()))
+        })
+        .collect();
+    let any_packaged = packaged.iter().any(Option::is_some);
     let session = |pid: u32| {
         let mut id = 0;
         unsafe { ProcessIdToSessionId(pid, &mut id) }
@@ -84,10 +145,18 @@ fn processes(programs: &[PathBuf]) -> Vec<(usize, u32)> {
             // Without threads: ended, and only still held by somebody.
             if pid != own
                 && entry.cntThreads > 0
-                && names.contains(&from_wide(&entry.szExeFile).to_lowercase())
+                && (any_packaged || names.contains(&from_wide(&entry.szExeFile).to_lowercase()))
                 && session(pid) == ours
                 && let Some(path) = process::image_path(pid)
-                && let Some(i) = programs.iter().position(|p| is_of(p, &path))
+                && let Some(i) = programs.iter().position(|p| is_of(p, &path)).or_else(|| {
+                    let (family, _) = apps::in_package(path.to_str()?)?;
+                    let ours = |p: &(String, String)| p.0.eq_ignore_ascii_case(&family);
+                    if !packaged.iter().flatten().any(ours) {
+                        return None;
+                    }
+                    let main = packaged_main(pid, &path)?;
+                    packaged.iter().position(|p| p.as_ref() == Some(&main))
+                })
                 && !is_suspended(pid)
             {
                 found.push((i, pid));
@@ -238,6 +307,14 @@ mod tests {
             discord,
             r"C:\Users\me\AppData\Local\Discord2\Discord.exe"
         ));
+    }
+
+    #[test]
+    fn a_starter_names_the_program_it_starts() {
+        assert_eq!(main_name("HueSyncStarter").as_deref(), Some("HueSync.exe"));
+        assert_eq!(main_name("Some-Launcher").as_deref(), Some("Some.exe"));
+        assert_eq!(main_name("Launcher"), None);
+        assert_eq!(main_name("HueSync"), None);
     }
 
     #[test]
