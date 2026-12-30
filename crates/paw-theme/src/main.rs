@@ -52,10 +52,11 @@ mod windows {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateIconIndirect, CreateWindowExW, DefWindowProcW,
-        DispatchMessageW, HICON, HWND_MESSAGE, ICONINFO, IDC_ARROW, LoadCursorW, MSG,
-        MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT,
-        RegisterClassW, RegisterWindowMessageW, WINDOW_EX_STYLE, WM_APP, WM_CREATE, WM_DESTROY,
-        WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+        DispatchMessageW, HICON, HWND_BROADCAST, HWND_MESSAGE, ICONINFO, IDC_ARROW, LoadCursorW,
+        MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT,
+        RegisterClassW, RegisterWindowMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+        WINDOW_EX_STYLE, WM_APP, WM_CREATE, WM_DESTROY, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP,
+        WM_SETTINGCHANGE, WNDCLASSW, WS_OVERLAPPED,
     };
     use windows::core::{PCWSTR, w};
 
@@ -363,7 +364,34 @@ mod windows {
         let light = if dark { 0u32 } else { 1u32 };
         set_dword(w!("SystemUsesLightTheme"), light);
         set_dword(w!("AppsUseLightTheme"), light);
+        announce();
         log::info!("appearance: {}", if dark { "dark" } else { "light" });
+    }
+
+    /// Tells every window that the mode changed, as Settings does. Programs
+    /// already running keep the old colours otherwise: an Explorer process
+    /// from before the change opens windows half light, half dark.
+    ///
+    /// On a thread of its own: each busy window may take the whole timeout.
+    /// (`SendNotifyMessage` would not wait, but refuses messages with a
+    /// pointer.)
+    fn announce() {
+        let spawned = std::thread::Builder::new()
+            .name("announce".into())
+            .spawn(|| unsafe {
+                SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SETTINGCHANGE,
+                    WPARAM(0),
+                    LPARAM(w!("ImmersiveColorSet").as_ptr() as isize),
+                    SMTO_ABORTIFHUNG,
+                    1000,
+                    None,
+                );
+            });
+        if let Err(err) = spawned {
+            log::warn!("cannot announce the appearance: {err}");
+        }
     }
 
     fn registry_dword(value: PCWSTR) -> Option<u32> {

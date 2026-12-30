@@ -4,10 +4,10 @@
 //!
 //! DPI and font smoothing arrive as window messages. Light and dark, the
 //! accent and high contrast live in the registry. A program that changes
-//! them, the Appearance toggle included, writes those keys and sends no
-//! message; the shell's own windows notice because they watch the keys.
-//! This watches the same keys, so X clients hear the change through
-//! XSETTINGS without the toggle knowing the server exists.
+//! them writes those keys and may send no message; the shell's own windows
+//! notice because they watch the keys. This watches the same keys, so X
+//! clients hear the change through XSETTINGS without the Appearance toggle
+//! knowing the server exists.
 
 use std::sync::OnceLock;
 
@@ -112,7 +112,7 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wparam: WPARAM, lparam: L
 }
 
 /// The keys [`paw_win32::appearance::current_appearance`] reads. Writing
-/// them is the whole of a theme change; nothing broadcasts it.
+/// them changes the theme, whether or not the writer broadcasts it.
 const LOOK_KEYS: [PCWSTR; 3] = [
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
     w!("Software\\Microsoft\\Windows\\DWM"),
