@@ -4,9 +4,9 @@
 //! PawShell is made for a single monitor. With several it is to be usable,
 //! no more: a desktop on each, one dock that goes where it is called.
 
-use gpui::{App, Bounds, DisplayId, Pixels, Point, point, px, size};
+use gpui::{App, Bounds, DisplayId, Pixels, Point, WindowKind, point, px, size};
 
-use crate::platform::{self, Frame, Monitor};
+use crate::platform::{self, Frame, Monitor, ShellRole};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Screen {
@@ -25,6 +25,13 @@ impl Screen {
     pub fn bounds(&self) -> Bounds<Pixels> {
         self.bounds
     }
+
+    /// What to open a panel of the shell as, for it to come at `origin`: a
+    /// pop-up, but on Wayland, where only a layer can be placed (from the
+    /// corner of its display, which there is this monitor).
+    pub fn panel(&self, role: ShellRole, origin: Point<Pixels>) -> WindowKind {
+        platform::panel(role, origin - self.bounds.origin)
+    }
 }
 
 /// All of them, the primary first.
@@ -33,10 +40,13 @@ pub fn all(cx: &App) -> Vec<Screen> {
     let mut monitors = platform::monitors();
     monitors.sort_by_key(|m| !m.primary);
     let placed = |m: &Monitor| {
-        let own = displays.iter().find(|d| u64::from(d.id()) == m.display);
+        let own = displays
+            .iter()
+            .find(|d| platform::display_number(d.as_ref()) == m.display);
         let display = own.cloned().or_else(|| cx.primary_display())?;
         let whole = display.bounds();
-        let scale = (m.whole.2 as f32 / f32::from(whole.size.width)).max(0.1);
+        let scale = platform::screen_scale()
+            .unwrap_or_else(|| (m.whole.2 as f32 / f32::from(whole.size.width)).max(0.1));
         let to = |v: i32| px(v as f32 / scale);
         Some(Screen {
             monitor: m.id,

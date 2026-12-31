@@ -6,13 +6,15 @@ use std::path::PathBuf;
 pub enum BackendKind {
     Win32,
     X11,
+    /// Our own compositor (`paw-wayland`).
+    Wayland,
 }
 
 /// A window, unique across all backends.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct WindowId {
     pub backend: BackendKind,
-    /// HWND on Win32, XID on X11.
+    /// HWND on Win32, XID on X11, the compositor's number on Wayland.
     pub raw: u64,
 }
 
@@ -29,7 +31,8 @@ impl fmt::Display for WindowId {
 ///   program the window says it belongs to.
 /// * Win32, an app inside another's program (an artifact installed from Claude):
 ///   `win32-app:` + its lowercased AppUserModelID.
-/// * X11: `x11:` + lowercased `WM_CLASS` class part.
+/// * X11: `x11:` + lowercased `WM_CLASS` class part. Wayland: the same, of
+///   the `app_id`, so that an app's pin holds in both sessions.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct AppId(pub String);
 

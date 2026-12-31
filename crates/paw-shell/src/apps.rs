@@ -21,8 +21,8 @@ use gpui::{
     App, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, RenderImage,
     SharedString, StatefulInteractiveElement, Styled, Task, Window, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, hsla,
-    img, point, prelude::FluentBuilder, px, size,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions, div, hsla, img, point,
+    prelude::FluentBuilder, px, size,
 };
 use paw_core::MenuItem;
 use paw_core::catalog::{AppsConfig, Category, Hidden, Installed, Removal, folder_key};
@@ -259,7 +259,7 @@ pub fn open_with_query(query: String, cx: &mut App) {
             titlebar: None,
             focus: true,
             show: true,
-            kind: WindowKind::PopUp,
+            kind: display.panel(ShellRole::Menu, origin),
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,

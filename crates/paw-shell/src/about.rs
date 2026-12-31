@@ -7,8 +7,8 @@ use std::time::Duration;
 use gpui::{
     App, AppContext as _, Bounds, Context, FocusHandle, FontWeight, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, Styled, Task, Window, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, hsla,
-    img, point, px, size,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions, div, hsla, img, point,
+    px, size,
 };
 use paw_ui::{PAW_FRAME_MS, PAW_FRAMES};
 
@@ -49,7 +49,7 @@ pub fn toggle(cx: &mut App) {
             titlebar: None,
             focus: true,
             show: true,
-            kind: WindowKind::PopUp,
+            kind: display.panel(ShellRole::Menu, origin),
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,

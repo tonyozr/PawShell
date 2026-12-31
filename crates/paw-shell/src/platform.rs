@@ -35,6 +35,8 @@ pub fn set_window_icon(handle: NativeHandle, scale: f32, icon: fn(u32) -> paw_co
     #[cfg(not(windows))]
     let _ = scale;
     match handle {
+        // By its app id, the entry of that name.
+        NativeHandle::Wayland(_) => {}
         #[cfg(windows)]
         NativeHandle::Win32(hwnd) => {
             let small = icon((16. * scale).round() as u32);
@@ -64,10 +66,19 @@ pub enum NativeHandle {
     #[cfg_attr(not(windows), allow(dead_code))]
     Win32(isize),
     X11(u32),
+    /// Its `wl_surface`'s number, on our own compositor.
+    #[cfg_attr(windows, allow(dead_code))]
+    Wayland(u32),
     Unknown,
 }
 
 pub fn native_handle(window: &Window) -> NativeHandle {
+    #[cfg(unix)]
+    if wayland().is_some()
+        && let Some(id) = paw_wayland::surface_id(window)
+    {
+        return NativeHandle::Wayland(id);
+    }
     // `Window` has an inherent `window_handle()` too; we want the raw one.
     match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
         Ok(RawWindowHandle::Win32(h)) => NativeHandle::Win32(h.hwnd.get()),
@@ -110,6 +121,8 @@ pub fn apply_role(handle: NativeHandle, role: ShellRole) {
                 }
             }
         }
+        // Opened as what it is ([`panel`]).
+        NativeHandle::Wayland(_) => {}
         _ => log::warn!("no way to apply {role:?} role to {handle:?}"),
     }
 }
@@ -125,6 +138,12 @@ pub fn set_frame(handle: NativeHandle, x: i32, y: i32, w: i32, h: i32, radius: i
         NativeHandle::X11(xid) => {
             if let Some(client) = x11_roles() {
                 let _ = client.configure(xid, x, y, w.max(1) as u32, h.max(1) as u32);
+            }
+        }
+        #[cfg(unix)]
+        NativeHandle::Wayland(id) => {
+            if let Some(client) = wayland() {
+                client.place(id, wayland_rect((x, y, w.max(1), h.max(1))));
             }
         }
         _ => {}
@@ -190,8 +209,91 @@ fn read_monitors() -> Vec<Monitor> {
     .collect()
 }
 
+/// Our own compositor, when it is the platform.
+#[cfg(unix)]
+fn wayland() -> Option<&'static std::sync::Arc<paw_wayland::Client>> {
+    paw_wayland::client()
+}
+
+/// How many of our physical pixels there are to one of the screen's
+/// coordinates, where the platform says it: Wayland's are logical, the same
+/// across displays, and so the physical ones are made from one scale.
+pub fn screen_scale() -> Option<f32> {
+    #[cfg(unix)]
+    if let Some(client) = wayland() {
+        let state = client.state();
+        return Some(state.outputs.first().map_or(1., |o| o.scale as f32));
+    }
+    None
+}
+
+#[cfg(unix)]
+fn wayland_rect((x, y, w, h): Frame) -> paw_wayland::ipc::Rect {
+    let scale = screen_scale().unwrap_or(1.);
+    let to = |v: i32| (v as f32 / scale).round() as i32;
+    paw_wayland::ipc::Rect::new(to(x), to(y), to(w), to(h))
+}
+
+#[cfg(unix)]
+fn from_wayland(r: paw_wayland::ipc::Rect) -> Frame {
+    let scale = screen_scale().unwrap_or(1.);
+    let to = |v: i32| (v as f32 * scale).round() as i32;
+    (to(r.x), to(r.y), to(r.w), to(r.h))
+}
+
+/// What a monitor's [`Monitor::display`] is of GPUI's display.
+pub fn display_number(display: &dyn gpui::PlatformDisplay) -> u64 {
+    #[cfg(unix)]
+    if wayland().is_some() {
+        return display.uuid().map_or(0, |id| id.as_u64_pair().1);
+    }
+    display.id().into()
+}
+
+/// See [`crate::screens::Screen::panel`]; `at` is from the display's corner.
+pub fn panel(role: ShellRole, at: gpui::Point<gpui::Pixels>) -> gpui::WindowKind {
+    #[cfg(unix)]
+    if wayland().is_some() {
+        use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
+        let none = gpui::px(0.);
+        return gpui::WindowKind::LayerShell(LayerShellOptions {
+            namespace: format!("pawshell-{role:?}").to_lowercase(),
+            layer: match role {
+                ShellRole::Desktop => Layer::Background,
+                ShellRole::Dock => Layer::Top,
+                ShellRole::Menu | ShellRole::Banner => Layer::Overlay,
+            },
+            anchor: Anchor::TOP | Anchor::LEFT,
+            margin: Some((at.y, none, none, at.x)),
+            keyboard_interactivity: match role {
+                // Till a click elsewhere: by that it knows to close.
+                ShellRole::Menu => KeyboardInteractivity::OnDemand,
+                _ => KeyboardInteractivity::None,
+            },
+            ..Default::default()
+        });
+    }
+    let _ = (role, at);
+    gpui::WindowKind::PopUp
+}
+
 #[cfg(not(windows))]
 fn read_monitors() -> Vec<Monitor> {
+    if let Some(client) = wayland() {
+        let state = client.state();
+        let outputs = state.outputs.iter();
+        return outputs
+            .map(|o| Monitor {
+                id: o.id.into(),
+                rect: from_wayland(o.rect),
+                primary: o.primary,
+                display: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, o.name.as_bytes())
+                    .as_u64_pair()
+                    .1,
+                whole: from_wayland(o.rect),
+            })
+            .collect();
+    }
     let Some((all, (w, h))) = x11_roles().and_then(|client| client.monitors()) else {
         return Vec::new();
     };
@@ -212,7 +314,13 @@ pub fn monitor_with(window: paw_core::WindowId) -> Option<u64> {
     let middle = (window.backend == paw_core::BackendKind::Win32)
         .then(|| paw_win32::system::window_middle(window.raw))??;
     #[cfg(not(windows))]
-    let middle = x11_roles()?.window_middle(window.raw as u32)?;
+    let middle = match wayland() {
+        Some(client) => {
+            let (x, y, w, h) = from_wayland(client.state().window(window.raw)?.rect);
+            (x + w / 2, y + h / 2)
+        }
+        None => x11_roles()?.window_middle(window.raw as u32)?,
+    };
     crate::screens::under(middle)
 }
 
@@ -235,16 +343,40 @@ pub fn set_shape(
                 log::warn!("X11: cannot shape the window: {err:#}");
             }
         }
+        #[cfg(unix)]
+        NativeHandle::Wayland(id) => {
+            if let Some(client) = wayland() {
+                let shape = shape.map(|(x, y, w, h, _)| vec![wayland_rect((x, y, w, h))]);
+                client.surface(id, paw_wayland::ipc::SurfaceOp::Shape(shape));
+            }
+        }
         _ => {
             let _ = (shape, visible);
         }
     }
 }
 
-/// The dock's glass: live blur under its pill (Windows; elsewhere, or when
-/// it cannot be made, the dock is a plain tinted pane).
+/// Whether the compositor blurs what is under our menus and panels.
+pub fn live_glass() -> bool {
+    #[cfg(unix)]
+    let live = wayland().is_some_and(|client| client.state().glass);
+    #[cfg(not(unix))]
+    let live = false;
+    live
+}
+
+/// The dock's glass: live blur under its pill (Windows, and our Wayland
+/// compositor; elsewhere, or when it cannot be made, the dock is a plain
+/// tinted pane).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct DockGlass {
+    #[cfg(unix)]
+    surface: u32,
+    #[cfg(unix)]
+    scale: f32,
+    /// As last told: the dock is drawn more often than it moves.
+    #[cfg(unix)]
+    told: std::cell::Cell<Option<paw_wayland::ipc::Glass>>,
     #[cfg(windows)]
     glass: paw_win32::glass::Glass,
 }
@@ -268,6 +400,12 @@ impl DockGlass {
                 .inspect_err(|err| log::warn!("no glass under the dock: {err}"))
                 .ok()
                 .map(|glass| Self { glass }),
+            #[cfg(unix)]
+            NativeHandle::Wayland(surface) if live_glass() => Some(Self {
+                surface,
+                scale,
+                told: Default::default(),
+            }),
             _ => {
                 let _ = scale;
                 None
@@ -300,16 +438,38 @@ impl DockGlass {
         })) {
             log::warn!("cannot lay out the dock's glass: {err}");
         }
-        #[cfg(not(windows))]
-        if let Some(p) = pane {
-            let _ = (p.x, p.y, p.width, p.height, p.radius, p.opacity);
+        #[cfg(unix)]
+        if let Some(client) = wayland() {
+            let glass = pane.map(|p| paw_wayland::ipc::Glass {
+                x: p.x / self.scale,
+                y: p.y / self.scale,
+                w: p.width / self.scale,
+                h: p.height / self.scale,
+                radius: p.radius / self.scale,
+                opacity: p.opacity,
+            });
+            if self.told.replace(glass) != glass {
+                client.surface(self.surface, paw_wayland::ipc::SurfaceOp::Glass(glass));
+            }
         }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DockGlass {
+    fn drop(&mut self) {
+        self.set_pane(None);
     }
 }
 
 fn x11_roles() -> Option<&'static paw_x11::roles::RoleClient> {
     static CLIENT: std::sync::OnceLock<Option<paw_x11::roles::RoleClient>> =
         std::sync::OnceLock::new();
+    // The display there is then is our own server's: nothing to ask it.
+    #[cfg(unix)]
+    if wayland().is_some() {
+        return None;
+    }
     CLIENT
         .get_or_init(|| {
             paw_x11::roles::RoleClient::connect(None)
@@ -675,6 +835,52 @@ pub fn file_icon(path: &Path, size: u32) -> Option<IconData> {
     }
 }
 
+/// The name of the app a program is, where it is known.
+pub fn known_app_name(program: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        Some(paw_win32::app_display_name(program))
+    }
+    #[cfg(not(windows))]
+    {
+        let entry = paw_freedesktop::apps::for_command(&program.to_string_lossy())?;
+        Some(entry.name).filter(|n| !n.is_empty())
+    }
+}
+
+/// The program a process runs.
+pub fn program_of(pid: u32) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        paw_win32::process_image_path(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        paw_x11::process::program(pid)
+    }
+}
+
+/// Follows who looks at the screen or acts for the user, as the platform
+/// tells ([`crate::monitor`]).
+pub fn watch_activity() {
+    #[cfg(windows)]
+    paw_win32::activity::start();
+    #[cfg(not(windows))]
+    paw_freedesktop::watch::start();
+}
+
+/// The app the desktop portal shares the screen with.
+pub fn screen_sharer() -> Option<paw_core::activity::Party> {
+    #[cfg(windows)]
+    {
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        paw_freedesktop::watch::sharer()
+    }
+}
+
 /// The installed app's own icon for a window, where the platform keeps a
 /// list of apps with icons (freedesktop desktop entries). Windows: the
 /// window's icon is that already.
@@ -690,6 +896,16 @@ pub fn app_icon(info: &paw_core::WindowInfo, size: u32) -> Option<IconData> {
         let _ = (info, size);
         None
     }
+}
+
+/// Names Wayland windows' apps, likewise.
+#[cfg(unix)]
+pub fn wayland_namer() -> paw_wayland::backend::AppNamer {
+    let namer = app_namer();
+    Box::new(move |id, exe| {
+        let named = namer.as_ref()?(id, exe)?;
+        Some((named.name, named.class))
+    })
 }
 
 /// Reads the global menus of X11 apps (freedesktop: over D-Bus).
@@ -943,20 +1159,32 @@ pub struct ClickWatch {
     #[cfg(windows)]
     _inner: paw_win32::click_watch::ClickWatch,
     #[cfg(not(windows))]
-    _inner: paw_x11::input::ClickWatch,
+    _inner: ForeignClicks,
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+enum ForeignClicks {
+    X11(paw_x11::input::ClickWatch),
+    #[cfg(unix)]
+    Wayland(paw_wayland::ClickWatch),
 }
 
 /// Calls `callback` whenever a mouse button goes down over another
 /// application's window, so menus can close on a click outside.
 /// `callback` runs inside a system hook: it must only signal, not work.
-pub fn watch_foreign_clicks(callback: impl Fn() + Send + 'static) -> Option<ClickWatch> {
+pub fn watch_foreign_clicks(callback: impl Fn() + Send + Sync + 'static) -> Option<ClickWatch> {
     #[cfg(windows)]
     {
         paw_win32::click_watch::watch_foreign_clicks(callback).map(|w| ClickWatch { _inner: w })
     }
     #[cfg(not(windows))]
     {
-        paw_x11::input::watch_foreign_clicks(callback).map(|w| ClickWatch { _inner: w })
+        let watch = match wayland() {
+            Some(client) => ForeignClicks::Wayland(client.watch_foreign_clicks(callback)),
+            None => ForeignClicks::X11(paw_x11::input::watch_foreign_clicks(callback)?),
+        };
+        Some(ClickWatch { _inner: watch })
     }
 }
 
@@ -1139,6 +1367,11 @@ pub fn keyboard_layout() -> Option<String> {
     }
     #[cfg(not(windows))]
     {
+        if let Some(client) = wayland() {
+            let state = client.state();
+            let layout = state.layouts.get(state.layout as usize)?;
+            return (state.layouts.len() > 1).then(|| layout.to_uppercase());
+        }
         x11_roles()?.keyboard_layout()
     }
 }
@@ -1147,7 +1380,9 @@ pub fn next_keyboard_layout() {
     #[cfg(windows)]
     paw_win32::system::next_keyboard_layout();
     #[cfg(not(windows))]
-    if let Some(client) = x11_roles() {
+    if let Some(client) = wayland() {
+        client.tell(&paw_wayland::ipc::Request::NextLayout);
+    } else if let Some(client) = x11_roles() {
         client.next_keyboard_layout();
     }
 }
@@ -1203,6 +1438,11 @@ pub fn power(action: Power) {
     run_detached("paw-power", move || {
         use paw_freedesktop::session;
         let result = match action {
+            // The compositor's end is the session's.
+            Power::SignOut if let Some(client) = wayland() => {
+                client.ask(&paw_wayland::ipc::Request::Quit).map(|_| ())
+            }
+            Power::Lock if wayland().is_some() => session::lock_wayland(),
             Power::Lock => session::lock(),
             Power::SignOut => session::sign_out(),
             Power::Restart => session::restart(),
@@ -1321,7 +1561,12 @@ pub fn watch_keyboard(events: async_channel::Sender<paw_core::shortcuts::Pressed
         works
     };
     #[cfg(not(windows))]
-    let works = {
+    let works = if let Some(client) = wayland() {
+        client.watch_shortcuts(tell.clone());
+        let launcher = move || tell(paw_core::shortcuts::Pressed::Super);
+        client.watch_keys(launcher, open_task_manager);
+        true
+    } else {
         paw_x11::input::watch_shortcuts(tell.clone());
         let launcher = move || tell(paw_core::shortcuts::Pressed::Super);
         paw_x11::input::watch_keys(launcher, open_task_manager)
@@ -1340,7 +1585,10 @@ pub fn set_shortcuts(config: &paw_core::shortcuts::ShortcutsConfig) {
     #[cfg(windows)]
     paw_win32::win_key::set_keymap(keymap);
     #[cfg(not(windows))]
-    paw_x11::input::set_keymap(keymap);
+    match wayland() {
+        Some(client) => client.set_keymap(keymap),
+        None => paw_x11::input::set_keymap(keymap),
+    }
 }
 
 /// While `on`, the next combination does nothing but reach Settings: on
@@ -1352,7 +1600,10 @@ pub fn record_shortcut(on: bool) {
     #[cfg(windows)]
     paw_win32::win_key::record(on);
     #[cfg(not(windows))]
-    paw_x11::input::suspend_shortcuts(on);
+    match wayland() {
+        Some(client) => client.suspend_shortcuts(on),
+        None => paw_x11::input::suspend_shortcuts(on),
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1372,6 +1623,14 @@ pub fn screenshot(what: Screenshot) {
     }
     #[cfg(not(windows))]
     {
+        // Those programs see X11 screens only.
+        if let Some(client) = wayland() {
+            let shoot = move || shoot(client, what);
+            let _ = std::thread::Builder::new()
+                .name("paw-screenshot".into())
+                .spawn(shoot);
+            return;
+        }
         let programs: &[(&str, &[&str])] = match what {
             Screenshot::Screen => &[
                 ("spectacle", &["-f"]),
@@ -1397,6 +1656,84 @@ pub fn screenshot(what: Screenshot) {
             ],
         };
         launch_first(programs, "screenshot program");
+    }
+}
+
+/// A picture of our compositor's screen, into a file; an area is chosen with
+/// `slurp`. Tells where it is.
+#[cfg(not(windows))]
+fn shoot(client: &paw_wayland::Client, what: Screenshot) {
+    use paw_wayland::ipc::Rect;
+    let tell = |title: &str, text: &str| {
+        let mut tell = std::process::Command::new("notify-send");
+        tell.args(["--app-name=PawShell", title, text]);
+        if let Err(err) = paw_freedesktop::spawn(&mut tell) {
+            log::warn!("{title}: {text} (notify-send: {err})");
+        }
+    };
+    let mut note = "";
+    let mut rect = client
+        .state()
+        .outputs
+        .iter()
+        .fold(Rect::default(), |all, o| {
+            let (w, h) = (o.rect.x + o.rect.w, o.rect.y + o.rect.h);
+            Rect::new(0, 0, all.w.max(w), all.h.max(h))
+        });
+    if !matches!(what, Screenshot::Screen) {
+        let asked = paw_core::launch::app_env(
+            std::process::Command::new("slurp").args(["-f", "%x %y %w %h"]),
+        )
+        .output();
+        match asked {
+            Ok(chosen) => {
+                let text = String::from_utf8_lossy(&chosen.stdout).into_owned();
+                let numbers: Vec<i32> = text
+                    .split(' ')
+                    .filter_map(|n| n.trim().parse().ok())
+                    .collect();
+                let [x, y, w, h] = numbers[..] else {
+                    // Escape.
+                    return;
+                };
+                rect = Rect::new(x, y, w, h);
+                // For its lines to be gone from the picture.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(_) => note = " (install slurp to choose an area)",
+        }
+    }
+    let save = || -> anyhow::Result<PathBuf> {
+        let pixels = client.capture(None, rect);
+        let mut pixels = pixels.ok_or(anyhow::anyhow!("the screen was not read"))?;
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+            pixel[3] = 255;
+        }
+        let picture = image::RgbaImage::from_raw(rect.w as u32, rect.h as u32, pixels)
+            .ok_or(anyhow::anyhow!("not all of the screen was read"))?;
+        let home = std::env::var_os("HOME").unwrap_or_default();
+        let asked = std::process::Command::new("xdg-user-dir")
+            .arg("PICTURES")
+            .output();
+        let folder = asked
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+        let folder = match folder {
+            // The home folder itself: none is set.
+            Some(folder) if !folder.is_empty() && home != *folder => PathBuf::from(folder),
+            _ => PathBuf::from(&home).join("Pictures"),
+        };
+        let folder = folder.join("Screenshots");
+        std::fs::create_dir_all(&folder)?;
+        let now = jiff::Zoned::now().strftime("%Y-%m-%d %H-%M-%S%.3f");
+        let path = folder.join(format!("Screenshot {now}.png"));
+        picture.save(&path)?;
+        Ok(path)
+    };
+    match save() {
+        Ok(path) => tell("Screenshot saved", &format!("{}{note}", path.display())),
+        Err(err) => tell("No screenshot", &format!("{err:#}")),
     }
 }
 
@@ -1676,6 +2013,11 @@ pub fn style_window_manager(reload: bool) {
     {
         let style = move || {
             let look = paw_freedesktop::home::window_look();
+            if let Some(client) = wayland() {
+                let look = wayland_look(look);
+                client.tell(&paw_wayland::ipc::Request::SetLook(look));
+                return;
+            }
             match paw_freedesktop::openbox::apply(&look) {
                 Ok(true) if reload => paw_freedesktop::openbox::reconfigure(),
                 Ok(_) => {}
@@ -1689,6 +2031,34 @@ pub fn style_window_manager(reload: bool) {
         } else {
             style();
         }
+    }
+}
+
+/// The title bars our compositor draws, as it takes them.
+#[cfg(unix)]
+fn wayland_look(look: paw_freedesktop::home::WindowLook) -> paw_wayland::ipc::Look {
+    use paw_freedesktop::home::TitleButton;
+    let letters = |buttons: &[TitleButton]| -> String {
+        let letter = |b: &TitleButton| match b {
+            TitleButton::Minimize => Some('I'),
+            TitleButton::Maximize => Some('M'),
+            TitleButton::Close => Some('C'),
+            _ => None,
+        };
+        buttons.iter().filter_map(letter).collect()
+    };
+    let (title, text) = match (&look.colors, look.dark) {
+        (Some(c), _) => (c.title, c.text),
+        // As the Openbox theme has them.
+        (None, true) => ([0x303030, 0x242424], [0xffffff, 0x8b8b8b]),
+        (None, false) => ([0xebebeb, 0xfafafa], [0x2e2e2e, 0x9a9a9a]),
+    };
+    paw_wayland::ipc::Look {
+        title,
+        text,
+        left: letters(&look.buttons.left),
+        right: letters(&look.buttons.right),
+        font: look.font,
     }
 }
 
@@ -1716,6 +2086,12 @@ pub fn fullscreen_screens() -> Vec<Frame> {
     }
     #[cfg(not(windows))]
     {
+        if let Some(client) = wayland() {
+            let state = client.state();
+            let full = (state.windows.iter())
+                .filter(|w| w.fullscreen && !w.minimized && w.desktop == state.desktop);
+            return full.map(|w| from_wayland(w.rect)).collect();
+        }
         let client = x11_roles();
         client
             .and_then(|client| client.fullscreen().ok())
@@ -1782,6 +2158,11 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     }
     #[cfg(not(windows))]
     {
+        if let Some(client) = wayland() {
+            let at = client.pointer()?;
+            let (x, y, ..) = from_wayland(paw_wayland::ipc::Rect::new(at.x, at.y, 0, 0));
+            return Some((x, y));
+        }
         x11_roles()?.cursor_position()
     }
 }
@@ -1791,7 +2172,9 @@ pub fn set_shake_to_find(on: bool) {
     #[cfg(windows)]
     paw_win32::pointer::set_shake_to_find(on);
     #[cfg(not(windows))]
-    paw_x11::pointer::set_shake_to_find(on);
+    if wayland().is_none() {
+        paw_x11::pointer::set_shake_to_find(on);
+    }
 }
 
 /// Whether an app has the screen exclusively, so that raising a window over
@@ -1816,7 +2199,8 @@ pub fn pointer_held() -> bool {
     }
     #[cfg(not(windows))]
     {
-        false
+        let held = wayland().and_then(|client| client.pointer());
+        held.is_some_and(|p| p.held)
     }
 }
 

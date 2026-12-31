@@ -628,7 +628,8 @@ dragged out of the panel.
   `org.mozilla.firefox`, by how it was started); else `WM_CLASS` class.
   Pins made from a window name its entry. Icons from `_NET_WM_ICON`, after the app's
   desktop entry icon where the platform has those (freedesktop).
-- On Unix, GPUI is forced onto X11 (`WAYLAND_DISPLAY` is cleared).
+- On Unix, GPUI is forced onto X11 (`WAYLAND_DISPLAY` is cleared), except
+  under our own compositor.
 - GPUI makes frameless windows override-redirect and maps them before the
   shell sees them. The desktop and the dock are withdrawn, made ordinary
   (`override_redirect` off), given their type and state, and mapped again,
@@ -657,6 +658,65 @@ dragged out of the panel.
   platform reads them (`paw_freedesktop::appmenu`).
 - On Windows, the X server's mirror windows are hidden from the Win32 backend
   while X11 is connected (`x11.server_processes` in the config).
+
+## Wayland session (`paw-compositor`, `paw-wayland`)
+
+Wayland is a platform like Windows: its programs' windows are the native
+ones, and X11 programs reach it through our own X server (`paw-xserver`).
+Only PawShell's own compositor is supported: a program on Wayland may not know
+of others' windows, and what other compositors offer instead (foreign-toplevel)
+has no places, no captures and no shortcuts.
+
+- **Two processes.** `pawland` has the displays, the input and the windows;
+  `pawshell` is its client. The shell can crash or restart, and the
+  apps stay.
+- **Two ways between them.** The shell's surfaces are ordinary ones
+  (layer-shell: desktop in the background, dock on top, menus and banners
+  above all). All else goes over a private socket (`paw_wayland::ipc`, a
+  line of JSON each way): the list of windows, what to do with them, places
+  of panels, shortcuts, captures, the clipboard's text. Its path is in
+  `PAWLAND_SOCKET`, which the shell takes out of its environment: the apps it
+  starts do not get it.
+- **Backends** (`backend/`): `drm` (a login of its own: libseat, KMS,
+  libinput), `window` (in a window of another desktop), `headless` (tests).
+- **Frames** (`frame.rs`, `effects.rs`): title bars for programs that let us
+  draw them, with the home desktop's colours and buttons; round corners and
+  shadows with `picom.conf`'s measures.
+- **Displays** (`displays.rs`): a display can be several outputs, see
+  `experiments/split-screen`.
+- **Lock** (`lock.rs`): ext-session-lock. The screen stays locked if the locker
+  dies.
+- **X windows** (`paw-xserver/src/native/wayland.rs`): ordinary windows of the
+  shell's process; frameless ones (menus) are layer surfaces placed over the
+  socket. The keyboard goes to one of those while its client has grabbed it.
+
+Pictures of the screen for apps are `capture.rs`: `ext-image-copy-capture`
+(displays and windows, into memory or video memory) and `wlr-screencopy`.
+Any client may take them, as on X11; it is shown (below). The desktop portal
+is `xdg-desktop-portal-wlr` on top of that, with `pawshell --share-screen`
+as its chooser (`packaging/xdg-desktop-portal/wlr.conf`).
+
+## App activity (`paw_core::activity`)
+
+Who looks into, or acts for, whom. Those who see it call
+`activity::report`; the shell (`monitor.rs`) keeps the log and draws the
+pills and the panel. A report has the program and those that started it,
+read at once: tools such as `xdotool` are gone a moment later, and the agent
+behind them is what matters.
+
+| Seen by | What |
+|---|---|
+| our X server (`server/activity.rs`) | every request: pictures of the root or others' windows (GetImage, CopyArea, RENDER), events sent to them, the pointer warped, windows moved or closed, keys followed on them or on the root (XInput 2 too), the clipboard read without the focus |
+| Xorg (`paw-x11/src/watch.rs`) | the same by RECORD, of those requests only, with XTEST, MIT-SHM, Composite and other recorders; not CopyArea of the root (too frequent) |
+| `pawland` (`capture.rs`) | pictures of displays and windows. There is no other way in: no virtual keyboard or pointer, no clipboard without the focus |
+| D-Bus (`paw-freedesktop/src/watch.rs`) | portals: screen sharing, screenshots, remote control; the accessibility bus: text read, actions, text entered |
+| Linux devices (there too) | devices made with uinput (`ydotool`), programs that read a keyboard's device |
+| Windows (`paw-win32/src/activity.rs`) | Windows.Graphics.Capture by the privacy settings' record; that keys were injected, not by whom. Not GDI or Desktop Duplication, nor UI Automation |
+
+What a request means is one function for both X servers
+(`activity/x.rs`). Not shown (`activity::is_trusted`): PawShell's own
+programs, widgets and what widgets start, the window manager and the
+compositor, and an app's business with its own processes.
 
 ## freedesktop specifics (`paw-freedesktop`)
 
@@ -754,8 +814,8 @@ dragged out of the panel.
 
 ## Own X server (`paw-xserver`, proof of concept)
 
-Where the platform has no X server (Windows; later Wayland without
-Xwayland, macOS), PawShell can run its own, and the apps it starts find it
+Where the platform has no X server (Windows, our Wayland session; later
+macOS), PawShell can run its own, and the apps it starts find it
 through `DISPLAY`. What sets it apart: its windows are the platform's own.
 
 - **Shape.** `native::Native` is the platform's side (list top-level
@@ -964,7 +1024,7 @@ differs is where the data comes from and how the shell talks to the system.
 | See-through menus, panels and dock | transparent DirectComposition windows | needs a compositing manager (picom); without one the dock is cut to its rounded shape and menus are square |
 | Pointer left the dock after an external drag | `GetCursorPos` | `QueryPointer` |
 | Shake to find the pointer | layered window, `MagShowSystemCursor`, `GetCursorPos` | override-redirect window, `XFixesHideCursor`, XInput 2 raw motion |
-| Own X server: native windows for X clients | Win32 top-level windows (`EnumWindows`, `PrintWindow`, `SetWindowPos`) | server runs, but no native windows yet (Wayland: foreign-toplevel protocols) |
+| Own X server: native windows for X clients | Win32 top-level windows (`EnumWindows`, `PrintWindow`, `SetWindowPos`) | our Wayland session: the compositor's windows, over its socket |
 
 Platform-only fixes worth knowing when porting: banners must be placed
 before they are shown (Windows shows a hidden GPUI window at the default
@@ -1007,8 +1067,22 @@ Near term
       dockapp capture and input code on a separate X connection. Its IDs
       are XIDs. StatusNotifierItem IDs start above the XID range.
 - [ ] freedesktop: XDG autostart, global menu
-      (dbusmenu), Wayland (layer-shell, foreign-toplevel) for wlroots
-      compositors.
+      (dbusmenu).
+- [x] App activity: who looks at the screen or acts for the user
+- [ ] App activity: control, not only showing. Rules for each program
+      (allow, ask, deny; apart for seeing, following keys and acting) and a
+      question the first time; showing alone stays the default.
+      - [ ] Our X server and `pawland`: they carry the requests out, so they
+            can refuse them.
+      - [ ] Foreign X servers: RECORD only tells, it cannot refuse. X11
+            namespaces can keep clients apart: support them where the server
+            has them (today XLibre's Xnamespace extension, not X.Org). A
+            client's namespace follows from its authentication token, so
+            PawShell would start an agent with a token of its own.
+      - [ ] Agents in a sandbox that has only our server's socket: without
+            one, a program of the same user can go around any rule.
+- [ ] Wayland session with our own compositor: runs; input methods and
+      display settings are missing.
 - [x] Notification history (Notification Center behind the clock).
 - [ ] Notification actions and replies; history kept across restarts.
 - [x] Dock: names on hover, launch feedback, drag to reorder/pin, folders

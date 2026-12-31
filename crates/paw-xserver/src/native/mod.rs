@@ -3,6 +3,8 @@
 
 #[cfg(windows)]
 mod look;
+#[cfg(unix)]
+mod wayland;
 #[cfg(windows)]
 mod win32;
 #[cfg(unix)]
@@ -154,6 +156,11 @@ pub trait Native: Send + Sync {
     /// screen (`window` None, screen coordinates) or of a window's visible
     /// frame (relative to it). Areas outside come back black.
     fn capture(&self, window: Option<u64>, rect: Rect) -> Option<Vec<u8>>;
+    /// Whether the fourth byte of a whole window's picture is its outline:
+    /// 0 outside its round corners (their colour is as if it were square).
+    fn outlines(&self) -> bool {
+        false
+    }
     fn act(&self, id: u64, action: Action);
     /// The window's icon as `_NET_WM_ICON` has it: width, height, then ARGB
     /// rows, for each size there is. None where it has none, or the
@@ -222,6 +229,12 @@ pub trait Native: Send + Sync {
         let _ = rect;
         None
     }
+    /// Calls `moved` (from any thread) with one of our windows' handle and
+    /// the place of its client area, whenever that changed. False where the
+    /// windows know their places themselves; on Wayland they do not.
+    fn watch_places(&self, _moved: Box<dyn Fn(u64, i32, i32) + Send + Sync>) -> bool {
+        false
+    }
     /// Moves one of our frameless windows (screen coordinates).
     fn place_own(&self, _handle: u64, _x: i32, _y: i32) {}
     /// Puts one of our popups right under another window (its handle, or a
@@ -230,6 +243,10 @@ pub trait Native: Send + Sync {
     /// Makes one of our windows frameless at exactly this place and size
     /// (thin ones too: menus' edges, highlight frames).
     fn own_popup(&self, _handle: u64, _rect: Rect, _dock: bool) {}
+
+    /// Gives one of our frameless windows the keyboard, or takes it back:
+    /// its client grabbed it (elsewhere the host activates the window).
+    fn focus_own(&self, _handle: u64, _on: bool) {}
 
     /// Keeps one of our windows under the docks.
     fn put_under_docks(&self, _handle: u64) {}
@@ -256,6 +273,9 @@ pub trait Native: Send + Sync {
         None
     }
     fn set_clipboard_text(&self, _text: &str) {}
+    /// Calls `taken` (from any thread) when a program of the host's took
+    /// the clipboard over.
+    fn watch_clipboard(&self, _taken: Box<dyn Fn() + Send + Sync>) {}
 
     /// The look X clients are told of (XSETTINGS, `Xft.dpi`).
     fn look(&self) -> Look {
@@ -274,6 +294,11 @@ pub fn platform() -> Arc<dyn Native> {
     }
     #[cfg(not(windows))]
     {
+        // PawShell's compositor under us, else nothing that can be asked.
+        #[cfg(unix)]
+        if let Some(client) = paw_wayland::client() {
+            return Arc::new(wayland::Wayland::new(client.clone()));
+        }
         none()
     }
 }
@@ -285,7 +310,7 @@ pub fn x11_display(name: Option<&str>) -> anyhow::Result<Arc<dyn Native>> {
     x11::X11Display::connect(name)
 }
 
-/// No native windows (Wayland and macOS come later): one empty screen.
+/// No native windows (another's Wayland compositor, macOS): one empty screen.
 pub fn none() -> Arc<dyn Native> {
     Arc::new(NoWindows)
 }

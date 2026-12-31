@@ -91,11 +91,24 @@ if have dbus-update-activation-environment; then
         XDG_RUNTIME_DIR QT_QPA_PLATFORMTHEME \
         2>/dev/null
 fi
+# Ends what an earlier session left running, unless another desktop's session
+# has it: graphical-session.target does not end with ours, as the portal
+# (Requisite) keeps it up, and the portal would go on with the backends and
+# the display it found then.
+end_graphical() {
+    for unit in $(systemctl --user show -p BoundBy --value graphical-session.target 2>/dev/null); do
+        systemctl --user is-active --quiet "$unit" && return
+    done
+    systemctl --user stop graphical-session.target 2>/dev/null
+}
 # The session's systemd target, for the user services of a graphical
 # session (xdg-desktop-portal: dark style and file choosers for apps).
 # Stopped with the session, which stops those services too.
+if have systemctl; then
+    end_graphical
+fi
 if have systemctl && systemctl --user start pawshell-session.target 2>/dev/null; then
-    trap 'systemctl --user stop pawshell-session.target; kill $(jobs -p) 2>/dev/null' EXIT
+    trap 'systemctl --user stop pawshell-session.target; end_graphical; kill $(jobs -p) 2>/dev/null' EXIT
 fi
 
 # The displays as the user set them up: the X server starts in a mode of

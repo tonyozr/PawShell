@@ -403,6 +403,12 @@ fn dist(root: &Path) -> anyhow::Result<()> {
             stage.join("target/release").join(program),
         )?;
     }
+    if build_compositor(root)? {
+        std::fs::copy(
+            root.join("target/release/pawland"),
+            stage.join("target/release/pawland"),
+        )?;
+    }
     copy_tree(&root.join("packaging"), &stage.join("packaging"))?;
     let name = dist_name("linux", "run")
         .trim_end_matches(".run")
@@ -444,6 +450,39 @@ fn build_split_screen(root: &Path) -> anyhow::Result<()> {
     )
 }
 
+/// The Wayland session's compositor (`pawland`), where the libraries it needs
+/// are there to build with; it is an option. False without them.
+#[cfg(unix)]
+fn build_compositor(root: &Path) -> anyhow::Result<bool> {
+    const LIBRARIES: [&str; 6] = [
+        "libinput",
+        "libseat",
+        "libudev",
+        "gbm",
+        "libdrm",
+        "xkbcommon",
+    ];
+    let there = Command::new("pkg-config")
+        .arg("--exists")
+        .args(LIBRARIES)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !there {
+        eprintln!(
+            "no Wayland session: it needs the development files of {}",
+            LIBRARIES.join(", ")
+        );
+        return Ok(false);
+    }
+    run_cmd(Command::new(env!("CARGO")).current_dir(root).args([
+        "build",
+        "--release",
+        "-p",
+        "paw-compositor",
+    ]))?;
+    Ok(true)
+}
+
 /// FreeBSD: a pkg(8) package, `PawShell-<version>-freebsd<major>-<arch>.pkg`,
 /// with what the port
 /// (`packaging/freebsd`) puts in it: `install.sh` stages the files under
@@ -473,6 +512,9 @@ fn dist(root: &Path) -> anyhow::Result<()> {
         "paw-xstage",
     ]))?;
     build_split_screen(root)?;
+    // install.sh takes the one it finds: not one of an earlier build.
+    let _ = std::fs::remove_file(root.join("target/release/pawland"));
+    let wayland = build_compositor(root)?;
     let dist = root.join("target").join("dist");
     let work = dist.join("freebsd");
     fresh_dir(&work)?;
@@ -498,6 +540,17 @@ fn dist(root: &Path) -> anyhow::Result<()> {
 
     let binary = stage.join(&PREFIX[1..]).join("bin/pawshell");
     let mut deps = linked_packages(&binary)?;
+    if wayland {
+        for dep in linked_packages(&stage.join(&PREFIX[1..]).join("bin/pawland"))? {
+            if !deps.contains(&dep) {
+                deps.push(dep);
+            }
+        }
+        // What gives the user the display and the input devices.
+        if !deps.iter().any(|(n, _, _)| n == "seatd") {
+            deps.push(package("seatd")?);
+        }
+    }
     // What the session runs (RUN_DEPENDS and the default options in the
     // port's Makefile), and what GPUI loads at run time rather than links:
     // Vulkan, and EGL (libglvnd) for its GL fallback.

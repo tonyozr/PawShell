@@ -6,6 +6,7 @@
 //! started by Winlogon instead of `explorer.exe` ("shell mode").
 #![cfg(windows)]
 
+pub mod activity;
 mod app_groups;
 mod app_keys;
 pub mod appearance;
@@ -93,6 +94,8 @@ pub fn terminate_process(pid: u32) -> bool {
 pub fn end_with_us(process: &std::process::Child) -> std::io::Result<()> {
     process::end_with_us(process).map_err(std::io::Error::from)
 }
+
+pub use process::app_display_name;
 
 #[doc(hidden)]
 pub fn process_image_path(pid: u32) -> Option<std::path::PathBuf> {

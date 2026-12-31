@@ -10,3 +10,7 @@ bin/pawsplit
 %%DATADIR%%/picom.conf
 share/xdg-desktop-portal/pawshell-portals.conf
 share/xsessions/pawshell.desktop
+%%WAYLAND%%bin/pawland
+%%WAYLAND%%bin/pawshell-wayland-session
+%%WAYLAND%%etc/xdg/xdg-desktop-portal-wlr/PawShell
+%%WAYLAND%%share/wayland-sessions/pawshell-wayland.desktop

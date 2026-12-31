@@ -18,6 +18,8 @@
 //! - [`openbox`]: the window manager's theme and title bars, as the home
 //!   desktop has them.
 //! - [`usage`]: apps used most, finding files.
+//! - [`watch`]: who uses the portals, accessibility or virtual devices to
+//!   look at the screen or to type, for the activity monitor.
 //! - [`session`]: lock, sign out, restart, shut down (logind).
 
 #![cfg(unix)]
@@ -34,6 +36,7 @@ pub mod openbox;
 pub mod session;
 pub mod tray;
 pub mod usage;
+pub mod watch;
 
 use std::process::{Command, Stdio};
 

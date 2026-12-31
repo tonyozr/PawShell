@@ -2,7 +2,7 @@
 
 Cuts one screen into several monitors that are real for programs: windows
 maximize onto them, games go full screen on them, each can be shared.
-For Windows 11 (one monitor) and X11 (RandR 1.5).
+For Windows 11 (one monitor), X11 (RandR 1.5) and PawShell's Wayland session.
 
 `pawsplit` (in the paw menu, "Split Screen…") is the editor. The pointer is
 the knife: moved left and right it holds a vertical line, up and down a
@@ -60,6 +60,16 @@ What to know:
 `pawsplit --session "0,0,1280,1440;1280,0,1280,1440"` splits without the editor
 (x, y, width, height of each area), `pawsplit --clean` ends all splits.
 
+## Wayland (PawShell's session)
+
+The compositor, `pawland`, makes each area an output, as if it were a monitor
+of its own, and tells programs of those only. None of what is said of X11
+above applies: GTK, Qt and SDL all see real monitors. The compositor also
+holds the split: it fits the areas to another size, and ends it at
+Ctrl+Alt+Shift+F12. No process stays. The editor is the same, in a window of
+PawShell's X server. Other Wayland compositors have no way to do this for a
+program.
+
 ## How it is built
 
 - `src/layout.rs`: the cuts; `knife.rs`: the pointer that makes them
@@ -67,7 +77,8 @@ What to know:
   `moving.rs`, `colour.rs`: measuring (`--moving`, `--shared`, `--colours`)
 - `driver/`: its virtual monitors, from Microsoft's IddSampleDriver (MS-PL)
 - `src/x11/`: X11. `editor.rs`, `canvas.rs`: what is seen; `monitors.rs`:
-  RandR; `session.rs`: what holds the split
+  RandR; `session.rs`: what holds the split; `pawland.rs`: PawShell's Wayland
+  compositor (its side: `crates/paw-compositor/src/displays.rs`)
 
 Windows:
 `build.ps1 -Wdk <folder c of the package Microsoft.Windows.WDK.x64> [-Install]`

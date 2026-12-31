@@ -405,7 +405,7 @@ fn open_level(
             titlebar: None,
             focus: true,
             show: true,
-            kind: WindowKind::PopUp,
+            kind: on.map_or(WindowKind::PopUp, |s| s.panel(ShellRole::Menu, origin)),
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,

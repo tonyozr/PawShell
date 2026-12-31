@@ -14,6 +14,9 @@
 #   DESTDIR=/tmp/stage packaging/install.sh --prebuilt
 #                                    into a staging root, for a package
 #
+# Also as a Wayland session ("PawShell (Wayland)"), where the
+# libraries its compositor is built with are there.
+#
 # Portable sh and POSIX tools only: the same script on Linux and the BSDs
 # (whose install(1) has no GNU -D, and whose sed -i takes an argument).
 set -eu
@@ -39,6 +42,7 @@ case "$os" in
     Linux) SESSIONS=${SESSIONS:-/usr/share/xsessions} ;;
     *) SESSIONS=${SESSIONS:-/usr/local/share/xsessions} ;;
 esac
+WAYLAND_SESSIONS=${WAYLAND_SESSIONS:-$(dirname "$SESSIONS")/wayland-sessions}
 # The user's systemd looks for units in $PREFIX/lib/systemd/user for /usr
 # and /usr/local, in ~/.local/share/systemd/user for a home prefix. Only
 # where there is systemd.
@@ -92,13 +96,19 @@ if [ "$action" = install ] && [ -z "$prebuilt" ]; then
     # Split Screen, a project of its own; built into target/ as well.
     cargo build --release --manifest-path experiments/split-screen/Cargo.toml \
         --target-dir target
+    # The compositor of the Wayland session, an option: it needs more
+    # libraries than the rest.
+    rm -f target/release/pawland
+    if pkg-config --exists libinput libseat libudev gbm libdrm xkbcommon 2>/dev/null; then
+        cargo build --release -p paw-compositor
+    fi
 fi
 
 # The folders written to, and whether any is not the user's to write.
 needs_root() {
     for place in "$DESTDIR$PREFIX/bin" "$DESTDIR$share" \
         "$DESTDIR$PREFIX/share/xdg-desktop-portal" "$DESTDIR$SESSIONS" \
-        ${units:+"$DESTDIR$units"}; do
+        "$DESTDIR$WAYLAND_SESSIONS" ${units:+"$DESTDIR$units"}; do
         while [ ! -e "$place" ]; do
             place=$(dirname "$place")
         done
@@ -168,7 +178,7 @@ if [ "$(id -u)" != 0 ] && needs_root; then
             echo "Removing PawShell from $PREFIX and $SESSIONS as root ($tool)."
         fi
         if as_root "$tool" env PREFIX="$PREFIX" DESTDIR="$DESTDIR" SESSIONS="$SESSIONS" \
-            ${UNITS:+UNITS="$UNITS"} HOME="$HOME" PAWSHELL_STARTED="$mark/started" \
+            WAYLAND_SESSIONS="$WAYLAND_SESSIONS" ${UNITS:+UNITS="$UNITS"} HOME="$HOME" PAWSHELL_STARTED="$mark/started" \
             sh "$PWD/packaging/install.sh" --prebuilt "$@"; then
             exit 0
         fi
@@ -183,13 +193,20 @@ if [ "$(id -u)" != 0 ] && needs_root; then
 fi
 [ -n "${PAWSHELL_STARTED:-}" ] && : >"$PAWSHELL_STARTED"
 
+# Where xdg-desktop-portal-wlr looks for our settings.
+case "$os" in
+    FreeBSD) chooser=/usr/local/etc/xdg/xdg-desktop-portal-wlr/PawShell ;;
+    *) chooser=/etc/xdg/xdg-desktop-portal-wlr/PawShell ;;
+esac
+
 case "$action" in
     uninstall)
         gone "$PREFIX/bin/pawshell" "$PREFIX/bin/pawshell-session" \
             "$PREFIX/bin/paw-widgets" "$PREFIX/bin/paw-theme" "$PREFIX/bin/paw-desktopfiles" \
             "$PREFIX/bin/paw-corners" "$PREFIX/bin/xstage" "$PREFIX/bin/pawsplit" "$share" \
             "$PREFIX/share/xdg-desktop-portal/pawshell-portals.conf" \
-            "$SESSIONS/pawshell.desktop"
+            "$PREFIX/bin/pawland" "$PREFIX/bin/pawshell-wayland-session" "$chooser" \
+            "$SESSIONS/pawshell.desktop" "$WAYLAND_SESSIONS/pawshell-wayland.desktop"
         [ -n "$units" ] && gone "$units/pawshell-session.target"
         echo "PawShell removed."
         exit 0
@@ -221,24 +238,57 @@ put 644 packaging/xdg-desktop-portal/pawshell-portals.conf \
 if [ -n "$units" ]; then
     put 644 packaging/systemd/pawshell-session.target "$units/pawshell-session.target"
 fi
-if [ "${1:-}" != --no-session ]; then
-    # The session entry runs pawshell-session from PATH; outside the usual
-    # PATH, name it in full.
-    case ":/usr/local/bin:/usr/bin:/bin:" in
-        *":$PREFIX/bin:"*) exec_line="pawshell-session" ;;
-        *) exec_line="$PREFIX/bin/pawshell-session" ;;
-    esac
+# The Wayland session, if its compositor was built.
+wayland=
+if [ -f target/release/pawland ]; then
+    wayland=1
+    put 755 target/release/pawland "$PREFIX/bin/pawland"
+    put 755 packaging/pawshell-wayland-session "$PREFIX/bin/pawshell-wayland-session"
+    # Sharing the screen: the portal's service asks through PawShell. Named
+    # in full: the user's systemd starts it, with a PATH of its own.
     tmp=$(mktemp)
-    sed "s|^Exec=.*|Exec=$exec_line|; s|^TryExec=.*|TryExec=$exec_line|" \
-        packaging/xsessions/pawshell.desktop >"$tmp"
-    put 644 "$tmp" "$SESSIONS/pawshell.desktop"
+    sed "s|=pawshell |=$PREFIX/bin/pawshell |" packaging/xdg-desktop-portal/wlr.conf >"$tmp"
+    put 644 "$tmp" "$chooser"
     rm -f "$tmp"
+else
+    # One of an earlier version does not go with this shell.
+    gone "$PREFIX/bin/pawland" "$PREFIX/bin/pawshell-wayland-session" "$chooser" \
+        "$WAYLAND_SESSIONS/pawshell-wayland.desktop"
+fi
+# entry SOURCE TARGET: a session entry. It runs its script from PATH;
+# outside the usual PATH, name it in full.
+entry() {
+    tmp=$(mktemp)
+    case ":/usr/local/bin:/usr/bin:/bin:" in
+        *":$PREFIX/bin:"*) cat "$1" >"$tmp" ;;
+        *) sed "s|^\(TryExec\)=|\1=$PREFIX/bin/|; s|^\(Exec\)=|\1=$PREFIX/bin/|" "$1" >"$tmp" ;;
+    esac
+    put 644 "$tmp" "$2"
+    rm -f "$tmp"
+}
+if [ "${1:-}" != --no-session ]; then
+    entry packaging/xsessions/pawshell.desktop "$SESSIONS/pawshell.desktop"
+    [ -z "$wayland" ] || entry packaging/wayland-sessions/pawshell-wayland.desktop \
+        "$WAYLAND_SESSIONS/pawshell-wayland.desktop"
 fi
 
 echo "PawShell installed: $DESTDIR$PREFIX/bin/pawshell, pawshell-session, $DESTDIR$share."
 [ -n "$DESTDIR" ] && exit 0
 if [ "${1:-}" != --no-session ]; then
     echo "Sign out and pick PawShell in the login screen's session list."
+    [ -z "$wayland" ] || echo "PawShell (Wayland) there is the Wayland session, an option."
+fi
+# Last, where it is seen: the login screen lacks an entry one may look for.
+if [ -z "$wayland" ]; then
+    echo "Note: PawShell (Wayland) is NOT installed: its compositor was not built, for want"
+    echo "of the development files of libinput, libseat, libudev, gbm, libdrm or xkbcommon."
+    if command -v dnf >/dev/null 2>&1; then
+        echo "    sudo dnf install libinput-devel libseat-devel systemd-devel mesa-libgbm-devel \\"
+        echo "        libdrm-devel libxkbcommon-devel"
+    elif [ "$os" = FreeBSD ]; then
+        echo "    pkg install pkgconf libinput libudev-devd seatd mesa-libs libdrm libxkbcommon"
+    fi
+    echo "Then install again."
 fi
 command -v openbox >/dev/null 2>&1 ||
     echo "Note: no window manager found; install openbox (or set PAWSHELL_WM)."

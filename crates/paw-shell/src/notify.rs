@@ -11,7 +11,7 @@ use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, FontWeight, InteractiveElement,
     IntoElement, MouseButton, ParentElement, Pixels, Render, RenderImage, SharedString,
     StatefulInteractiveElement, Styled, Task, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions, div, img, point, prelude::FluentBuilder, px, size,
+    WindowOptions, div, img, point, prelude::FluentBuilder, px, size,
 };
 use paw_core::{Notification, NotificationTarget};
 
@@ -173,7 +173,7 @@ pub fn show(notification: Notification, cx: &mut App) {
             focus: false,
             // Shown without activation once it has its role.
             show: false,
-            kind: WindowKind::PopUp,
+            kind: display.panel(ShellRole::Banner, origin),
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,

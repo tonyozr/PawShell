@@ -6,6 +6,7 @@
 //! Windows the Win32 backend and, when an X server is reachable, the X11
 //! backend feed the same dock, so X11 apps sit next to native ones.
 
+pub mod activity;
 pub mod appearance;
 pub mod backend;
 pub mod catalog;

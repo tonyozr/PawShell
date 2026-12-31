@@ -13,7 +13,7 @@
 //! Where a window's menu is comes from its X properties
 //! ([`paw_x11::appmenu::MenuHints`]) or from the registrar.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -28,8 +28,15 @@ const DBUSMENU: &str = "com.canonical.dbusmenu";
 
 type Changed = Box<dyn Fn(u32) + Send + Sync>;
 
-/// Windows registered with the registrar: XID → (bus name, object path).
-type Registered = Arc<Mutex<HashMap<u32, (String, String)>>>;
+/// Windows registered with the registrar, by the app's bus name and the
+/// number it gave: an XID, or on Wayland one of its own.
+type Registered = Arc<Mutex<BTreeMap<(String, u32), Menu>>>;
+
+struct Menu {
+    path: String,
+    /// The app's process, if the bus told.
+    pid: Option<u32>,
+}
 
 /// Where a window's menu was read from last, and how to run its commands.
 #[derive(Clone)]
@@ -103,34 +110,48 @@ impl Registrar {
 
 #[zbus::interface(name = "com.canonical.AppMenu.Registrar")]
 impl Registrar {
-    fn register_window(
+    async fn register_window(
         &self,
         window_id: u32,
         menu_object_path: OwnedObjectPath,
         #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
     ) {
         let Some(sender) = header.sender() else {
             return;
         };
-        self.registered.lock().unwrap().insert(
-            window_id,
-            (sender.to_string(), menu_object_path.to_string()),
-        );
+        let pid = match zbus::fdo::DBusProxy::new(connection).await {
+            Ok(bus) => (bus.get_connection_unix_process_id(sender.clone().into()))
+                .await
+                .ok(),
+            Err(_) => None,
+        };
+        let menu = Menu {
+            path: menu_object_path.to_string(),
+            pid,
+        };
+        let key = (sender.to_string(), window_id);
+        self.registered.lock().unwrap().insert(key, menu);
         self.changed(window_id);
     }
 
-    fn unregister_window(&self, window_id: u32) {
-        if self.registered.lock().unwrap().remove(&window_id).is_some() {
+    fn unregister_window(&self, window_id: u32, #[zbus(header)] header: zbus::message::Header<'_>) {
+        let Some(sender) = header.sender() else {
+            return;
+        };
+        let key = (sender.to_string(), window_id);
+        if self.registered.lock().unwrap().remove(&key).is_some() {
             self.changed(window_id);
         }
     }
 
     fn get_menu_for_window(&self, window_id: u32) -> zbus::fdo::Result<(String, OwnedObjectPath)> {
         let registered = self.registered.lock().unwrap();
-        let (service, path) = registered
-            .get(&window_id)
+        let mut all = registered.iter();
+        let ((service, _), menu) = all
+            .find(|((_, window), _)| *window == window_id)
             .ok_or_else(|| zbus::fdo::Error::InvalidArgs("no menu for this window".into()))?;
-        let path = OwnedObjectPath::try_from(path.as_str())
+        let path = OwnedObjectPath::try_from(menu.path.as_str())
             .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))?;
         Ok((service.clone(), path))
     }
@@ -184,14 +205,14 @@ fn serve_registrar(registered: Registered, changed: Arc<OnceLock<Changed>>) {
                 let gone = args.name().to_string();
                 let windows: Vec<u32> = {
                     let mut registered = registered.lock().unwrap();
-                    let windows = registered
-                        .iter()
-                        .filter(|(_, (service, _))| *service == gone)
-                        .map(|(w, _)| *w)
-                        .collect::<Vec<_>>();
-                    for w in &windows {
-                        registered.remove(w);
-                    }
+                    let mut windows = Vec::new();
+                    registered.retain(|(service, window), _| {
+                        let stays = *service != gone;
+                        if !stays {
+                            windows.push(*window);
+                        }
+                        stays
+                    });
                     windows
                 };
                 if let Some(changed) = changed.get() {
@@ -396,8 +417,18 @@ impl Menus {
         if let Some(gtk) = hints.gtk.as_ref().filter(|g| g.menubar_path.is_some()) {
             return Some(Located::Gtk(gtk.clone()));
         }
-        let registered = self.registered.lock().unwrap().get(&window).cloned();
-        registered.map(|(service, path)| Located::DBusMenu(service, path))
+        let registered = self.registered.lock().unwrap();
+        let mut all = registered.iter();
+        let found = match hints.process {
+            None => all.find(|((_, w), _)| *w == window),
+            // By the order its windows came in: the last one for those
+            // beyond.
+            Some((pid, nth)) => {
+                let own = all.filter(|(_, menu)| menu.pid == Some(pid));
+                own.take(nth + 1).last()
+            }
+        };
+        found.map(|((service, _), menu)| Located::DBusMenu(service.clone(), menu.path.clone()))
     }
 
     /// The menu at (`service`, `path`) changed: the windows showing it
@@ -579,6 +610,9 @@ impl Menus {
         // The bar's titles may sit in sections: no separators between them.
         let mut bar = builder.items(0, 0, 0);
         bar.retain(|item| !matches!(item.kind, MenuItemKind::Separator));
+        // LibreOffice has all of its titles there twice.
+        let mut titles = std::collections::HashSet::new();
+        bar.retain(|item| titles.insert(item.label.clone()));
         let commands = builder.commands;
         self.remember(
             window,

@@ -24,7 +24,7 @@ use gpui::{
 };
 
 use crate::draw::{Bitmap, Family, FontMetrics, FontSpec, Fonts, Op, Pen, halved};
-use crate::{CursorShape, HostAction, HostEvent, Layer, ModState, Pointer, Server};
+use crate::{CursorShape, HostAction, HostEvent, Layer, ModState, Pointer, Server, TopLevel};
 
 /// What happens to the dockapps the server shows: the host shows them as
 /// widgets (by the window shown; see `Server::dockapp`).
@@ -248,7 +248,7 @@ fn open(
             ..Default::default()
         }),
         kind: if top.override_redirect {
-            WindowKind::PopUp
+            popup(&top)
         } else {
             WindowKind::Normal
         },
@@ -298,8 +298,35 @@ fn open(
     }))
 }
 
-/// The platform's handle of a window (HWND on Windows).
+/// What a frameless window is opened as: on Wayland only a layer can be
+/// placed where the client wants it.
+fn popup(top: &TopLevel) -> WindowKind {
+    #[cfg(unix)]
+    if paw_wayland::client().is_some() {
+        use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
+        // From the corner of its display; the server then places it on the
+        // whole screen (`Native::own_popup`).
+        let none = px(0.);
+        return WindowKind::LayerShell(LayerShellOptions {
+            namespace: "pawx".into(),
+            layer: Layer::Overlay,
+            anchor: Anchor::TOP | Anchor::LEFT,
+            margin: Some((px(top.y as f32), none, none, px(top.x as f32))),
+            keyboard_interactivity: KeyboardInteractivity::None,
+            ..Default::default()
+        });
+    }
+    let _ = top;
+    WindowKind::PopUp
+}
+
+/// The platform's handle of a window (HWND on Windows; on Wayland its
+/// surface's number).
 fn native_handle(window: &Window) -> Option<u64> {
+    #[cfg(unix)]
+    if let Some(id) = paw_wayland::surface_id(window) {
+        return Some(id.into());
+    }
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(h) => Some(h.hwnd.get() as u64),

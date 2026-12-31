@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=PawShell (Wayland)
+Comment=Minimal desktop shell with a global menu bar and dock (Wayland)
+Exec=pawshell-wayland-session
+TryExec=pawland
+Type=Application
+# As in the X11 session's entry: the script adds the home desktop.
+DesktopNames=PawShell;

@@ -7,6 +7,7 @@
 //! know are ignored (or answered with BadImplementation when the client
 //! waits for a reply), so clients carry on instead of hanging.
 
+mod activity;
 mod desktop;
 pub(crate) mod desktops;
 mod dockapp;
@@ -26,6 +27,7 @@ pub use dockapp::{DockApp, WidgetHints};
 pub use shape::Rect as ShapeRect;
 pub use tray::TrayApp;
 
+use paw_core::activity::Party;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -335,9 +337,18 @@ struct Pixmap {
     /// All of it as one picture, once something read it so, until it is
     /// drawn into.
     flat: Option<Arc<Bitmap>>,
+    /// A copy of a native window with round corners (`Native::outlines`),
+    /// or a copy of that by RENDER: see-through outside them, though its
+    /// depth has no alpha. A stage manager's pictures look like the windows.
+    outlined: bool,
 }
 
 impl Pixmap {
+    /// What is where nothing was drawn: black, if it has no alpha.
+    fn background(&self) -> Option<Pixel> {
+        (self.depth == 24 && !self.outlined).then_some(0xff00_0000)
+    }
+
     /// Its draw list, to draw into.
     fn list(&mut self) -> &mut Vec<Op> {
         self.flat = None;
@@ -354,14 +365,13 @@ impl Pixmap {
         let flat = match &self.ops[..] {
             [Op::Image { x: 0, y: 0, bitmap }]
                 if (bitmap.width, bitmap.height) == (w, h)
-                    && (self.depth != 24
+                    && (self.background().is_none()
                         || bitmap.bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 255)) =>
             {
                 bitmap.clone()
             }
             ops => {
-                // Black where nothing was drawn, if it has no alpha.
-                let background = (self.depth == 24).then_some(0xff00_0000);
+                let background = self.background();
                 Arc::new(Bitmap {
                     id: draw::new_id(),
                     width: w,
@@ -889,6 +899,8 @@ struct Conn {
 
 pub(crate) struct Shared {
     native: Arc<dyn Native>,
+    /// The platform says where our windows are (see `watch_places`).
+    places_told: AtomicBool,
     state: Mutex<State>,
     conns: Mutex<HashMap<u32, Arc<Conn>>>,
     host: Mutex<Option<async_channel::Sender<HostEvent>>>,
@@ -913,6 +925,7 @@ impl Shared {
     pub(crate) fn new(native: Arc<dyn Native>, cookie: [u8; auth::COOKIE_LEN]) -> Shared {
         Shared {
             native,
+            places_told: AtomicBool::new(false),
             state: Mutex::new(State::default()),
             conns: Mutex::new(HashMap::new()),
             host: Mutex::new(None),
@@ -1010,6 +1023,62 @@ impl Shared {
 
     pub(crate) fn watch_desktops(&self, changed: Box<dyn Fn() + Send + Sync>) {
         self.native.watch_desktops(changed);
+    }
+
+    /// An X client that has the CLIPBOARD loses it when the host's is taken.
+    pub(crate) fn watch_clipboard(self: &Arc<Self>) {
+        let shared = Arc::downgrade(self);
+        self.native.watch_clipboard(Box::new(move || {
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            let time = shared.time();
+            let mut out = Outbox::new();
+            {
+                let mut state = shared.state();
+                let selection = state.atoms.intern("CLIPBOARD");
+                if let Some((owner, client)) = state.selections.remove(&selection) {
+                    let mut e = Out::default();
+                    e.u8(SELECTION_CLEAR)
+                        .u8(0)
+                        .u16(0)
+                        .u32(time)
+                        .u32(owner)
+                        .u32(selection)
+                        .zeros(16);
+                    out.push((client, e.0));
+                }
+            }
+            shared.send(out);
+        }));
+    }
+
+    /// Top-levels' places, where the platform tells them, not the windows.
+    pub(crate) fn watch_places(self: &Arc<Self>) {
+        let shared = Arc::downgrade(self);
+        let moved = move |handle, x, y| {
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            let top = {
+                let state = shared.state();
+                let it = |(_, known): &(&u32, &u64)| **known == handle;
+                state.handles.iter().find(it).map(|(top, _)| *top)
+            };
+            if let Some(top) = top {
+                shared.moved(top, x, y);
+            }
+        };
+        if self.native.watch_places(Box::new(moved)) {
+            self.places_told.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// A window of the host's says it is there.
+    pub(crate) fn host_moved(&self, top: u32, x: i32, y: i32) {
+        if !self.places_told.load(Ordering::Relaxed) {
+            self.moved(top, x, y);
+        }
     }
 
     /// The host's appearance, over the platform's look from now on.
@@ -1270,6 +1339,13 @@ impl Shared {
         self.apply_icon(top);
         self.apply_class(top);
         self.apply_shape(top);
+        // It may have been placed before we knew it.
+        if self.places_told.load(Ordering::Relaxed)
+            && popup.is_none()
+            && let Some(window) = self.native.window(handle)
+        {
+            self.moved(top, window.rect.x, window.rect.y);
+        }
         if let Some(((x, y, w, h), dock, below)) = popup {
             let screen = self.native.screen();
             self.native.own_popup(
@@ -1286,6 +1362,26 @@ impl Shared {
             if below {
                 self.native.put_under_docks(handle);
             }
+            let grabbed = {
+                let state = self.state();
+                let window = state.keyboard_grab.map(|(window, _)| window);
+                window.and_then(|w| state.toplevel(w)) == Some(top)
+            };
+            if grabbed {
+                self.focus_popup(top, true);
+            }
+        }
+    }
+
+    /// Gives a frameless window the keyboard, or takes it back.
+    fn focus_popup(&self, top: u32, on: bool) {
+        let handle = {
+            let state = self.state();
+            let popup = (state.windows.get(&top)).is_some_and(|w| w.override_redirect);
+            state.handles.get(&top).copied().filter(|_| popup)
+        };
+        if let Some(handle) = handle {
+            self.native.focus_own(handle, on);
         }
     }
 
@@ -2271,6 +2367,7 @@ pub(crate) fn serve(
     close: Box<dyn Fn() + Send + Sync>,
     shared: &Shared,
     client: u32,
+    who: &Party,
 ) -> io::Result<()> {
     let conn = Arc::new(Conn {
         writer: Mutex::new(writer),
@@ -2283,7 +2380,7 @@ pub(crate) fn serve(
         return Ok(());
     }
     lock(&shared.conns).insert(client, conn.clone());
-    let result = requests(&mut reader, &conn, shared, client);
+    let result = requests(&mut reader, &conn, shared, client, who);
     lock(&shared.conns).remove(&client);
     disconnect(shared, client);
     result
@@ -2294,6 +2391,7 @@ fn requests(
     conn: &Conn,
     shared: &Shared,
     client: u32,
+    who: &Party,
 ) -> io::Result<()> {
     let mut seq: u16 = 0;
     let mut header = [0u8; 4];
@@ -2334,6 +2432,7 @@ fn requests(
             extra: None,
             big_requests: false,
         };
+        activity::look(shared, client, who, major, header[1], &body);
         let reply = request(&mut ctx, major, header[1], &body);
         if let Some(bytes) = reply {
             lock(&conn.writer).write_all(&bytes)?;
@@ -3610,7 +3709,9 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
         // clipboard answers for CLIPBOARD and PRIMARY.
         24 => {
             let (requestor, selection, target, property) = (r.u32(), r.u32(), r.u32(), r.u32());
-            let time = shared.time();
+            // The answer has the request's own time: Xt (xterm) passes over
+            // one with another.
+            let (time, now) = (r.u32(), shared.time());
             let mut state = shared.state();
             if let Some(&(owner, client)) = state.selections.get(&selection) {
                 ctx.out.push((
@@ -3655,7 +3756,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                 state
                     .properties
                     .insert((requestor, property), (kind, format, data));
-                property_notify(&state, requestor, property, 0, time, &mut ctx.out);
+                property_notify(&state, requestor, property, 0, now, &mut ctx.out);
             });
             let mut e = Out::default();
             e.u8(SELECTION_NOTIFY)
@@ -3766,14 +3867,22 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             };
             if let Some(Some(top)) = top {
                 shared.host(HostEvent::Focus(top));
+                shared.focus_popup(top, true);
             }
             Some(reply(seq, 0, vec![0; 24]))
         }
         // UngrabKeyboard
         32 => {
             let mut state = shared.state();
-            if state.keyboard_grab.is_some_and(|(_, c)| c == ctx.client) {
+            if let Some((window, client)) = state.keyboard_grab
+                && client == ctx.client
+            {
                 state.keyboard_grab = None;
+                let top = state.toplevel(window);
+                drop(state);
+                if let Some(top) = top {
+                    shared.focus_popup(top, false);
+                }
             }
             None
         }
@@ -4051,6 +4160,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                     depth,
                     ops: Arc::new(Vec::new()),
                     flat: None,
+                    outlined: false,
                 },
             );
             None
@@ -4322,7 +4432,7 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                 }
             };
             let source = {
-                let state = shared.state();
+                let mut state = shared.state();
                 // Only what can show in the copied area (through the GC's
                 // clip) is kept, flat.
                 let mut area = (sx, sy, w, h);
@@ -4347,7 +4457,15 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                     );
                 }
                 let visible = |ops: &[Op]| draw::flatten(ops, area);
-                if let Some(p) = state.pixmaps.get(&src) {
+                if let Some(p) = state.pixmaps.get_mut(&src).filter(|p| p.outlined) {
+                    // To the core protocol it is square.
+                    let mut bitmap = Bitmap::clone(&p.flat());
+                    bitmap.id = draw::new_id();
+                    bitmap.bgra = render::opaque(bitmap.bgra);
+                    let (x, y, bitmap) = (0, 0, Arc::new(bitmap));
+                    let ops = [Op::Image { x, y, bitmap }];
+                    Some((Some(0xff00_0000), Arc::new(visible(&ops))))
+                } else if let Some(p) = state.pixmaps.get(&src) {
                     // A pixmap without alpha has every pixel (black where
                     // nothing was drawn): what it copies over is hidden.
                     let background = (!matches!(p.depth, 8 | 32)).then_some(0xff00_0000);
@@ -4391,9 +4509,27 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                         _ => return ctx.error(BAD_DRAWABLE, src, major, minor),
                     };
                     let mut bgra = pixels?;
-                    for px in bgra.as_chunks_mut::<4>().0 {
-                        px[3] = 255;
+                    // All of a window as all of a pixmap keeps its outline.
+                    let all = gc.clip.is_none()
+                        && gc.function != 6
+                        && matches!(ctx.target(src), Some(Target::Native(win))
+                            if (sx, sy, w, h) == (0, 0, win.rect.w, win.rect.h));
+                    let outlined = native.outlines()
+                        && all
+                        && bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 255);
+                    let mut state = shared.state();
+                    let to = state.pixmaps.get_mut(&dst).filter(|p| {
+                        outlined
+                            && p.depth == 24
+                            && (dx, dy, w, h) == (0, 0, p.w as u32, p.h as u32)
+                    });
+                    if let Some(pixmap) = to {
+                        pixmap.list().clear();
+                        pixmap.outlined = true;
+                    } else {
+                        bgra = render::opaque(bgra);
                     }
+                    drop(state);
                     Op::Image {
                         x: dx,
                         y: dy,
@@ -4555,7 +4691,15 @@ fn request(ctx: &mut Ctx, major: u8, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                             ..rect
                         },
                     ),
-                    Some(Target::Native(win)) => native.capture(Some(win.id), rect),
+                    Some(Target::Native(win)) => {
+                        let pixels = native.capture(Some(win.id), rect);
+                        // Its outline is not for the core protocol.
+                        if native.outlines() {
+                            pixels.map(render::opaque)
+                        } else {
+                            pixels
+                        }
+                    }
                     Some(Target::Client(id)) => {
                         let found = {
                             let state = shared.state();

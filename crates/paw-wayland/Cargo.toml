@@ -1,0 +1,21 @@
+[package]
+name = "paw-wayland"
+description = "PawShell on its own Wayland compositor: what the two say to each other, and the shell's window backend."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+paw-core.workspace = true
+# How the readers of apps' menus are asked.
+paw-x11.workspace = true
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json = "1"
+raw-window-handle.workspace = true
+# The number of a surface GPUI made (of the system's libwayland-client).
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"

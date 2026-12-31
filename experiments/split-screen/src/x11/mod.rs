@@ -6,12 +6,16 @@
 //! areas when the panel's mode changes, and ends the split at
 //! Ctrl+Alt+Shift+F12. The editor starts it; with a layout after it
 //! (`x,y,w,h;…`, from the panel's corner) it makes the split first.
+//! In PawShell's Wayland session the compositor makes the monitors and
+//! keeps them (`pawland`); only the editor's window is an X one there.
+//!
 //! With `--only` the editor only tells what was cut. `--clean` ends all
 //! splits.
 
 mod canvas;
 mod editor;
 mod monitors;
+mod pawland;
 mod session;
 
 use std::process::{Command, ExitCode, Stdio};
@@ -21,6 +25,9 @@ use monitors::Display;
 
 fn run(args: &[String]) -> Result<()> {
     let has = |a: &str| args.iter().any(|b| b == a);
+    if let Some(compositor) = pawland::Compositor::connect()? {
+        return pawland::run(compositor, args);
+    }
     let display = Display::open()?;
     if has("--clean") {
         return display.end_all();

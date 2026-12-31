@@ -86,7 +86,8 @@ jobs:
           sudo apt-get install -y zip pkg-config cmake clang \
             libxcb1-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libfontconfig-dev libfreetype-dev libwayland-dev libvulkan-dev \
-            libasound2-dev libssl-dev libzstd-dev
+            libasound2-dev libssl-dev libzstd-dev \
+            libinput-dev libseat-dev libudev-dev libgbm-dev libdrm-dev
       - name: Rust (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -128,7 +129,8 @@ jobs:
           prepare: |
             pkg install -y rustup-init pkgconf \
               libxcb libxkbcommon vulkan-loader libglvnd \
-              dbus openbox picom setxkbmap xdg-utils
+              dbus openbox picom setxkbmap xdg-utils \
+              libinput libudev-devd seatd mesa-libs libdrm
           run: |
             rustup-init -y --profile minimal --default-toolchain none
             . "$HOME/.cargo/env"
@@ -141,6 +143,8 @@ jobs:
             test -x /usr/local/bin/pawshell-session
             test -x /usr/local/bin/xstage
             test -f /usr/local/share/xsessions/pawshell.desktop
+            test -x /usr/local/bin/pawland
+            test -f /usr/local/share/wayland-sessions/pawshell-wayland.desktop
             pkg delete -y pawshell
             test ! -e /usr/local/bin/pawshell
       - uses: actions/upload-artifact@v4

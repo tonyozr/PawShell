@@ -18,7 +18,10 @@ pub mod file_drag;
 pub mod input;
 #[cfg(unix)]
 pub mod pointer;
+pub mod process;
 pub mod roles;
+#[cfg(unix)]
+pub mod watch;
 pub mod xsettings;
 
 pub use backend::{AppNamer, NamedApp, X11Backend, start};
