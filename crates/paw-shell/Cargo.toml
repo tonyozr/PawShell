@@ -14,7 +14,6 @@ path = "src/main.rs"
 [dependencies]
 paw-core.workspace = true
 paw-x11.workspace = true
-paw-wayland.workspace = true
 paw-xserver.workspace = true
 paw-ui.workspace = true
 paw-wallpaper.workspace = true
@@ -48,6 +47,7 @@ uuid = { version = "1", features = ["v5"] }
 # X11, or our own Wayland compositor (`pawland`).
 gpui_platform = { workspace = true, features = ["x11", "wayland"] }
 paw-freedesktop.workspace = true
+paw-wayland.workspace = true
 
 [build-dependencies]
 # The executable's icon (Windows): the paw, made into an .ico at build time.

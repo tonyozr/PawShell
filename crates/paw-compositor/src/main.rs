@@ -11,6 +11,7 @@
 mod backend;
 #[cfg(unix)]
 mod capture;
+#[cfg(unix)]
 mod clipboard;
 #[cfg(unix)]
 mod displays;
@@ -20,6 +21,7 @@ mod effects;
 mod frame;
 #[cfg(unix)]
 mod glass;
+#[cfg(unix)]
 mod grabs;
 #[cfg(unix)]
 mod handlers;
@@ -31,6 +33,7 @@ mod ipc;
 mod lock;
 #[cfg(unix)]
 mod menus;
+#[cfg(unix)]
 mod render;
 #[cfg(unix)]
 mod session;

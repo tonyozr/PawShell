@@ -59,14 +59,5 @@ pub fn of_tcp(stream: &std::net::TcpStream) -> Party {
     let Some(pid) = pid else {
         return Party::default();
     };
-    let program = paw_win32::process_image_path(pid);
-    let name = (program.as_deref().and_then(|p| p.file_stem()))
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    Party {
-        pid,
-        program,
-        name,
-        from: Vec::new(),
-    }
+    paw_win32::party(pid)
 }

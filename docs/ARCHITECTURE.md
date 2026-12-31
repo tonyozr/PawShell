@@ -716,7 +716,40 @@ behind them is what matters.
 | `pawland` (`capture.rs`) | pictures of displays and windows. There is no other way in: no virtual keyboard or pointer, no clipboard without the focus |
 | D-Bus (`paw-freedesktop/src/watch.rs`) | portals: screen sharing, screenshots, remote control; the accessibility bus: text read, actions, text entered |
 | Linux devices (there too) | devices made with uinput (`ydotool`), programs that read a keyboard's device |
-| Windows (`paw-win32/src/activity.rs`) | Windows.Graphics.Capture by the privacy settings' record; that keys were injected, not by whom. Not GDI or Desktop Duplication, nor UI Automation |
+| Windows (`paw-win32/src/activity.rs`) | keys, clicks and pointer moves sent by programs; the microphone and the camera; pictures by Windows.Graphics.Capture. Not GDI or Desktop Duplication, nor UI Automation, nor messages sent to windows |
+
+On Windows nobody says who did it, so it is found out:
+
+- **Input** (`activity/injector.rs`): a low-level hook sees that a key was
+  injected. The thread that sent it waits inside `SendInput` until the hook
+  returns, and the system tells which call a waiting thread is in. The hook
+  looks for that thread: the last one first, all of them at most five times
+  a second. Programs run as administrator do not let us ask; they stay
+  unknown. The Windows components in our own process send keys too: they are
+  known as ours, and not shown.
+- **Microphone** (`activity/uses.rs`): the audio sessions of the recording
+  devices. **Camera**: Media Foundation's sensor activity monitor.
+- **Screen**: the user's `CaptureService_…` has a `Composition` object open
+  for each Windows.Graphics.Capture session, as long as it lasts
+  (`activity/handles.rs`). That the service runs says less: Discord keeps it
+  ready. It does not say by whom: those with `GraphicsCapture.dll` loaded
+  could, and of them those that made room for pictures
+  (`DxgkCompositionObject`) as it began. When there are several, all are named
+  ("Discord or Google Chrome"); a tool gone before we looked is unknown.
+  Desktop Duplication and GDI are told of nowhere, so such pictures are not
+  shown: Discord in a sandbox shares the screen in such a way. They could be
+  guessed by signs of single apps (names of threads, calls they wait in); we
+  do not: better not to tell than to guess.
+- The privacy settings' record in the registry (`ConsentStore`) is not
+  used: Windows 11 stopped writing it, and keeps a database only
+  administrators read.
+
+`cargo run -p paw-win32 --example activity` prints what is seen, beside a
+running shell too.
+
+A pill is in colour while something happens (`Entry::is_now`): what goes on
+(a recording, the microphone) is reported every second, and is over 3 s after
+the last report; a key, a click or a single picture is news for 8 s.
 
 What a request means is one function for both X servers
 (`activity/x.rs`). Not shown (`activity::is_trusted`): PawShell's own

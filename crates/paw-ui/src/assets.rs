@@ -49,6 +49,8 @@ const STATUS: &[(&str, &[u8])] = status_icons!(
     "bluetooth",
     "moon",
     "keyboard",
+    "camera",
+    "microphone",
     "desktopfiles",
     "play",
     "pause",

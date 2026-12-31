@@ -672,7 +672,7 @@ pub fn relaunch_args(window: u64, exe: &Path) -> Vec<String> {
         .map(|c| split_command_line(&c))
         .filter(|argv| same_program(argv))
         .or_else(|| {
-            process_command_line(hwnd)
+            process_command_line(crate::process::window_pid(hwnd))
                 .map(|c| split_command_line(&c))
                 .filter(|argv| same_program(argv))
         })
@@ -814,8 +814,8 @@ pub(crate) fn window_property(window: HWND, key: &PROPERTYKEY) -> Option<String>
     }
 }
 
-/// The command line a window's process was started with.
-fn process_command_line(window: HWND) -> Option<String> {
+/// The command line a process was started with.
+pub(crate) fn process_command_line(pid: u32) -> Option<String> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     #[link(name = "ntdll")]
@@ -830,8 +830,6 @@ fn process_command_line(window: HWND) -> Option<String> {
     }
     /// ProcessCommandLineInformation: a UNICODE_STRING and its text.
     const COMMAND_LINE: u32 = 60;
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
     if pid == 0 {
         return None;
     }

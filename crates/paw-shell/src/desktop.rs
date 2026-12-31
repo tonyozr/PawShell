@@ -1476,7 +1476,7 @@ impl Render for DesktopView {
         state.sort_status(&mut status, |(key, _)| key.as_ref());
         let shown: Rc<Vec<String>> = Rc::new(status.iter().map(|(k, _)| k.to_string()).collect());
         let drop_marker = bar_colors.text;
-        let pills = crate::monitor::pills(cx.entity_id().as_u64() as usize, cx);
+        let pills = crate::monitor::pills(cx.entity_id().as_u64() as usize, bar_colors.text, cx);
         bar = bar.children(pills);
         // While an item is dragged: a plus left of them all, where letting
         // it go makes a group of it.

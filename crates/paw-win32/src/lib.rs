@@ -95,7 +95,7 @@ pub fn end_with_us(process: &std::process::Child) -> std::io::Result<()> {
     process::end_with_us(process).map_err(std::io::Error::from)
 }
 
-pub use process::app_display_name;
+pub use process::{app_display_name, party};
 
 #[doc(hidden)]
 pub fn process_image_path(pid: u32) -> Option<std::path::PathBuf> {

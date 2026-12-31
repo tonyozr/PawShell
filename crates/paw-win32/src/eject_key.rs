@@ -187,15 +187,7 @@ mod tests {
                 let (mut usage, mut len) = (key, 1);
                 let made = unsafe {
                     let usage = &mut usage;
-                    HidP_SetUsages(
-                        HidP_Input,
-                        CONSUMER,
-                        None,
-                        usage,
-                        &mut len,
-                        parsed,
-                        &mut report,
-                    )
+                    HidP_SetUsages(HidP_Input, CONSUMER, None, usage, &mut len, parsed, &report)
                 };
                 if made == HIDP_STATUS_SUCCESS {
                     able += 1;

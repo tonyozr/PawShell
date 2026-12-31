@@ -11,10 +11,13 @@ platforms; Windows is the platform the project grew up on.
   Win32 `HMENU` menus today), and a clock.
 - **App activity**: when a program looks at the screen or into another
   program's window, follows what is typed, or types and clicks for you (an AI
-  agent, a recorder), a coloured pill lights up in the menu bar, left of the
-  status icons. Rest on it or click it to see who does what to whom, all since
-  the start or the last "Clear". Nobody is hindered; PawShell's own programs
-  and widgets are not listed.
+  agent, a recorder), or, on Windows, uses the camera or the microphone, a
+  coloured pill lights up in the menu bar, left of the status icons. It goes
+  quiet, like the other icons, when that is over. Rest on it or click it to
+  see who does what to whom, all since the start or the last "Clear". Nobody
+  is hindered; PawShell's own programs and widgets are not listed. On Windows
+  not every way to copy the screen can be seen: Discord sharing it from a
+  sandbox is not.
 - **Dock**: pinned and running apps, a dot under running ones (pinned apps
   that run without a window too, on Windows), floating above
   all windows without reserving space. Click to focus (or cycle windows),

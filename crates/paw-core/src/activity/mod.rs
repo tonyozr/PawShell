@@ -34,6 +34,10 @@ pub enum Deed {
     Click,
     /// Moves, closes, activates windows.
     Manage,
+    /// Takes pictures with the camera.
+    Camera,
+    /// Records with the microphone.
+    Microphone,
 }
 
 /// What kind of access a deed is: one indicator each.
@@ -45,6 +49,10 @@ pub enum Kind {
     Hears,
     /// It acts.
     Acts,
+    /// It uses the camera.
+    Camera,
+    /// It uses the microphone.
+    Microphone,
 }
 
 impl Deed {
@@ -53,6 +61,17 @@ impl Deed {
             Deed::Look | Deed::Read => Kind::Sees,
             Deed::Listen | Deed::Clipboard => Kind::Hears,
             Deed::Type | Deed::Click | Deed::Manage => Kind::Acts,
+            Deed::Camera => Kind::Camera,
+            Deed::Microphone => Kind::Microphone,
+        }
+    }
+
+    /// Whether it can go on for a time, and then ends; the others are done
+    /// at once.
+    fn lasts(self) -> bool {
+        match self {
+            Deed::Look | Deed::Read | Deed::Listen | Deed::Camera | Deed::Microphone => true,
+            Deed::Clipboard | Deed::Type | Deed::Click | Deed::Manage => false,
         }
     }
 }
@@ -238,15 +257,36 @@ pub struct Entry {
     pub report: Report,
     pub count: u32,
     pub first: SystemTime,
+    /// When the last time began: before `last` if it went on.
+    pub since: SystemTime,
     pub last: SystemTime,
+}
+
+/// What was done at once is news for so long.
+const NEWS: Duration = Duration::from_secs(8);
+/// What goes on is told of every second. Not any more for so long: it ended.
+const ENDED: Duration = Duration::from_secs(3);
+
+impl Entry {
+    /// Whether it happens now, or did a moment ago when it is a thing of a
+    /// moment: a key, a single screenshot.
+    pub fn is_now(&self, now: SystemTime) -> bool {
+        let went_on = self.last.duration_since(self.since).unwrap_or_default() >= AGAIN;
+        let lasts = self.report.deed.lasts() && went_on;
+        let stays = if lasts { ENDED } else { NEWS };
+        now.duration_since(self.last).unwrap_or_default() < stays
+    }
 }
 
 /// Everything since the start, or since the user cleared it.
 #[derive(Clone, Debug, Default)]
 pub struct Log {
-    /// The latest first.
+    /// Those that began last first.
     entries: Vec<Entry>,
 }
+
+/// The same again after less than this is still the same time.
+const PAUSE: Duration = Duration::from_secs(5);
 
 /// More are not kept: the oldest go.
 const MOST: usize = 300;
@@ -277,16 +317,24 @@ impl Log {
         };
         let entry = match self.entries.iter().position(same) {
             Some(index) => {
-                let mut entry = self.entries.remove(index);
-                entry.count += 1;
+                let entry = &mut self.entries[index];
+                let again = now.duration_since(entry.last).unwrap_or_default() > PAUSE;
                 entry.last = now;
                 entry.report = report;
-                entry
+                // A recording is one thing, however long it goes on, and
+                // stays in its place: two at once would change theirs.
+                if !again {
+                    return;
+                }
+                entry.count += 1;
+                entry.since = now;
+                self.entries.remove(index)
             }
             None => Entry {
                 report,
                 count: 1,
                 first: now,
+                since: now,
                 last: now,
             },
         };
@@ -294,16 +342,20 @@ impl Log {
         self.entries.truncate(MOST);
     }
 
-    /// The latest of each kind there is, in the kinds' order.
-    pub fn latest(&self) -> Vec<(Kind, &Entry)> {
-        let mut latest: Vec<(Kind, &Entry)> = Vec::new();
+    /// The latest of each kind there is, in the kinds' order, and whether it
+    /// happens now. One that does goes before a later one that ended.
+    pub fn latest(&self, now: SystemTime) -> Vec<(Kind, &Entry, bool)> {
+        let mut latest: Vec<(Kind, &Entry, bool)> = Vec::new();
         for entry in &self.entries {
             let kind = entry.report.deed.kind();
-            if !latest.iter().any(|(k, _)| *k == kind) {
-                latest.push((kind, entry));
+            let is_now = entry.is_now(now);
+            match latest.iter_mut().find(|(k, ..)| *k == kind) {
+                Some(known) if is_now && !known.2 => *known = (kind, entry, true),
+                Some(_) => {}
+                None => latest.push((kind, entry, is_now)),
             }
         }
-        latest.sort_by_key(|(kind, _)| *kind);
+        latest.sort_by_key(|(kind, ..)| *kind);
         latest
     }
 }
@@ -341,10 +393,50 @@ mod tests {
         assert_eq!(entries[0].report.deed, Deed::Look);
         assert_eq!((entries[0].count, entries[0].first), (2, start));
         assert_eq!(entries[0].last, later);
-        let kinds: Vec<Kind> = log.latest().iter().map(|(k, _)| *k).collect();
+        let kinds: Vec<Kind> = log.latest(later).iter().map(|(k, ..)| *k).collect();
         assert_eq!(kinds, [Kind::Sees, Kind::Acts]);
         log.clear();
         assert!(log.entries().is_empty());
+    }
+
+    #[test]
+    fn what_goes_on_is_counted_once() {
+        let mut log = Log::default();
+        let start = SystemTime::UNIX_EPOCH;
+        for second in 0..60 {
+            let now = start + Duration::from_secs(second);
+            log.add(report_of("recorder", Deed::Look, "Kate"), now);
+        }
+        assert_eq!(log.entries()[0].count, 1);
+    }
+
+    #[test]
+    fn what_goes_on_is_now_until_it_ends() {
+        let at = |second| SystemTime::UNIX_EPOCH + Duration::from_secs(second);
+        let mut log = Log::default();
+        for second in 0..=20 {
+            log.add(report_of("recorder", Deed::Microphone, ""), at(second));
+        }
+        // Another begins and ends meanwhile.
+        for second in 5..=10 {
+            log.add(report_of("other", Deed::Microphone, ""), at(second));
+        }
+        let of = |log: &Log, second| {
+            let (_, entry, now) = log.latest(at(second))[0];
+            (entry.report.who.name.clone(), now)
+        };
+        assert_eq!(of(&log, 21), ("recorder".into(), true));
+        assert!(!of(&log, 23).1);
+        // Neither changes places while it goes on.
+        assert_eq!(log.entries()[0].report.who.name, "other");
+
+        // A key is over at once: it is news for a while.
+        log.add(report_of("agent", Deed::Type, "Kate"), at(30));
+        let key = log.entries()[0].clone();
+        assert!(key.is_now(at(37)) && !key.is_now(at(38)));
+        // So is a single picture.
+        log.add(report_of("agent", Deed::Look, "Kate"), at(40));
+        assert!(log.entries()[0].is_now(at(47)));
     }
 
     #[test]

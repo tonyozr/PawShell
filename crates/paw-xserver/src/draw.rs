@@ -891,9 +891,9 @@ fn fill_polygon(buf: &mut [u8], width: u32, clip: Area, points: &[(f32, f32)], c
             xs.push(x0 + t * (x1 - x0));
         }
         xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        for pair in xs.chunks_exact(2) {
-            let x0 = pair[0].ceil() as i32;
-            let x1 = pair[1].floor() as i32;
+        for [from, to] in xs.as_chunks().0 {
+            let x0 = from.ceil() as i32;
+            let x1 = to.floor() as i32;
             if x1 < x0 {
                 continue;
             }

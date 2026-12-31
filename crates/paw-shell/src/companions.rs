@@ -197,13 +197,13 @@ impl Companions {
         let mut changed = false;
         for (key, command) in wanted {
             if self.is_up(&key, cx) {
-                if let Some(run) = self.runs.get_mut(&key) {
-                    if run.up.is_none() {
-                        run.up = Some(now);
-                        run.failures = 0;
-                        run.child = None;
-                        changed = true;
-                    }
+                if let Some(run) = self.runs.get_mut(&key)
+                    && run.up.is_none()
+                {
+                    run.up = Some(now);
+                    run.failures = 0;
+                    run.child = None;
+                    changed = true;
                 }
                 continue;
             }

@@ -477,7 +477,10 @@ mod tests {
     }
 
     /// Parses the blob the way a client does: (name, type, serial, value).
-    fn parse(b: &[u8]) -> (u32, Vec<(String, u8, u32, Vec<u8>)>) {
+    /// Name, type, serial and value.
+    type Setting = (String, u8, u32, Vec<u8>);
+
+    fn parse(b: &[u8]) -> (u32, Vec<Setting>) {
         assert_eq!(b[0], 0);
         let (serial, n) = (u32_at(b, 4), u32_at(b, 8) as usize);
         let mut p = 12;

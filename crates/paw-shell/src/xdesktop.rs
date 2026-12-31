@@ -197,10 +197,12 @@ fn over(below: f32, bgra: &[u8]) -> f32 {
         return below;
     }
     let sum: f32 = bgra
-        .chunks_exact(4)
-        .map(|px| {
-            let alpha = px[3] as f32 / 255.;
-            let rgb = (px[2] as u32) << 16 | (px[1] as u32) << 8 | px[0] as u32;
+        .as_chunks()
+        .0
+        .iter()
+        .map(|[b, g, r, a]| {
+            let alpha = *a as f32 / 255.;
+            let rgb = (*r as u32) << 16 | (*g as u32) << 8 | *b as u32;
             alpha * crate::state::luminance_of_color(rgb) + (1. - alpha) * below
         })
         .sum();

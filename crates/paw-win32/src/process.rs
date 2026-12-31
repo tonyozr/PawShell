@@ -5,7 +5,8 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HWND, LPARAM};
+use paw_core::activity::{Party, Starter};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, FILETIME, HANDLE, HWND, LPARAM};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
@@ -160,6 +161,179 @@ fn file_description(path: &Path) -> Option<String> {
     }
 }
 
+/// What a process is for the activity monitor (`paw_core::activity`): its
+/// program, and those that started it. To be asked at once:
+/// tools end soon.
+pub fn party(pid: u32) -> Party {
+    if pid == 0 {
+        return Party::default();
+    }
+    let program = image_path(pid);
+    let all = processes();
+    let name = name_of(pid, program.as_deref(), &all);
+    let mut from = Vec::new();
+    let mut at = pid;
+    for _ in 0..12 {
+        let Some(parent) = parent(at, &all) else {
+            break;
+        };
+        at = parent;
+        let program = image_path(at);
+        let name = name_of(at, program.as_deref(), &all);
+        let plain = name.to_lowercase();
+        if name.is_empty() || SESSION.contains(&plain.as_str()) {
+            break;
+        }
+        if !SHELLS.contains(&plain.as_str()) {
+            from.push(Starter {
+                pid: at,
+                program,
+                name,
+            });
+        }
+    }
+    Party {
+        pid,
+        program,
+        name,
+        from,
+    }
+}
+
+/// Command lines and what they run in: they say nothing of who is behind it.
+const SHELLS: &[&str] = &[
+    "cmd",
+    "powershell",
+    "pwsh",
+    "bash",
+    "sh",
+    "conhost",
+    "openconsole",
+];
+/// The session: everything comes from it.
+const SESSION: &[&str] = &[
+    "pawshell",
+    "pawsession",
+    "explorer",
+    "userinit",
+    "winlogon",
+    "svchost",
+    "services",
+    "sihost",
+    "system",
+];
+const INTERPRETERS: &[&str] = &[
+    "python", "pythonw", "py", "node", "bun", "deno", "ruby", "perl", "java", "javaw",
+];
+
+/// A running process: number, parent, file name.
+struct Running {
+    pid: u32,
+    parent: u32,
+    file: String,
+}
+
+fn processes() -> Vec<Running> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut all = Vec::new();
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return all;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+        while more {
+            all.push(Running {
+                pid: entry.th32ProcessID,
+                parent: entry.th32ParentProcessID,
+                file: from_wide(&entry.szExeFile),
+            });
+            more = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    all
+}
+
+/// The process that started another, if it still runs: its number may be
+/// another's by now, one that began later.
+fn parent(pid: u32, all: &[Running]) -> Option<u32> {
+    let parent = all.iter().find(|p| p.pid == pid)?.parent;
+    let known = parent != 0 && all.iter().any(|p| p.pid == parent);
+    (known && started(parent)? <= started(pid)?).then_some(parent)
+}
+
+fn started(pid: u32) -> Option<u64> {
+    use windows::Win32::System::Threading::GetProcessTimes;
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut times = [FILETIME::default(); 4];
+        let [created, exited, kernel, user] = &mut times;
+        let known = GetProcessTimes(process, created, exited, kernel, user);
+        let _ = CloseHandle(process);
+        known.ok()?;
+        Some(u64::from(times[0].dwHighDateTime) << 32 | u64::from(times[0].dwLowDateTime))
+    }
+}
+
+/// The processes of the user's session.
+pub(crate) fn in_our_session() -> Vec<u32> {
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let session = |pid: u32| {
+        let mut session = 0u32;
+        let known = unsafe { ProcessIdToSessionId(pid, &mut session) };
+        known.is_ok().then_some(session)
+    };
+    let own = session(std::process::id());
+    let all = processes().into_iter().map(|p| p.pid);
+    all.filter(|pid| session(*pid) == own).collect()
+}
+
+pub(crate) fn stem(path: &Path) -> String {
+    let stem = path.file_stem().unwrap_or_default();
+    stem.to_string_lossy().into_owned()
+}
+
+/// A program's name; the script's, when it is an interpreter's.
+fn name_of(pid: u32, program: Option<&Path>, all: &[Running]) -> String {
+    // Other users' and protected ones do not tell their path.
+    let file = || all.iter().find(|p| p.pid == pid).map(|p| p.file.as_str());
+    let Some(name) = program.or_else(|| file().map(Path::new)).map(stem) else {
+        return String::new();
+    };
+    let plain = name.to_lowercase();
+    let plain = plain.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    if !INTERPRETERS.contains(&plain) {
+        return name;
+    }
+    let line = crate::system::process_command_line(pid).unwrap_or_default();
+    script(&crate::system::split_command_line(&line)).unwrap_or(name)
+}
+
+/// The script among an interpreter's arguments, if its name says anything.
+fn script(args: &[String]) -> Option<String> {
+    let mut rest = args.iter().skip(1);
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "-m" => return rest.next().cloned(),
+            "-c" | "-e" | "-" => return None,
+            _ if arg.starts_with('-') => {}
+            path => {
+                let name = stem(Path::new(path));
+                let vague = matches!(name.as_str(), "cli" | "index" | "main" | "__main__");
+                return (!vague && !name.is_empty()).then_some(name);
+            }
+        }
+    }
+    None
+}
+
 /// Ends a process at once (Force Quit). Never this one.
 pub fn terminate(pid: u32) -> bool {
     use windows::Win32::System::Threading::{PROCESS_TERMINATE, TerminateProcess};
@@ -223,6 +397,35 @@ mod tests {
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
+
+    #[test]
+    fn scripts_have_names() {
+        let script = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+            super::script(&args)
+        };
+        assert_eq!(
+            script(r"python -u C:\a\agent.py x").as_deref(),
+            Some("agent")
+        );
+        assert_eq!(
+            script("python -m http.server").as_deref(),
+            Some("http.server")
+        );
+        assert_eq!(script("python -c pass"), None);
+        assert_eq!(script(r"node C:\a\cli.js"), None);
+    }
+
+    #[test]
+    fn knows_itself_and_who_started_it() {
+        let own = std::process::id();
+        let party = super::party(own);
+        let program = std::env::current_exe().unwrap();
+        assert_eq!(party.program.as_ref(), Some(&program));
+        assert_eq!(party.name, super::stem(&program));
+        assert!(!party.from.is_empty(), "{party:?}");
+        assert!(super::in_our_session().contains(&own));
+    }
 
     const ROLE: &str = "PAW_END_WITH_US_ROLE";
     const TEST: &str = "process::tests::what_we_started_ends_when_we_are_ended";

@@ -1,5 +1,6 @@
 //! The activity monitor: which apps look at the screen or into other apps,
-//! learn what is typed, or act for the user (AI agents do all of it). Its
+//! learn what is typed, use the camera or the microphone, or act for the
+//! user (AI agents do all of it). Its
 //! pills are in the menu bar, left of all status icons, one for each kind
 //! of access there was; the panel under them says who did what to whom,
 //! since PawShell started or since "Clear". Nobody is hindered.
@@ -33,8 +34,8 @@ const ROW: f32 = 58.;
 const GAP: f32 = 6.;
 const EMPTY: f32 = 90.;
 
-/// A pill is bright this long after the last time.
-const LIVELY: Duration = Duration::from_secs(8);
+/// How often it is looked whether something is over.
+const LOOK: Duration = Duration::from_millis(500);
 /// The pointer rests on a pill so long before the panel opens.
 const REST: Duration = Duration::from_millis(350);
 
@@ -49,6 +50,8 @@ struct Card {
 pub struct Monitor {
     log: Log,
     cards: HashMap<PathBuf, Card>,
+    /// Runs while something happens, to say when it is over.
+    fading: bool,
 }
 
 struct MonitorGlobal(Entity<Monitor>);
@@ -137,11 +140,30 @@ impl Monitor {
         }
         self.log.add(report, SystemTime::now());
         cx.notify();
-        // The pills fade when it is over.
+        self.fade(cx);
+    }
+
+    /// The pills fade when it is over.
+    fn fade(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.fading, true) {
+            return;
+        }
         cx.spawn(async move |this, cx| {
-            let timer = cx.background_executor().timer(LIVELY);
-            timer.await;
-            let _ = this.update(cx, |_, cx| cx.notify());
+            let mut before = usize::MAX;
+            while before > 0 {
+                cx.background_executor().timer(LOOK).await;
+                let count = this.update(cx, |this, cx| {
+                    let now = SystemTime::now();
+                    let entries = this.log.entries().iter();
+                    let count = entries.filter(|e| e.is_now(now)).count();
+                    if count != before {
+                        cx.notify();
+                    }
+                    this.fading = count > 0;
+                    count
+                });
+                before = count.unwrap_or(0);
+            }
         })
         .detach();
     }
@@ -194,6 +216,8 @@ fn color(kind: Kind) -> Hsla {
         Kind::Sees => rgb(0x9b51e0).into(),
         Kind::Hears => rgb(0xf2801f).into(),
         Kind::Acts => rgb(0xe5484d).into(),
+        Kind::Camera => rgb(0x2a9d5c).into(),
+        Kind::Microphone => rgb(0x2f7de1).into(),
     }
 }
 
@@ -202,6 +226,8 @@ fn glyph(kind: Kind) -> &'static str {
         Kind::Sees => "eye",
         Kind::Hears => "keyboard",
         Kind::Acts => "pointer",
+        Kind::Camera => "camera",
+        Kind::Microphone => "microphone",
     })
 }
 
@@ -215,6 +241,8 @@ fn deed_text(report: &Report) -> String {
         Deed::Type => ("Types and presses keys", "Types into"),
         Deed::Click => ("Clicks and moves the pointer", "Clicks in"),
         Deed::Manage => ("Manages windows", "Manages the window of"),
+        Deed::Camera => ("Uses the camera", "Uses the camera of"),
+        Deed::Microphone => ("Uses the microphone", "Uses the microphone of"),
     };
     match &report.whom {
         Whom::Everything => all.into(),
@@ -223,15 +251,22 @@ fn deed_text(report: &Report) -> String {
     }
 }
 
-fn is_lively(entry: &Entry) -> bool {
-    entry.last.elapsed().is_ok_and(|e| e < LIVELY)
+/// When it was, for the panel.
+fn time_text(entry: &Entry, is_now: bool) -> String {
+    let text = crate::center::when_text(entry.last);
+    match text.as_str() {
+        "now" if !is_now => "just now".into(),
+        _ => text,
+    }
 }
 
-/// The pills for the menu bar; none while nothing was seen.
-pub fn pills(place: usize, cx: &App) -> Option<AnyElement> {
+/// The pills for the menu bar; none while nothing was seen. In colour while
+/// it happens, or just did; then as quiet as the other icons, which are
+/// drawn in `text`.
+pub fn pills(place: usize, text: Hsla, cx: &App) -> Option<AnyElement> {
     let monitor = monitor(cx)?;
     let monitor = monitor.read(cx);
-    let latest = monitor.log.latest();
+    let latest = monitor.log.latest(SystemTime::now());
     if latest.is_empty() {
         return None;
     }
@@ -255,8 +290,17 @@ pub fn pills(place: usize, cx: &App) -> Option<AnyElement> {
                 .absolute()
                 .size_full()
         });
-    for (kind, entry) in latest {
-        let bright = is_lively(entry);
+    for (kind, entry, bright) in latest {
+        let ink = if bright {
+            gpui::white()
+        } else {
+            text.opacity(0.55)
+        };
+        let ground = if bright {
+            color(kind)
+        } else {
+            text.opacity(0.08)
+        };
         let icon = monitor.icon(&entry.report.who);
         let (over, click) = (bounds.clone(), bounds.clone());
         row = row.child(
@@ -270,20 +314,18 @@ pub fn pills(place: usize, cx: &App) -> Option<AnyElement> {
                 .items_center()
                 .justify_center()
                 .gap(px(5.))
-                .bg(color(kind).opacity(if bright { 1. } else { 0.5 }))
-                .hover(|s| s.bg(color(kind)))
-                .child(
-                    svg()
-                        .path(glyph(kind))
-                        .size(px(13.))
-                        .text_color(gpui::white()),
-                )
+                .bg(ground)
+                .when(!bright, |d| d.hover(|s| s.bg(text.opacity(0.16))))
+                .child(svg().path(glyph(kind)).size(px(13.)).text_color(ink))
                 .child(match icon {
-                    Some(icon) => img(icon).size(px(14.)).into_any_element(),
+                    Some(icon) => img(icon)
+                        .size(px(14.))
+                        .when(!bright, |i| i.opacity(0.55))
+                        .into_any_element(),
                     None => svg()
                         .path(paw_ui::status_icon("sparkle"))
                         .size(px(12.))
-                        .text_color(gpui::white())
+                        .text_color(ink)
                         .into_any_element(),
                 })
                 .on_hover(move |hovered: &bool, _, cx| hover(*hovered, over.get(), cx))
@@ -534,12 +576,18 @@ impl Render for Panel {
                     .child("No App Activity"),
             );
         }
+        let now = SystemTime::now();
         for entry in &entries {
+            let is_now = entry.is_now(now);
             let report = &entry.report;
             let kind = report.deed.kind();
             let mut about = format!("via {}", report.way.label());
             if let Some(from) = monitor.starters(&report.who) {
                 about = format!("started by {from} · {about}");
+            }
+            // The two whose name is not to be had on Windows.
+            if cfg!(windows) && report.who.pid == 0 && report.who.name.is_empty() {
+                about = format!("run as administrator, or gone already · {about}");
             }
             if entry.count > 1 {
                 about = format!("{}× · {about}", entry.count);
@@ -595,7 +643,7 @@ impl Render for Panel {
                                             .flex_none()
                                             .text_size(px(11.))
                                             .text_color(c.dim)
-                                            .child(crate::center::when_text(entry.last)),
+                                            .child(time_text(entry, is_now)),
                                     ),
                             )
                             .child(
@@ -609,7 +657,7 @@ impl Render for Panel {
                                             .path(glyph(kind))
                                             .size(px(12.))
                                             .flex_none()
-                                            .text_color(color(kind)),
+                                            .text_color(if is_now { color(kind) } else { c.dim }),
                                     )
                                     .child(
                                         div()
