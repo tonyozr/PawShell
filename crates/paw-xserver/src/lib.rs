@@ -17,6 +17,7 @@ mod auth;
 pub mod draw;
 mod keymap;
 pub mod native;
+mod peer;
 mod pixels;
 mod server;
 pub mod ui;
@@ -73,7 +74,7 @@ impl Server {
         self.shared.frame(id);
     }
     pub fn moved(&self, id: u32, x: i32, y: i32) {
-        self.shared.moved(id, x, y)
+        self.shared.host_moved(id, x, y)
     }
     pub fn resized(&self, id: u32, width: u32, height: u32) {
         self.shared.resized(id, width, height)
@@ -186,6 +187,8 @@ pub fn start(native: Arc<dyn Native>) -> anyhow::Result<Server> {
         let shared = shared.clone();
         let watched = shared.clone();
         watched.watch_desktops(Box::new(move || server::desktops::changed(&shared)));
+        watched.watch_places();
+        watched.watch_clipboard();
     }
     {
         // The pointer over everything, for clients following it (xeyes).
@@ -234,7 +237,9 @@ pub fn start(native: Arc<dyn Native>) -> anyhow::Result<Server> {
                         let close = move || {
                             let _ = closer.shutdown(std::net::Shutdown::Both);
                         };
+                        let who = peer::of_tcp(&stream);
                         spawn_client(
+                            who,
                             Box::new(stream),
                             Box::new(writer),
                             Box::new(close),
@@ -258,7 +263,9 @@ pub fn start(native: Arc<dyn Native>) -> anyhow::Result<Server> {
                         let close = move || {
                             let _ = closer.shutdown(std::net::Shutdown::Both);
                         };
+                        let who = peer::of_unix(&stream);
                         spawn_client(
+                            who,
                             Box::new(stream),
                             Box::new(writer),
                             Box::new(close),
@@ -304,6 +311,7 @@ fn keep_from_children(stream: &std::net::TcpStream) {
 }
 
 fn spawn_client(
+    who: paw_core::activity::Party,
     reader: Box<dyn io::Read + Send>,
     writer: Box<dyn io::Write + Send>,
     close: Box<dyn Fn() + Send + Sync>,
@@ -316,7 +324,7 @@ fn spawn_client(
         .name(format!("paw-x-client-{client}"))
         .spawn(move || {
             log::debug!("X client {client} connected");
-            if let Err(err) = server::serve(reader, writer, close, &shared, client) {
+            if let Err(err) = server::serve(reader, writer, close, &shared, client, &who) {
                 log::debug!("X client {client}: {err}");
             }
             log::debug!("X client {client} gone");
@@ -351,7 +359,13 @@ fn unix_socket(number: u16) -> Option<std::os::unix::net::UnixListener> {
         None => {}
     }
     let _ = std::fs::create_dir_all("/tmp/.X11-unix");
-    std::fs::write(&lock, format!("{:>10}\n", std::process::id())).ok()?;
+    // Whoever makes the file has the number: two servers may start at once.
+    let mut held = std::fs::File::create_new(&lock).ok()?;
+    std::io::Write::write_all(
+        &mut held,
+        format!("{:>10}\n", std::process::id()).as_bytes(),
+    )
+    .ok()?;
     match std::os::unix::net::UnixListener::bind(&socket) {
         Ok(listener) => Some(listener),
         Err(_) => {

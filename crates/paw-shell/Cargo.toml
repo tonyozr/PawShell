@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 paw-core.workspace = true
 paw-x11.workspace = true
+paw-wayland.workspace = true
 paw-xserver.workspace = true
 paw-ui.workspace = true
 paw-wallpaper.workspace = true
@@ -42,8 +43,10 @@ gpui_platform.workspace = true
 
 [target.'cfg(not(windows))'.dependencies]
 x11rb.workspace = true
-# X11 is the primary protocol on Unix-likes; Wayland may come later via layer-shell.
-gpui_platform = { workspace = true, features = ["x11"] }
+# GPUI names a Wayland display by its connector so.
+uuid = { version = "1", features = ["v5"] }
+# X11, or our own Wayland compositor (`pawland`).
+gpui_platform = { workspace = true, features = ["x11", "wayland"] }
 paw-freedesktop.workspace = true
 
 [build-dependencies]

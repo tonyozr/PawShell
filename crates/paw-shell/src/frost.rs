@@ -72,6 +72,10 @@ pub const PANEL_GLASS: f32 = 0.72;
 /// clipped by the window, letting what is under it show through a little.
 /// Put it first in a `relative` root, then a tint, then the content.
 pub fn see_through_layer(window: &Window, cx: &App, glass: f32) -> AnyElement {
+    // The compositor blurs all that is under it, the windows too.
+    if crate::platform::live_glass() {
+        return div().into_any_element();
+    }
     let layers = FROST.with_borrow(|f| f.clone());
     let now = Instant::now();
     let fades: Vec<f32> = layers

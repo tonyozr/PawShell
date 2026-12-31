@@ -20,8 +20,8 @@ use gpui::{
     FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, ParentElement, PathPromptOptions, Pixels, Render, ScrollHandle,
     SharedString, StatefulInteractiveElement, Styled, Task, Window, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, hsla,
-    img, point, prelude::FluentBuilder, px, rgb, size, svg,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions, div, hsla, img, point,
+    prelude::FluentBuilder, px, rgb, size, svg,
 };
 use paw_core::tiles::{self, Place, TileSize, Zone};
 use paw_core::{AudioState, ControlsState, MediaCommand, RadioKind, TrayClick};
@@ -144,7 +144,7 @@ pub fn toggle(
             titlebar: None,
             focus: true,
             show: true,
-            kind: WindowKind::PopUp,
+            kind: display.panel(ShellRole::Menu, origin),
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,

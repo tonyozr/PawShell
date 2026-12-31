@@ -32,6 +32,21 @@ pub fn lock() -> anyhow::Result<()> {
     run("loginctl", &["lock-session"])
 }
 
+/// The same in our Wayland session, where X lockers cover nothing.
+pub fn lock_wayland() -> anyhow::Result<()> {
+    for (program, args) in [
+        ("swaylock", &["-f", "-c", "202020"][..]),
+        ("gtklock", &["-d"][..]),
+        ("waylock", &["-fork-on-lock"][..]),
+        ("hyprlock", &[][..]),
+    ] {
+        if crate::on_path(program) {
+            return crate::spawn(Command::new(program).args(args)).map_err(Into::into);
+        }
+    }
+    anyhow::bail!("no screen locker found (install swaylock, gtklock, waylock or hyprlock)")
+}
+
 /// Ends the session. The session script (`pawshell-session`) ends with
 /// PawShell; logind is asked too, so that anything left behind goes.
 pub fn sign_out() -> anyhow::Result<()> {

@@ -16,7 +16,7 @@ use std::time::Duration;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FontWeight, IntoElement,
     ParentElement, Pixels, Point, Render, RenderImage, SharedString, Styled, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, hsla, img, point,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, div, hsla, img, point,
     prelude::FluentBuilder, px, size,
 };
 
@@ -102,7 +102,7 @@ pub fn start(payload: Payload, icon: Option<Arc<RenderImage>>, at: Point<Pixels>
             titlebar: None,
             focus: false,
             show: true,
-            kind: WindowKind::PopUp,
+            kind: display.panel(ShellRole::Dock, bounds.origin),
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,

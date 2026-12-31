@@ -7,7 +7,7 @@ use gpui::{
     App, AppContext as _, Bounds, Context, FocusHandle, FontWeight, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels,
     Render, StatefulInteractiveElement, Styled, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions, div, point, prelude::FluentBuilder, px, size, svg,
+    WindowHandle, WindowOptions, div, point, prelude::FluentBuilder, px, size, svg,
 };
 use paw_core::AudioState;
 
@@ -53,7 +53,7 @@ pub fn toggle(anchor: Bounds<Pixels>, audio: AudioState, cx: &mut App) {
             titlebar: None,
             focus: true,
             show: true,
-            kind: WindowKind::PopUp,
+            kind: display.panel(ShellRole::Menu, origin),
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,

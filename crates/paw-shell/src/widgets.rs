@@ -410,7 +410,10 @@ fn spawn(command: &[String]) -> std::io::Result<Child> {
     let mut cmd = std::process::Command::new(program);
     // Our X server's DISPLAY, also where the shell itself is on another.
     paw_core::launch::widget_env(cmd.args(args));
-    crate::platform::start_kept(&mut cmd)
+    let child = crate::platform::start_kept(&mut cmd)?;
+    // A part of the shell from now on, for the activity monitor.
+    paw_core::activity::trust(child.id(), None);
+    Ok(child)
 }
 
 impl Widgets {
@@ -572,6 +575,9 @@ impl Widgets {
                     app.width,
                     app.height
                 );
+                if let Some(pid) = app.pid {
+                    paw_core::activity::trust(pid, paw_x11::process::program(pid));
+                }
                 let run = self.runs.entry(id.clone()).or_default();
                 run.up = Some(Instant::now());
                 // Started to add it: now it is this widget's program.

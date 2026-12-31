@@ -14,6 +14,7 @@ repository = "https://github.com/tonyozr/PawShell"
 paw-core = { path = "crates/paw-core" }
 paw-win32 = { path = "crates/paw-win32" }
 paw-x11 = { path = "crates/paw-x11" }
+paw-wayland = { path = "crates/paw-wayland" }
 paw-freedesktop = { path = "crates/paw-freedesktop" }
 paw-ui = { path = "crates/paw-ui" }
 paw-xserver = { path = "crates/paw-xserver" }

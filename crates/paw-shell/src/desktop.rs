@@ -132,6 +132,9 @@ impl DesktopView {
         // The dot by the clock: notifications not looked at yet.
         let history = crate::notify::history(cx);
         cx.observe(&history, |_, _, cx| cx.notify()).detach();
+        if let Some(monitor) = crate::monitor::monitor(cx) {
+            cx.observe(&monitor, |_, _, cx| cx.notify()).detach();
+        }
         let clock = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -651,7 +654,15 @@ fn run_shell_command(id: u64, state: &Entity<ShellState>, cx: &mut App) {
         CMD_TASK_MANAGER => platform::open_task_manager(),
         CMD_SPLIT_SCREEN => {
             if let Some(path) = split_screen() {
-                match std::process::Command::new(&path).spawn() {
+                let mut command = std::process::Command::new(&path);
+                // On our compositor the split is its business; the editor's
+                // window is still an X one.
+                #[cfg(unix)]
+                if let Some(client) = paw_wayland::client() {
+                    paw_core::launch::widget_env(&mut command)
+                        .env(paw_wayland::ipc::SOCKET, client.path());
+                }
+                match command.spawn() {
                     // Waited for, or it stays as a zombie once it ends.
                     Ok(mut child) => {
                         std::thread::spawn(move || {
@@ -698,7 +709,13 @@ pub fn restart_shell(cx: &mut App) {
         platform::exit(RESTART_EXIT_CODE);
     }
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).spawn();
+        let mut again = std::process::Command::new(exe);
+        // Taken out of our environment at start.
+        #[cfg(unix)]
+        if let Some(client) = paw_wayland::client() {
+            again.env(paw_wayland::ipc::SOCKET, client.path());
+        }
+        let _ = again.spawn();
     }
     platform::exiting();
     cx.quit();
@@ -1459,6 +1476,8 @@ impl Render for DesktopView {
         state.sort_status(&mut status, |(key, _)| key.as_ref());
         let shown: Rc<Vec<String>> = Rc::new(status.iter().map(|(k, _)| k.to_string()).collect());
         let drop_marker = bar_colors.text;
+        let pills = crate::monitor::pills(cx.entity_id().as_u64() as usize, cx);
+        bar = bar.children(pills);
         // While an item is dragged: a plus left of them all, where letting
         // it go makes a group of it.
         let dragging_item = self.dragging_item && cx.has_active_drag();

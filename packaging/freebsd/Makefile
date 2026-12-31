@@ -42,14 +42,23 @@ USE_XORG=	xcb
 CARGO_BUILD_ARGS=	--package paw-shell
 CARGO_INSTALL=	no
 
-OPTIONS_DEFINE=		LOCK PICOM
-OPTIONS_DEFAULT=	PICOM
+OPTIONS_DEFINE=		LOCK PICOM WAYLAND
+OPTIONS_DEFAULT=	PICOM WAYLAND
+OPTIONS_SUB=		yes
 LOCK_DESC=		Lock the screen after ten idle minutes (xautolock, i3lock)
 PICOM_DESC=		Compositor: rounded corners, shadows, see-through dock and menus
 
 LOCK_RUN_DEPENDS=	i3lock:deskutils/i3lock \
 			xautolock:x11/xautolock
 PICOM_RUN_DEPENDS=	picom:x11-wm/picom
+WAYLAND_DESC=		Wayland session, with a compositor of its own (pawland)
+WAYLAND_USES=		pkgconfig
+WAYLAND_LIB_DEPENDS=	libinput.so:x11/libinput \
+			libudev.so:devel/libudev-devd \
+			libseat.so:sysutils/seatd \
+			libdrm.so:graphics/libdrm
+WAYLAND_USE=		GL=gbm
+WAYLAND_VARS=		CARGO_BUILD_ARGS+="--package paw-compositor"
 
 do-install:
 	${INSTALL_PROGRAM} ${CARGO_TARGET_DIR}/release/pawshell \
@@ -67,5 +76,19 @@ do-install:
 	${INSTALL_DATA} \
 		${WRKSRC}/packaging/xdg-desktop-portal/pawshell-portals.conf \
 		${STAGEDIR}${PREFIX}/share/xdg-desktop-portal
+
+do-install-WAYLAND-on:
+	${INSTALL_PROGRAM} ${CARGO_TARGET_DIR}/release/pawland \
+		${STAGEDIR}${PREFIX}/bin
+	${INSTALL_SCRIPT} ${WRKSRC}/packaging/pawshell-wayland-session \
+		${STAGEDIR}${PREFIX}/bin
+	@${MKDIR} ${STAGEDIR}${PREFIX}/etc/xdg/xdg-desktop-portal-wlr
+	${SED} 's|=pawshell |=${PREFIX}/bin/pawshell |' \
+		${WRKSRC}/packaging/xdg-desktop-portal/wlr.conf \
+		>${STAGEDIR}${PREFIX}/etc/xdg/xdg-desktop-portal-wlr/PawShell
+	@${MKDIR} ${STAGEDIR}${PREFIX}/share/wayland-sessions
+	${INSTALL_DATA} \
+		${WRKSRC}/packaging/wayland-sessions/pawshell-wayland.desktop \
+		${STAGEDIR}${PREFIX}/share/wayland-sessions
 
 .include <bsd.port.mk>

@@ -9,6 +9,12 @@ platforms; Windows is the platform the project grew up on.
   window, takes no screen space, and clicking it never steals focus from the
   active app. It shows the active app's name, its **global menu** (classic
   Win32 `HMENU` menus today), and a clock.
+- **App activity**: when a program looks at the screen or into another
+  program's window, follows what is typed, or types and clicks for you (an AI
+  agent, a recorder), a coloured pill lights up in the menu bar, left of the
+  status icons. Rest on it or click it to see who does what to whom, all since
+  the start or the last "Clear". Nobody is hindered; PawShell's own programs
+  and widgets are not listed.
 - **Dock**: pinned and running apps, a dot under running ones (pinned apps
   that run without a window too, on Windows), floating above
   all windows without reserving space. Click to focus (or cycle windows),
@@ -181,6 +187,47 @@ DISPLAY=:5 GDK_BACKEND=x11 PATH=$PWD/target/release:$PATH \
 In Xephyr picom does not show windows opened after it starts, so the
 command above leaves it off.
 
+### Wayland session (Linux, experimental)
+
+An option beside the X11 session, which stays as it is. PawShell brings its
+own compositor, `pawland`: no window manager and no picom are needed; title
+bars, round corners and shadows are its work. X11 programs run through
+PawShell's own X server, as on Windows, not Xwayland: simple ones do,
+those that need OpenGL over X do not.
+
+It is built when these are there too:
+
+```sh
+sudo dnf install libinput-devel libdrm-devel mesa-libgbm-devel libseat-devel \
+  systemd-devel
+# optional: lock, lock on suspend, share the screen, pick an area for a screenshot
+sudo dnf install swaylock swayidle xdg-desktop-portal-wlr slurp
+```
+
+`cargo xtask install` then also adds **PawShell (Wayland)** to the login
+screen's session list. To try it in a window of the desktop there is:
+
+```sh
+cargo build --release -p paw-shell -p paw-widgets -p paw-compositor
+PATH=$PWD/target/release:$PATH packaging/pawshell-wayland-session --window 1440x900
+```
+
+Keyboard layouts, the pointer's theme and the touchpad's settings are
+GNOME's (from Plasma: layouts and the pointer). In `session.env`:
+
+| Setting | Effect |
+|---|---|
+| `PAWLAND_SCALE=1.5` | Scale of all displays (0.5 to 4). |
+| `PAWLAND_TAP=0`, `PAWLAND_NATURAL_SCROLL=0`, `PAWLAND_MOUSE_NATURAL_SCROLL=1` | Touchpad and mouse, instead of GNOME's settings. |
+| `PAWLAND_GPU=/dev/dri/card1` | The graphics card to use. |
+| `PAWLAND_NO_PLANES=1` | Everything is drawn in one picture, if the pointer or windows flicker. |
+
+Browsers, OBS and the like share the screen or one window through the desktop
+portal when `xdg-desktop-portal-wlr` is installed: PawShell asks what to
+share. `grim`, `wf-recorder` and other tools of wlroots' desktops work too.
+
+Not there yet: input methods, choosing modes and places of displays (each gets its preferred mode, side by side).
+
 #### FreeBSD
 
 The same X11 session, with what FreeBSD has in place of
@@ -194,11 +241,17 @@ The FreeBSD way is a package, which pkg(8) tracks, updates and removes:
 
 ```sh
 pkg install rustup-init pkgconf libxcb libxkbcommon vulkan-loader libglvnd \
-  dbus openbox picom setxkbmap xdg-utils
+  dbus openbox picom setxkbmap xdg-utils \
+  libinput libudev-devd seatd mesa-libs libdrm   # these for the Wayland session
 rustup-init -y --profile minimal --default-toolchain none   # as yourself
 cargo xtask dist                         # = make dist: target/dist/PawShell-<version>-freebsd15-x86_64.pkg
 pkg install ./target/dist/PawShell-*.pkg # as root; pkg delete pawshell removes it
 ```
+
+The Wayland session is there too, but has not been tried on FreeBSD yet. It
+needs a KMS graphics driver (drm-kmod), `seatd_enable="YES"` in
+`/etc/rc.conf`, and the user in the `video` group; it locks after ten idle
+minutes with swaylock and swayidle.
 
 A release build takes about 2 GB of memory per job: with less than that
 per CPU, limit the jobs (`export CARGO_BUILD_JOBS=4`), or rustc fails with
@@ -380,6 +433,8 @@ does it by itself (i3, for one).
 | `paw-core`        | platform-independent model: windows, apps, events, backend trait, config |
 | `paw-win32`       | Win32 backend: WinEvent hooks, icons, global menu, shell roles, shell mode |
 | `paw-x11`         | X11/EWMH backend, pure Rust; works on Unix and against X servers on Windows |
+| `paw-wayland`     | Wayland backend: the client of our compositor, over its socket |
+| `paw-compositor`  | `pawland`: the compositor of the Wayland session (Smithay) |
 | `paw-xserver`     | own minimal X server whose windows are the platform's (proof of concept) |
 | `paw-freedesktop` | freedesktop services: desktop entries, icon themes, notifications, sound, appearance, session |
 | `paw-wallpaper`   | wallpaper files: HEIC, macOS' dynamic wallpapers, which picture shows when |

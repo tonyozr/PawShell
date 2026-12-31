@@ -10,7 +10,7 @@ use gpui::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Render, SharedString,
     StatefulInteractiveElement, Styled, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions, div, img, point, prelude::FluentBuilder, px, size,
+    WindowHandle, WindowOptions, div, img, point, prelude::FluentBuilder, px, size,
 };
 
 use crate::notify::{Entry, History};
@@ -86,7 +86,7 @@ pub fn toggle(anchor: Bounds<Pixels>, cx: &mut App) {
             titlebar: None,
             focus: true,
             show: true,
-            kind: WindowKind::PopUp,
+            kind: display.panel(ShellRole::Menu, point(x, top)),
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,
@@ -158,7 +158,7 @@ impl NotificationCenter {
 
 /// When a notification came, briefly: "now", minutes, the time today,
 /// else the day.
-fn when_text(when: SystemTime) -> String {
+pub fn when_text(when: SystemTime) -> String {
     let age = SystemTime::now()
         .duration_since(when)
         .unwrap_or_default()

@@ -20,6 +20,9 @@ pub struct MenuHints {
     pub dbusmenu: Option<(String, String)>,
     /// GTK's exported menus.
     pub gtk: Option<GtkMenuHints>,
+    /// Of a Wayland window: its process, and which of its windows it is.
+    /// The registrar knows windows by numbers that mean nothing there.
+    pub process: Option<(u32, usize)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -36,11 +39,13 @@ pub struct GtkMenuHints {
     pub window_path: Option<String>,
 }
 
-/// Reads and runs apps' global menus. `window` is the app window's XID.
+/// Reads and runs apps' global menus. `window` is the app window's XID, or
+/// a number of the backend's own (with `MenuHints::process`).
 /// Called from the UI thread: implementations answer quickly or give up.
 pub trait AppMenus: Send + Sync {
     /// Called once by the backend: `changed(window)` makes the shell read
-    /// that window's menu again (it registered, or its menu changed).
+    /// that window's menu again (it registered, or its menu changed). For
+    /// a window registered under a number the backend does not know, that.
     fn watch(&self, changed: Box<dyn Fn(u32) + Send + Sync>);
     /// The menu bar's titles; empty when the window has no global menu.
     fn titles(&self, window: u32, hints: &MenuHints) -> Vec<String>;

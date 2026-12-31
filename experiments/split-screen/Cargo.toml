@@ -25,6 +25,7 @@ windows-numerics = "0.3"
 [target.'cfg(not(windows))'.dependencies]
 anyhow = "1"
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash", "fontconfig"] }
+serde_json = "1"
 x11rb = { version = "0.13.1", features = ["randr", "xinerama"] }
 
 # The editor paints the whole screen by itself.

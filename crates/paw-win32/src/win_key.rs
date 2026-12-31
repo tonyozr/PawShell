@@ -150,6 +150,9 @@ pub fn watch(tell: impl Fn(Pressed) + Send + 'static) -> Option<WinKeyWatch> {
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
     if code >= 0 && info.dwExtraInfo != OURS {
+        if info.flags.contains(LLKHF_INJECTED) {
+            crate::activity::key_injected();
+        }
         let vk = VIRTUAL_KEY(info.vkCode as u16);
         let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let taken = match (vk == VK_LWIN || vk == VK_RWIN, down) {

@@ -14,6 +14,7 @@ mod dock;
 mod drag;
 mod frost;
 mod menu;
+mod monitor;
 mod motion;
 mod notify;
 mod pictures;
@@ -21,6 +22,8 @@ mod platform;
 mod screens;
 mod scrollbar;
 mod settings;
+#[cfg(unix)]
+mod share;
 mod shortcuts;
 mod sound;
 mod state;
@@ -32,8 +35,8 @@ mod xtray;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext, Bounds, TaskExt as _, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, point, px, size,
+    App, AppContext, Bounds, TaskExt as _, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    point, px, size,
 };
 use paw_core::config::Config;
 
@@ -63,6 +66,13 @@ fn main() {
             platform::style_window_manager(false);
             return;
         }
+        // The desktop portal asks what an app may see of the screen.
+        #[cfg(unix)]
+        Some("--share-screen") => {
+            platform::configure_home(Config::load_or_create().desktop.home);
+            share::run();
+            return;
+        }
         _ => {}
     }
     paw_ui::crash::install("pawshell");
@@ -85,9 +95,22 @@ fn main() {
         }
     };
 
-    // X11 is the primary protocol on Unix-likes: keep GPUI off Wayland.
+    // Under our own compositor, Wayland is the platform. Apps are not to
+    // know of the socket we have to it.
+    #[cfg(unix)]
+    let on_wayland = paw_wayland::client().is_some();
+    #[cfg(not(unix))]
+    let on_wayland = false;
+    // SAFETY: only the compositor client's thread runs yet, which reads no
+    // environment.
+    #[cfg(unix)]
+    unsafe {
+        std::env::remove_var(paw_wayland::ipc::SOCKET)
+    };
+    // On another's compositor we could not be a shell: X11 then, and GPUI
+    // is kept off Wayland.
     #[cfg(not(windows))]
-    if std::env::var_os("DISPLAY").is_some() {
+    if !on_wayland && std::env::var_os("DISPLAY").is_some() {
         // SAFETY: single-threaded at this point.
         unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
     }
@@ -120,11 +143,16 @@ fn main() {
     let (events_tx, events_rx) = async_channel::unbounded();
     let mut backends = Backends::default();
 
+    // Before those who report to it.
+    let activity = paw_core::activity::listen();
+
     // Decided before our own X server sets DISPLAY: the X11 backend is for
     // a display that was there already.
-    let x11_wanted = config.x11_wanted();
+    let x11_wanted = !on_wayland && config.x11_wanted();
     let mut x_server = None;
-    if config.x_server_wanted() {
+    // On Wayland, as on Windows, X apps have no server but ours.
+    let off = config.x11.server == paw_core::config::XServer::Off;
+    if config.x_server_wanted() || (on_wayland && !off) {
         // In front of an X display there already (experimental): the shell
         // stays on it and draws our clients' windows there.
         #[cfg(unix)]
@@ -182,10 +210,23 @@ fn main() {
             platform::app_namer(),
             platform::app_menus(),
         ) {
-            Ok(backend) => backends.x11 = Some(Arc::new(backend)),
+            Ok(backend) => {
+                backends.x11 = Some(Arc::new(backend));
+                #[cfg(unix)]
+                if let Err(err) = paw_x11::watch::start(config.x11.display.as_deref()) {
+                    log::info!("X11: who looks at whom is not followed: {err:#}");
+                }
+            }
             Err(err) => log::warn!("X11 backend unavailable: {err:#}"),
         }
         platform::start_xsettings(config.x11.display.as_deref(), config.x11.xsettings);
+    }
+    #[cfg(unix)]
+    if let Some(client) = paw_wayland::client() {
+        let namer = platform::wayland_namer();
+        let backend =
+            paw_wayland::backend::start(client, events_tx.clone(), namer, platform::app_menus());
+        backends.wayland = Some(Arc::new(backend));
     }
     // Widgets: our server's dockapps, else (Unix) the display's, taken from
     // its window manager's dock.
@@ -264,6 +305,7 @@ fn main() {
                 widgets::start(host, state.clone(), cx);
             }
             platform::end_with_session(cx);
+            monitor::start(activity, cx);
             desktop_files::start(state.clone(), cx);
             companions::start(state.clone(), cx);
             if std::env::var_os("PAWSHELL_DEMO_CC_ITEMS").is_some() {
@@ -456,7 +498,7 @@ fn open_surfaces(state: gpui::Entity<ShellState>, cx: &mut App) -> anyhow::Resul
             titlebar: None,
             focus: false,
             show: true,
-            kind: WindowKind::PopUp,
+            kind: main.panel(ShellRole::Dock, bounds.origin),
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,
@@ -492,7 +534,7 @@ fn open_desktop(
             titlebar: None,
             focus: false,
             show: true,
-            kind: WindowKind::PopUp,
+            kind: screen.panel(ShellRole::Desktop, screen.bounds().origin),
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,

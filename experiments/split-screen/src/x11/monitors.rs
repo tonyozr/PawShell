@@ -66,6 +66,22 @@ pub struct Panel {
 }
 
 impl Panel {
+    /// A display that is not the X server's to split.
+    pub fn elsewhere(name: String, rect: Area, areas: Vec<Area>) -> Self {
+        Panel {
+            name,
+            outputs: Vec::new(),
+            claimed: Vec::new(),
+            rect,
+            lit: true,
+            mm: (0, 0),
+            primary: false,
+            areas,
+            corner: (rect.x, rect.y),
+            monitors: Vec::new(),
+        }
+    }
+
     pub fn is_split(&self) -> bool {
         !self.monitors.is_empty()
     }

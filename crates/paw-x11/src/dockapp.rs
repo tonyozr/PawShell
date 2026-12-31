@@ -77,7 +77,7 @@ pub fn process_command(pid: u32) -> Option<Vec<String>> {
     if pid == 0 {
         return None;
     }
-    let (exe, cmdline) = image_and_args(pid);
+    let (exe, cmdline) = crate::process::image_and_args(pid);
     let exe = exe.map(|path| path.to_string_lossy().into_owned());
     launch_argv(exe.as_deref(), &cmdline)
 }
@@ -102,65 +102,6 @@ fn launch_argv(exe: Option<&str>, cmdline: &[u8]) -> Option<Vec<String>> {
 }
 
 /// The image and the NUL-separated arguments of a process on this machine.
-#[cfg(target_os = "linux")]
-fn image_and_args(pid: u32) -> (Option<std::path::PathBuf>, Vec<u8>) {
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
-        .ok()
-        .filter(|path| path.exists());
-    let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    (exe, args)
-}
-
-/// FreeBSD has no procfs by default: the kernel's pathname and argument vector.
-#[cfg(target_os = "freebsd")]
-fn image_and_args(pid: u32) -> (Option<std::path::PathBuf>, Vec<u8>) {
-    use std::os::unix::ffi::OsStringExt as _;
-    let bytes = |what: libc::c_int| -> Option<Vec<u8>> {
-        let mib = [libc::CTL_KERN, libc::KERN_PROC, what, pid as libc::c_int];
-        let mut len = 0usize;
-        let sized = unsafe {
-            libc::sysctl(
-                mib.as_ptr(),
-                mib.len() as libc::c_uint,
-                std::ptr::null_mut(),
-                &mut len,
-                std::ptr::null(),
-                0,
-            )
-        } == 0
-            && len > 0;
-        if !sized {
-            return None;
-        }
-        let mut buf = vec![0u8; len];
-        let ok = unsafe {
-            libc::sysctl(
-                mib.as_ptr(),
-                mib.len() as libc::c_uint,
-                buf.as_mut_ptr().cast(),
-                &mut len,
-                std::ptr::null(),
-                0,
-            )
-        } == 0;
-        buf.truncate(len);
-        ok.then_some(buf).filter(|b| !b.is_empty())
-    };
-    let exe = bytes(libc::KERN_PROC_PATHNAME).map(|mut path| {
-        if path.last() == Some(&0) {
-            path.pop();
-        }
-        std::ffi::OsString::from_vec(path).into()
-    });
-    let exe = exe.filter(|path: &std::path::PathBuf| path.exists());
-    (exe, bytes(libc::KERN_PROC_ARGS).unwrap_or_default())
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "freebsd"))))]
-fn image_and_args(_pid: u32) -> (Option<std::path::PathBuf>, Vec<u8>) {
-    (None, Vec::new())
-}
-
 /// NUL-separated strings (WM_CLASS, WM_COMMAND).
 pub fn strings(data: &[u8]) -> Vec<String> {
     let data = data.strip_suffix(&[0]).unwrap_or(data);

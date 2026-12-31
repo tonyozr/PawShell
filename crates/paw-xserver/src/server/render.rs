@@ -325,6 +325,9 @@ pub(super) fn request(ctx: &mut Ctx, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                     None => bad!(BAD_PICTURE, mask),
                 }
             };
+            if op == SRC {
+                shared.state().keep_outline(src, dst, to);
+            }
             return compose(ctx, minor, op, source, mask, dst, to);
         }
         // Trapezoids, Triangles, TriStrip, TriFan
@@ -600,6 +603,37 @@ fn change(state: &mut State, picture: &mut Picture, r: &mut In, mask: u32) {
     }
 }
 
+impl State {
+    /// Whether a picture is of a pixmap with a window's outline.
+    fn outlined(&self, picture: &Picture) -> bool {
+        matches!(picture.what, What::Drawable(id)
+            if self.pixmaps.get(&id).is_some_and(|p| p.outlined))
+    }
+
+    /// Before all of a pixmap without alpha is replaced by a picture: a
+    /// smaller copy of a window has the outline as well.
+    fn keep_outline(&mut self, src: u32, dst: u32, to: Area) {
+        let pictures = &self.render.pictures;
+        let (Some(from), Some(on)) = (pictures.get(&src), pictures.get(&dst)) else {
+            return;
+        };
+        let outlined = self.outlined(from);
+        let clipped = on.clip.is_some() || on.clip_mask.is_some();
+        let What::Drawable(id) = on.what else {
+            return;
+        };
+        if let Some(pixmap) = self.pixmaps.get_mut(&id)
+            && pixmap.depth == 24
+            && !clipped
+            && intersect((0, 0, pixmap.w as u32, pixmap.h as u32), to)
+                == Some((0, 0, pixmap.w as u32, pixmap.h as u32))
+        {
+            pixmap.outlined = outlined;
+            pixmap.flat = None;
+        }
+    }
+}
+
 impl Render {
     fn set(&mut self, id: u32) -> Option<&mut GlyphSet> {
         let (_, set) = self.sets.get(&id)?;
@@ -683,7 +717,7 @@ pub(super) fn image_bytes(bitmap: &Bitmap, depth: u8, area: Area) -> Vec<u8> {
                 let by = |c: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
                 [by(b), by(g), by(r), a]
             })),
-            _ => out.extend(row.flatten()),
+            _ => out.extend(row.flat_map(|[b, g, r, _]| [b, g, r, 255])),
         }
     }
     out
@@ -692,7 +726,10 @@ pub(super) fn image_bytes(bitmap: &Bitmap, depth: u8, area: Area) -> Vec<u8> {
 /// A picture as a source or mask, its (0, 0) moved by `at`; and whether it
 /// has an alpha for each colour. None: there is no such picture.
 fn paint(ctx: &Ctx, id: u32, at: (i32, i32)) -> Option<(Paint, bool)> {
-    let picture = ctx.shared.state().render.pictures.get(&id)?.clone();
+    let mut picture = ctx.shared.state().render.pictures.get(&id)?.clone();
+    if ctx.shared.state().outlined(&picture) {
+        picture.kind = Kind::Argb;
+    }
     let mut matrix = picture.matrix;
     for row in matrix.as_chunks_mut::<3>().0 {
         row[2] += row[0] * at.0 as f32 + row[1] * at.1 as f32;
@@ -758,7 +795,7 @@ fn bitmap(ctx: &Ctx, id: u32, inferiors: bool) -> Option<Arc<Bitmap>> {
     })
 }
 
-fn opaque(mut bgra: Vec<u8>) -> Vec<u8> {
+pub(super) fn opaque(mut bgra: Vec<u8>) -> Vec<u8> {
     for px in bgra.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
@@ -1108,7 +1145,11 @@ fn compose(
     let Some(picture) = picture else {
         return ctx.error(BAD_PICTURE, dst, RENDER, minor);
     };
-    let kind = picture.kind;
+    let kind = if ctx.shared.state().outlined(&picture) {
+        Kind::Argb
+    } else {
+        picture.kind
+    };
     let (id, w, h) = surface(&ctx.shared.state(), &picture)?;
     // Clear, Src and Dst are there three times over.
     let mut op = if op < 0x30 && op & 15 < 3 {
@@ -1271,7 +1312,7 @@ fn compose(
 /// What a drawable shows in `area`, into `buf` of that size.
 fn under(state: &State, id: u32, (w, h): (u32, u32), area: Area, buf: &mut [u8]) {
     let (background, ops) = match (state.pixmaps.get(&id), state.windows.get(&id)) {
-        (Some(p), _) => ((p.depth == 24).then_some(0xff00_0000), &p.ops[..]),
+        (Some(p), _) => (p.background(), &p.ops[..]),
         (_, Some(win)) => (win.shown_background(), &win.ops[..]),
         _ => return,
     };

@@ -157,9 +157,9 @@ fn edit(display: &Display, panel: &Panel) -> Result<Vec<Area>> {
     Ok(wanted)
 }
 
-pub fn run(display: &Display, only: bool) -> Result<()> {
+/// Whether this is the only editor; it is then, till it ends.
+fn alone(display: &Display) -> Result<bool> {
     let c = &display.conn;
-    // One at a time.
     c.grab_server()?;
     let selection = display.atom("_PAWSPLIT_EDITOR")?;
     let there = c.get_selection_owner(selection)?.reply()?.owner != x11rb::NONE;
@@ -172,17 +172,28 @@ pub fn run(display: &Display, only: bool) -> Result<()> {
     }
     c.ungrab_server()?;
     c.flush()?;
-    if there {
-        return Ok(());
+    Ok(!there)
+}
+
+/// Lets the user cut a panel, one editor at a time. The areas, if they are
+/// others than there were and to be made.
+pub fn ask(display: &Display, panel: &Panel, only: bool) -> Result<Option<Layout>> {
+    if !alone(display)? {
+        return Ok(None);
     }
-    let mut panel = display.panel_with_pointer()?;
-    let areas = edit(display, &panel)?;
+    let areas = edit(display, panel)?;
     let tear = false;
     let wanted = Layout { areas, tear };
     println!("{}", wanted.text());
-    if only || wanted.areas == panel.areas {
+    let other = wanted.areas != panel.areas;
+    Ok((other && !only).then_some(wanted))
+}
+
+pub fn run(display: &Display, only: bool) -> Result<()> {
+    let mut panel = display.panel_with_pointer()?;
+    let Some(wanted) = ask(display, &panel, only)? else {
         return Ok(());
-    }
+    };
     display.split(&mut panel, &wanted.areas)?;
     if panel.is_split() {
         start_session()?;

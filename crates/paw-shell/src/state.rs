@@ -25,6 +25,7 @@ const ICON_FETCH_SIZE: u32 = 128;
 pub struct Backends {
     pub win32: Option<Arc<dyn WindowBackend>>,
     pub x11: Option<Arc<dyn WindowBackend>>,
+    pub wayland: Option<Arc<dyn WindowBackend>>,
 }
 
 impl Backends {
@@ -32,6 +33,7 @@ impl Backends {
         match kind {
             BackendKind::Win32 => self.win32.as_ref(),
             BackendKind::X11 => self.x11.as_ref(),
+            BackendKind::Wayland => self.wayland.as_ref(),
         }
     }
 }
