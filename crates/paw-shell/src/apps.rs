@@ -54,6 +54,8 @@ pub struct Catalog {
     installed: Installed,
     icons: HashMap<PathBuf, Arc<RenderImage>>,
     refreshing: bool,
+    /// All icons are to be read again once that is done.
+    icons_outdated: bool,
 }
 
 thread_local! {
@@ -70,6 +72,7 @@ fn catalog(cx: &mut App) -> Entity<Catalog> {
         installed: Installed::default(),
         icons: HashMap::new(),
         refreshing: false,
+        icons_outdated: false,
     });
     CATALOG.with(|c| *c.borrow_mut() = Some(catalog.clone()));
     catalog
@@ -115,6 +118,22 @@ fn refresh(cx: &mut App) {
         .detach();
 }
 
+/// Reads all icons again: the theme changed, and some with it.
+pub fn reload_icons(cx: &mut App) {
+    // Not before `start`: that reads them.
+    if state().is_none() {
+        return;
+    }
+    let catalog = catalog(cx);
+    if catalog.read(cx).refreshing {
+        catalog.update(cx, |c, _| c.icons_outdated = true);
+        return;
+    }
+    catalog.update(cx, |c, _| c.refreshing = true);
+    cx.spawn(async move |cx| read(&catalog, Icons::Anew, cx).await)
+        .detach();
+}
+
 /// Reads the app list from the system, and icons; keeps both for the next
 /// start.
 async fn read(catalog: &Entity<Catalog>, icons: Icons, cx: &mut gpui::AsyncApp) {
@@ -131,7 +150,13 @@ async fn read(catalog: &Entity<Catalog>, icons: Icons, cx: &mut gpui::AsyncApp) 
         cx.notify();
     });
     load_icons(catalog, targets, icons, cx).await;
-    catalog.update(cx, |c, _| c.refreshing = false);
+    let again = catalog.update(cx, |c, _| {
+        c.refreshing = false;
+        std::mem::take(&mut c.icons_outdated)
+    });
+    if again {
+        cx.update(reload_icons);
+    }
 }
 
 /// In the order the window shows them, so do their icons come.

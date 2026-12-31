@@ -584,8 +584,14 @@ impl ShellState {
 
     fn reload_appearance(&mut self, cx: &mut Context<Self>) {
         // Light or dark, accent colour: every window redraws with them.
+        let was_dark = crate::theme::is_dark(cx);
         if crate::theme::set_appearance(&platform::system_appearance()) {
             cx.refresh_windows();
+        }
+        if crate::theme::is_dark(cx) != was_dark {
+            self.reload_icons(cx);
+            crate::menu::forget_file_icons();
+            crate::apps::reload_icons(cx);
         }
         let common = background(&self.config, None);
         // Each display by itself, whether its background is the common one or
@@ -1289,6 +1295,41 @@ impl ShellState {
     pub fn press_window_button(&self, window: WindowId, button: u32) {
         if let Some(backend) = self.backends.get(window.backend) {
             backend.press_button(window, button);
+        }
+    }
+
+    /// Reads the dock's icons again: some apps have one for light and one
+    /// for dark. Those shown stay until the new ones are there.
+    fn reload_icons(&mut self, cx: &mut Context<Self>) {
+        let dark = crate::theme::is_dark(cx);
+        let items = self.dock_items();
+        // Those of apps not there now are read when they are.
+        self.icons
+            .retain(|app, _| items.iter().any(|item| item.app == *app));
+        for item in items {
+            if item.widget.is_some() || !self.icons.contains_key(&item.app) {
+                continue;
+            }
+            let pin = item.pin.map(|i| self.config.dock.pinned[i].clone());
+            let window = item.windows.first().copied();
+            let backend = window.and_then(|w| self.backends.get(w.backend).cloned());
+            let info = window.and_then(|w| self.windows.get(&w).cloned());
+            cx.spawn(async move |this, cx| {
+                let icon = cx
+                    .background_spawn(async move { load_icon(pin, backend, window, info) })
+                    .await;
+                let Some(image) = icon.and_then(paw_ui::render_image) else {
+                    return;
+                };
+                let _ = this.update(cx, |state, cx| {
+                    // Unless it changed back meanwhile.
+                    if crate::theme::is_dark(cx) == dark {
+                        state.icons.insert(item.app, IconSlot::Ready(image));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
     }
 

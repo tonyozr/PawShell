@@ -57,9 +57,10 @@ pub(crate) fn app_id_icon(app_id: &str, size: u32) -> Option<IconData> {
     app_icon(HSTRING::from(format!("shell:AppsFolder\\{app_id}")), size)
 }
 
-/// The logo in a Store app's package, for when Windows gives no icon
-/// (`app_id`: `<family>!<app>`).
-fn package_logo(app_id: &str, size: u32) -> Option<IconData> {
+/// The logo in a Store app's package (`app_id`: `<family>!<app>`), for when
+/// Windows gives no icon; `themed`: only if it has one for light and one for
+/// dark.
+fn package_logo(app_id: &str, size: u32, themed: bool) -> Option<IconData> {
     let (family, app) = app_id.split_once('!')?;
     let package = crate::apps::package_path(family)?;
     let manifest = std::fs::read_to_string(package.join("AppxManifest.xml")).ok()?;
@@ -70,7 +71,12 @@ fn package_logo(app_id: &str, size: u32) -> Option<IconData> {
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
-    let best = best_logo(&names, logo.file_stem()?.to_str()?, size)?;
+    let stem = logo.file_stem()?.to_str()?;
+    if themed && !has_both(&names, stem) {
+        return None;
+    }
+    let light = crate::appearance::current_appearance().dark != Some(true);
+    let best = best_logo(&names, stem, size, light)?;
     let mut picture = image::open(logo.with_file_name(best)).ok()?;
     if picture.width() > size {
         picture = picture.resize(size, size, image::imageops::FilterType::Lanczos3);
@@ -88,13 +94,26 @@ fn package_logo(app_id: &str, size: u32) -> Option<IconData> {
     })
 }
 
+/// The logo without a plate for a dark background, and the one for a light.
+const FOR_DARK: &str = "altform-unplated";
+const FOR_LIGHT: &str = "altform-lightunplated";
+
+/// Whether a logo comes in both.
+fn has_both(names: &[String], logo: &str) -> bool {
+    let start = format!("{}.", logo.to_ascii_lowercase());
+    [FOR_DARK, FOR_LIGHT].iter().all(|form| {
+        let mut names = names.iter().map(|name| name.to_ascii_lowercase());
+        names.any(|name| name.starts_with(&start) && name.contains(form))
+    })
+}
+
 /// Of the files of a logo (`Logo.targetsize-48_altform-unplated.png`,
 /// `Logo.scale-200.png`), the smallest one that is `size` px, else the
-/// largest; without a plate if there is one.
-fn best_logo<'a>(names: &'a [String], logo: &str, size: u32) -> Option<&'a str> {
+/// largest; without a plate if there is one, for what it is shown on.
+fn best_logo<'a>(names: &'a [String], logo: &str, size: u32, light: bool) -> Option<&'a str> {
     /// What the logo is at scale 100.
     const SIDE: u32 = 44;
-    let of = |name: &str| -> Option<(bool, i64, bool)> {
+    let of = |name: &str| -> Option<(bool, i64, u8)> {
         let lower = name.to_ascii_lowercase();
         let rest = lower
             .strip_prefix(&logo.to_ascii_lowercase())?
@@ -116,7 +135,13 @@ fn best_logo<'a>(names: &'a [String], logo: &str, size: u32) -> Option<&'a str> 
         } else {
             side.into()
         };
-        Some((enough, near, rest.contains("altform-unplated")))
+        let form = match (rest.contains(FOR_DARK), rest.contains(FOR_LIGHT)) {
+            (false, true) if light => 3,
+            (true, false) => 2,
+            (false, false) => 1,
+            _ => 0,
+        };
+        Some((enough, near, form))
     };
     (names.iter())
         .filter_map(|name| Some((of(name)?, name.as_str())))
@@ -137,10 +162,12 @@ static STUCK: AtomicUsize = AtomicUsize::new(0);
 /// from their packages.
 fn app_icon(parsing_name: HSTRING, size: u32) -> Option<IconData> {
     let name = parsing_name.to_string();
-    shell_app_icon(parsing_name, size).or_else(|| {
-        let id = crate::apps::folder_id(Path::new(&name))?;
-        package_logo(id, size)
-    })
+    let id = crate::apps::folder_id(Path::new(&name));
+    // Of a logo for light and one for dark Windows gives the same one
+    // whatever the theme is.
+    id.and_then(|id| package_logo(id, size, true))
+        .or_else(|| shell_app_icon(parsing_name, size))
+        .or_else(|| package_logo(id?, size, false))
 }
 
 fn shell_app_icon(parsing_name: HSTRING, size: u32) -> Option<IconData> {
@@ -538,6 +565,20 @@ fn make_hicon(icon: &IconData) -> Option<HICON> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn picks_a_logo_for_the_theme() {
+        let (dark, light) = (
+            "Logo.targetsize-48_altform-unplated.png",
+            "Logo.targetsize-48_altform-lightunplated.png",
+        );
+        let names = [light, "Logo.targetsize-48.png", dark].map(String::from);
+        assert_eq!(super::best_logo(&names, "Logo", 48, true), Some(light));
+        assert_eq!(super::best_logo(&names, "Logo", 48, false), Some(dark));
+        assert!(super::has_both(&names, "logo"));
+        assert!(!super::has_both(&names[..2], "logo"));
+        assert!(!super::has_both(&names, "Log"));
+    }
+
+    #[test]
     fn picks_a_logo() {
         let names = |list: &[&str]| -> Vec<String> { list.iter().map(|n| n.to_string()).collect() };
         let all = names(&[
@@ -548,17 +589,17 @@ mod tests {
             "Logo.targetsize-256_contrast-black.png",
             "LogoWide.targetsize-256.png",
         ]);
-        let best = |size| super::best_logo(&all, "Logo", size);
+        let best = |size| super::best_logo(&all, "Logo", size, true);
         assert_eq!(best(48), Some("Logo.targetsize-48_altform-unplated.png"));
         assert_eq!(best(128), Some("Logo.scale-400.png"));
         assert_eq!(best(200), Some("Logo.targetsize-256_altform-unplated.png"));
         // None that large: the largest.
         assert_eq!(best(512), Some("Logo.targetsize-256_altform-unplated.png"));
         assert_eq!(
-            super::best_logo(&names(&["logo.png"]), "Logo", 128),
+            super::best_logo(&names(&["logo.png"]), "Logo", 128, true),
             Some("logo.png")
         );
-        assert_eq!(super::best_logo(&all, "Other", 128), None);
+        assert_eq!(super::best_logo(&all, "Other", 128, true), None);
     }
 
     #[test]
@@ -568,7 +609,7 @@ mod tests {
             "Microsoft.SecHealthUI_8wekyb3d8bbwe!SecHealthUI",
             "Microsoft.WindowsStore_8wekyb3d8bbwe!App",
         ] {
-            let icon = super::package_logo(id, 128).unwrap();
+            let icon = super::package_logo(id, 128, false).unwrap();
             assert_eq!((icon.width, icon.height), (128, 128), "{id}");
             assert!(!icon.is_fully_transparent(), "{id}");
         }

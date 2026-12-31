@@ -62,6 +62,11 @@ thread_local! {
         RefCell::new(std::collections::HashMap::new());
 }
 
+/// They are read again: the theme changed, and some with it.
+pub fn forget_file_icons() {
+    FILE_ICONS.with(|icons| icons.borrow_mut().clear());
+}
+
 /// A file row's icon; starts loading it (and redraws the menu) if needed.
 fn file_icon(
     icon: &Option<paw_core::MenuIcon>,

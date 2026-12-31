@@ -151,7 +151,8 @@ laid over the icon). The dock knows nothing of where they come from.
   calls arrive as messages at the window that the property `TaskbandHWND` of
   `Shell_TrayWnd` names; `FlashWindow` through the shell hook. Messengers that
   draw a count onto their window's icon are covered too: what differs from
-  the plain icon is laid over the dock's sharper one. A window that already
+  the plain icon is laid over the dock's sharper one; one that differs from
+  edge to edge is another logo (ChatGPT's for light and dark), not a count. A window that already
   has a count when PawShell starts shows it only after the icon changes.
   Thumbnail toolbar buttons (`WindowButtons`: players, calls) are rows in the
   dock's menu of the app, by their tooltips; a press goes back as `WM_COMMAND`
@@ -388,6 +389,10 @@ dragged out of the panel.
   window: the process is the other app's.
 - **Icons**: `IShellItemImageFactory` (large alpha icons); packaged apps via
   their AppUserModelID in `shell:AppsFolder`; `WM_GETICON` as a fallback.
+  Of a packaged app's logo for light and one for dark
+  (`altform-lightunplated`, `altform-unplated`) Windows gives the same one
+  whatever the theme is: those are read from the package. Icons are read
+  again when the theme changes.
 - **Global menu**: `GetMenu` of the active window. Before reading a submenu,
   PawShell sends `WM_INITMENU`/`WM_INITMENUPOPUP` to the app so it can update
   the enabled and checked state. The submenu is then read into

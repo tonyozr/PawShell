@@ -499,6 +499,7 @@ impl Taskbar {
         let distance = distance(&icon, known.own.as_ref());
         if (icon.width, icon.height) != (known.plain.width, known.plain.height)
             || distance < known.distance
+            || is_another(&known.plain, &icon)
         {
             known.plain = icon.clone();
             known.distance = distance;
@@ -516,6 +517,44 @@ fn distance(icon: &IconData, own: Option<&IconData>) -> f32 {
     own.map_or(1., |own| crate::icon::difference(icon, own))
 }
 
+/// Whether an icon is another one, not the same with something drawn onto it:
+/// it differs from edge to edge. So do logos for a light and a dark theme,
+/// though less of them differs than a large count would cover.
+fn is_another(plain: &IconData, icon: &IconData) -> bool {
+    let width = plain.width.max(1) as usize;
+    let differing = (plain.bgra.as_chunks::<4>().0.iter())
+        .zip(icon.bgra.as_chunks::<4>().0)
+        .enumerate()
+        .filter(|(_, (before, now))| differs(before, now))
+        .map(|(i, _)| (i % width, i / width));
+    let shape = (plain.bgra.as_chunks::<4>().0.iter().enumerate())
+        .filter(|(_, p)| p[3] as i32 > DRAWN)
+        .map(|(i, _)| (i % width, i / width));
+    let (Some(changed), Some(shape)) = (bounds(differing), bounds(shape)) else {
+        return false;
+    };
+    // A pixel or two at the edge may be too faint to tell.
+    let slack = width / 16;
+    changed[0] <= shape[0] + slack
+        && changed[1] <= shape[1] + slack
+        && changed[2] + slack >= shape[2]
+        && changed[3] + slack >= shape[3]
+}
+
+/// Left, top, right and bottom of some pixels.
+fn bounds(pixels: impl Iterator<Item = (usize, usize)>) -> Option<[usize; 4]> {
+    pixels.fold(None, |all, (x, y)| {
+        let [l, t, r, b] = all.unwrap_or([x, y, x, y]);
+        Some([l.min(x), t.min(y), r.max(x), b.max(y)])
+    })
+}
+
+fn differs(before: &[u8; 4], now: &[u8; 4]) -> bool {
+    let solid = |p: &[u8; 4], c: usize| p[c] as i32 * p[3] as i32 / 255;
+    (0..3).any(|c| (solid(now, c) - solid(before, c)).abs() > DRAWN)
+        || (now[3] as i32 - before[3] as i32).abs() > DRAWN
+}
+
 /// What was drawn onto an icon: the new one's pixels where it differs, the
 /// rest clear. Nothing if they are alike, or altogether different.
 fn drawn_over(plain: &IconData, icon: &IconData) -> Option<IconData> {
@@ -530,10 +569,7 @@ fn drawn_over(plain: &IconData, icon: &IconData) -> Option<IconData> {
     );
     let total = now.len();
     for (now, before) in now.iter_mut().zip(before) {
-        let solid = |p: &[u8; 4], c: usize| p[c] as i32 * p[3] as i32 / 255;
-        let differs = (0..3).any(|c| (solid(now, c) - solid(before, c)).abs() > DRAWN)
-            || (now[3] as i32 - before[3] as i32).abs() > DRAWN;
-        if differs {
+        if differs(before, now) {
             count += 1;
         } else {
             now[3] = 0;
@@ -589,6 +625,33 @@ mod tests {
         assert_eq!(drawn.bgra[3], 0);
         assert!(drawn_over(&plain, &plain).is_none());
         assert!(drawn_over(&plain, &icon(0..16)).is_none());
+    }
+
+    #[test]
+    fn a_logo_in_another_colour_is_no_count() {
+        // A ring, and a count in its corner.
+        let icon = |ink: u8, count: bool| IconData {
+            width: 32,
+            height: 32,
+            bgra: (0..32 * 32)
+                .flat_map(|i| {
+                    let (x, y) = (i % 32, i / 32);
+                    let (dx, dy) = (x - 16, y - 16);
+                    if count && x >= 14 && y >= 14 {
+                        [0, 0, 255, 255]
+                    } else if (100..240).contains(&(dx * dx + dy * dy)) {
+                        [ink, ink, ink, 255]
+                    } else {
+                        [0; 4]
+                    }
+                })
+                .collect(),
+        };
+        let (black, white) = (icon(0, false), icon(255, false));
+        assert!(drawn_over(&black, &white).is_some());
+        assert!(is_another(&black, &white));
+        assert!(!is_another(&black, &icon(0, true)));
+        assert!(!is_another(&black, &black));
     }
 
     #[test]
