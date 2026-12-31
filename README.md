@@ -21,7 +21,9 @@ platforms; Windows is the platform the project grew up on.
 - **Dock**: pinned and running apps, a dot under running ones (pinned apps
   that run without a window too, on Windows), floating above
   all windows without reserving space. Click to focus (or cycle windows),
-  middle-click for a new instance, right-click for windows / pin / hide / quit.
+  middle-click for a new instance, right-click for windows / pin / hide / quit
+  and what the app itself offers ("New Incognito window"; Windows). Hold Alt
+  there for Force Quit and to open as administrator.
 - **Apps**: every installed app in one grid, those you use more first. Type
   to find apps and files, or pick a category. Right-click an app to keep it
   in the dock, show it in its folder, or hide it, alone or with everything in

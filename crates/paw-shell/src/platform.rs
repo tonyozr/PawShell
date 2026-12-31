@@ -1518,18 +1518,59 @@ pub fn show_properties(path: PathBuf) {
 pub const ELEVATES: bool = cfg!(windows);
 
 /// Starts an app as administrator; the system asks the user first.
-pub fn launch_elevated(target: &Path) {
+pub fn launch_elevated(target: &Path, args: &[String]) {
     #[cfg(windows)]
     {
+        let args = args.to_vec();
         let target = target.to_string_lossy().into_owned();
         run_detached("paw-launch", move || {
-            if let Err(err) = paw_win32::system::launch_elevated(&target) {
+            if let Err(err) = paw_win32::system::launch_elevated(&target, &args) {
                 log::warn!("as administrator: {err:#}");
             }
         });
     }
     #[cfg(not(windows))]
-    let _ = target;
+    let _ = (target, args);
+}
+
+#[cfg(windows)]
+pub use paw_win32::menu_extras::Link as AppTask;
+/// Something an app offers to do from its icon.
+#[cfg(not(windows))]
+#[derive(Clone, Debug)]
+pub struct AppTask {
+    pub title: String,
+}
+
+/// What an app offers to do from its icon ("New Incognito window"), by a
+/// window of it or what starts it. Slow: not for the UI thread.
+pub fn app_tasks(window: Option<u64>, target: Option<&Path>) -> Vec<AppTask> {
+    #[cfg(windows)]
+    return paw_win32::menu_extras::tasks(window, target);
+    #[cfg(not(windows))]
+    {
+        let _ = (window, target);
+        Vec::new()
+    }
+}
+
+pub fn run_app_task(task: AppTask) {
+    #[cfg(windows)]
+    run_detached("paw-task", move || paw_win32::menu_extras::run(&task));
+    #[cfg(not(windows))]
+    let _ = task;
+}
+
+/// Whether a window asks not to be kept in the dock.
+pub fn prevents_pinning(window: paw_core::WindowId) -> bool {
+    #[cfg(windows)]
+    return window.backend == paw_core::BackendKind::Win32
+        && paw_win32::system::prevents_pinning(window.raw);
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        false
+    }
 }
 
 /// Uninstalls an app, or starts what does. Slow: not for the UI thread.

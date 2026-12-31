@@ -414,8 +414,9 @@ dragged out of the panel.
   the focus (`paw_win32::menu_extras`): the window ("system") menu's
   non-standard commands, sent back as `WM_SYSCOMMAND` (Chrome puts "New
   tab", "Task manager" there); the jump list in
-  `Recent\CustomDestinations` whose links start the app's executable (the
-  newest such file), run with ShellExecute; and the executable's version
+  `Recent\CustomDestinations`, whose file is named after a CRC-64 of the app's
+  AppUserModelID (Chrome has one list for each profile), run with ShellExecute
+  or, a Store app's, by activating it; and the executable's version
   resource. Their command ids carry a tag above 32 bits.
 - **Shell mode** (no Explorer): `SetShellWindow`, `ARW_HIDE` for minimized
   windows, full-screen work area.
@@ -1029,6 +1030,9 @@ differs is where the data comes from and how the shell talks to the system.
 |---|---|---|
 | Hide the dock for full-screen apps | foreground window covers its monitor without a title bar, or `SHQueryUserNotificationState` (D3D full screen, presentation) | active window's `_NET_WM_STATE_FULLSCREEN` (polled; untested) |
 | Force Quit (Alt in the dock menu), "Not Responding" | `TerminateProcess` on the window's program (the app behind `ApplicationFrameHost`); `IsHungAppWindow` | `SIGKILL` to `_NET_WM_PID` (`XKillClient` without one); — hang detection by `_NET_WM_PING` |
+| Dock menu: what the app offers to do | jump list tasks (`CustomDestinations`, the file named after a CRC-64 of the AppUserModelID); never its recent items | — desktop entries' actions |
+| Dock menu, Alt: Open as Administrator | `runas`; not Store apps | — |
+| Windows that are not to be kept in the dock | `System.AppUserModel.PreventPinning` | — |
 | Pinned apps running without windows: dot, Quit | process list (Toolhelp), every two seconds | — |
 | Apps window: used more first | `UserAssist` counts in the registry | GNOME Shell's `application_state` (untested); — Plasma |
 | Apps window: files | Windows Search | `localsearch`/`tracker3`, `baloosearch`, `plocate` (untested) |
@@ -1122,7 +1126,10 @@ Near term
 - [ ] Wayland session with our own compositor: runs; input methods and
       display settings are missing.
 - [x] Notification history (Notification Center behind the clock).
-- [ ] Notification actions and replies; history kept across restarts.
+- [ ] Notification actions and replies; history kept across restarts. On
+      Windows the listener does not tell of buttons: they are only in the
+      system's database (`wpndatabase.db`, undocumented). One opens a link, or
+      is answered through the app's `INotificationActivationCallback`.
 - [x] Dock: names on hover, launch feedback, drag to reorder/pin, folders
       and Trash, file drops, hiding for full-screen apps, Force Quit.
 - [ ] Dock on Unix: the "—" rows of the platform table above (hang
@@ -1141,7 +1148,7 @@ Near term
 - [ ] Live glass for menus and panels; refraction at the edge.
 - [ ] Global menu for X11: `com.canonical.dbusmenu` / AppMenu registrar.
 - [ ] Global menu for non-HMENU apps via UI Automation (menu bars of
-      WinForms/WPF/WinUI/UWP, Office); jump lists of packaged apps; recent
+      WinForms/WPF/WinUI/UWP, Office); recent
       documents (AutomaticDestinations) by AppUserModelID.
 - [x] Several monitors, the basics: a desktop on each (they come and go with
       the monitors), one dock that goes where it is called, panels where they

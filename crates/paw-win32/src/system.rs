@@ -195,8 +195,8 @@ pub fn show_properties(path: &Path) {
 }
 
 /// Starts a program as administrator; Windows asks the user first.
-pub fn launch_elevated(command: &str) -> anyhow::Result<()> {
-    execute(command, "", w!("runas"))
+pub fn launch_elevated(command: &str, args: &[String]) -> anyhow::Result<()> {
+    execute(command, &quoted(args), w!("runas"))
 }
 
 /// Starts a program with arguments as they were written for it.
@@ -236,7 +236,7 @@ fn execute(command: &str, params: &str, verb: windows::core::PCWSTR) -> anyhow::
             command[..17].eq_ignore_ascii_case("shell:AppsFolder\\") && id.contains('!')
         })
     {
-        match activate(id) {
+        match activate(id, "") {
             Ok(()) => return Ok(()),
             Err(err) => log::warn!("activating {id}: {err}; trying ShellExecute"),
         }
@@ -275,7 +275,7 @@ pub fn home() -> PathBuf {
 }
 
 /// Starts a Store app by its id (`<family>!<app>`).
-fn activate(id: &str) -> windows::core::Result<()> {
+pub(crate) fn activate(id: &str, arguments: &str) -> windows::core::Result<()> {
     use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance};
     use windows::Win32::UI::Shell::{
         AO_NONE, ApplicationActivationManager, IApplicationActivationManager,
@@ -283,7 +283,7 @@ fn activate(id: &str) -> windows::core::Result<()> {
     unsafe {
         let manager: IApplicationActivationManager =
             CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
-        manager.ActivateApplication(&HSTRING::from(id), &HSTRING::new(), AO_NONE)?;
+        manager.ActivateApplication(&HSTRING::from(id), &HSTRING::from(arguments), AO_NONE)?;
     }
     Ok(())
 }
@@ -688,6 +688,22 @@ fn relaunch_command(window: HWND) -> Option<String> {
     window_property(window, &PKEY_AppUserModel_RelaunchCommand)
 }
 
+/// Whether a window asks not to be kept in the taskbar, and so the dock: what
+/// it shows cannot be started by itself.
+pub fn prevents_pinning(window: u64) -> bool {
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_PreventPinning;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToBoolean;
+    use windows::Win32::UI::Shell::PropertiesSystem::{
+        IPropertyStore, SHGetPropertyStoreForWindow,
+    };
+    unsafe {
+        SHGetPropertyStoreForWindow::<IPropertyStore>(HWND(window as *mut _))
+            .and_then(|store| store.GetValue(&PKEY_AppUserModel_PreventPinning))
+            .and_then(|value| PropVariantToBoolean(&value))
+            .is_ok_and(|yes| yes.as_bool())
+    }
+}
+
 /// The program a window says it belongs to, whichever process it is of
 /// (Steam's are `steamwebhelper.exe`'s and name `steam.exe`): that of its
 /// relaunch command, which counts only next to an AppUserModelID, as for the
@@ -882,6 +898,36 @@ pub(crate) fn split_command_line(line: &str) -> Vec<String> {
 #[cfg(test)]
 mod marked_program_tests {
     use super::*;
+
+    #[test]
+    fn a_window_may_ask_not_to_be_pinned() {
+        use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_PreventPinning;
+        use windows::Win32::UI::Shell::PropertiesSystem::{
+            IPropertyStore, SHGetPropertyStoreForWindow,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+        use windows::core::w;
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+            let (class, style) = (w!("STATIC"), WINDOW_EX_STYLE(0));
+            let window = CreateWindowExW(
+                style, class, None, WS_POPUP, 0, 0, 1, 1, None, None, None, None,
+            )
+            .unwrap();
+            assert!(!super::prevents_pinning(window.0 as u64));
+            let store: IPropertyStore = SHGetPropertyStoreForWindow(window).unwrap();
+            let key = &PKEY_AppUserModel_PreventPinning;
+            store.SetValue(key, &true.into()).unwrap();
+            assert!(super::prevents_pinning(window.0 as u64));
+            store.SetValue(key, &Default::default()).unwrap();
+            let _ = DestroyWindow(window);
+        }
+    }
 
     #[test]
     fn a_command_without_arguments_names_the_app() {

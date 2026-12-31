@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use paw_core::AppEntry;
@@ -61,6 +61,7 @@ pub(crate) fn launchable_with_programs() -> (Vec<AppEntry>, HashMap<PathBuf, Sta
     let mut programs = HashMap::new();
     let mut apps = match apps_folder() {
         Ok((mut apps, known)) if !apps.is_empty() => {
+            keep_entries(&known);
             programs = known;
             let missing = missing_shortcuts(&apps, &mut programs);
             apps.extend(missing);
@@ -404,6 +405,79 @@ pub fn executable_of(target: &Path) -> Option<PathBuf> {
     packaged_executable(id)
 }
 
+/// The ids a program without one of its own goes by: those of its entries in
+/// the Apps folder, and the ones Windows makes of its path.
+pub(crate) fn ids_of_program(exe: &Path) -> Vec<String> {
+    use windows::Win32::UI::Shell::{
+        FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86, FOLDERID_System, FOLDERID_Windows,
+    };
+    let path = exe.to_string_lossy();
+    if in_package(&path).is_some() {
+        return packaged_id(&path).into_iter().collect();
+    }
+    let mut ids: Vec<String> = (entries_by_program().iter())
+        .filter(|(program, _)| program.eq_ignore_ascii_case(&path))
+        .map(|(_, id)| id.clone())
+        .collect();
+    let folders = [
+        FOLDERID_ProgramFilesX64,
+        FOLDERID_ProgramFilesX86,
+        FOLDERID_System,
+        FOLDERID_Windows,
+    ];
+    ids.extend(folders.iter().find_map(|guid| {
+        let folder = known_folder(guid)?;
+        let rest = exe.strip_prefix(folder).ok()?;
+        Some(format!("{{{guid:?}}}\\{}", rest.display()))
+    }));
+    ids.push(path.into_owned());
+    ids
+}
+
+/// The app of a Store app's package (`<family>!<app>`) a program is.
+fn packaged_id(program: &str) -> Option<String> {
+    let (family, rest) = in_package(program)?;
+    let manifest = std::fs::read_to_string(package_path(&family)?.join("AppxManifest.xml")).ok()?;
+    let app = manifest_app_of(&manifest, rest)?;
+    Some(format!("{family}!{app}"))
+}
+
+/// The id of the first app of a package manifest that a program is.
+fn manifest_app_of(manifest: &str, program: &str) -> Option<String> {
+    manifest.split("<Application ").skip(1).find_map(|app| {
+        let tag = &app[..app.find('>')?];
+        // The first attribute has nothing before it here.
+        let tag = format!(" {tag}");
+        let runs = attribute(&tag, "Executable")?.replace('/', "\\");
+        (runs.eq_ignore_ascii_case(program)).then(|| attribute(&tag, "Id"))?
+    })
+}
+
+type Entries = Arc<Vec<(String, String)>>;
+
+/// Programs and the ids of their Apps folder entries, without those that are
+/// an app inside the program; as they were when that was last read.
+static ENTRIES: Mutex<Option<Entries>> = Mutex::new(None);
+
+fn entries_by_program() -> Entries {
+    let known = ENTRIES.lock().unwrap().clone();
+    known.unwrap_or_else(|| {
+        // Seldom: the list of apps is read as the shell starts.
+        let known = apps_folder().map(|(_, known)| known).unwrap_or_default();
+        keep_entries(&known)
+    })
+}
+
+fn keep_entries(known: &HashMap<PathBuf, Started>) -> Entries {
+    let entries = (known.iter())
+        .filter(|(_, (_, arguments))| !names_app(arguments))
+        .filter_map(|(target, (program, _))| Some((program.clone(), folder_id(target)?.into())))
+        .collect();
+    let entries = Arc::new(entries);
+    *ENTRIES.lock().unwrap() = Some(Arc::clone(&entries));
+    entries
+}
+
 /// The executable of a Store app (`<family>!<app>`), from its package.
 pub(crate) fn packaged_executable(id: &str) -> Option<PathBuf> {
     let (family, app) = id.split_once('!')?;
@@ -578,6 +652,17 @@ fn attribute(xml: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::names_app;
+
+    #[test]
+    fn finds_the_app_of_a_package_a_program_is() {
+        let manifest = r#"<Applications>
+            <Application Id="Tool" Executable="app/tool.exe"></Application>
+            <Application Id="App" Executable="app\Main.exe" EntryPoint="x"></Application>"#;
+        let of = |program| super::manifest_app_of(manifest, program);
+        assert_eq!(of(r"app\main.exe").as_deref(), Some("App"));
+        assert_eq!(of(r"app\tool.exe").as_deref(), Some("Tool"));
+        assert_eq!(of("other.exe"), None);
+    }
 
     #[test]
     fn tells_desktop_programs_in_packages() {

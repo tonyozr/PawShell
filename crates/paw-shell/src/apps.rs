@@ -835,7 +835,7 @@ impl AppsView {
                         });
                         return;
                     }
-                    Action::Elevated => platform::launch_elevated(&item.target),
+                    Action::Elevated => platform::launch_elevated(&item.target, &[]),
                     Action::Reveal(path) => cx.reveal_path(&path),
                     Action::Properties(path) => platform::show_properties(path),
                     Action::Uninstall(removal) => uninstall(removal, cx),

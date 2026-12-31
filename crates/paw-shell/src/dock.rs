@@ -68,6 +68,8 @@ const BUSY_FRAME: Duration = Duration::from_millis(33);
 const BUSY_TIME: f32 = 1.4;
 /// An app's menu waits this long to hear what the app plays.
 const MEDIA_WAIT: Duration = Duration::from_millis(150);
+/// The same for what it offers to do: the first time takes longest.
+const TASKS_WAIT: Duration = Duration::from_millis(300);
 /// Hops at most this long when no window appears (s).
 const HOP_LIMIT: f32 = 5.;
 /// Magnification reaches this many icons to either side.
@@ -1051,28 +1053,37 @@ impl DockView {
         }
     }
 
-    /// Opens an app's menu, once known whether the app plays something. A
-    /// player slow to answer does not hold the menu up.
+    /// Opens an app's menu, once known whether the app plays something and
+    /// what it offers to do. One slow to answer does not hold the menu up.
     fn ask_context_menu(&mut self, item: DockItem, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        if !item.is_running() {
-            return self.show_context_menu(item, None, event, cx);
-        }
         self.tip_hidden = true;
         let event = event.clone();
         let (tell, told) = async_channel::bounded(1);
+        if item.is_running() {
+            std::thread::spawn(move || {
+                let _ = tell.send_blocking(platform::now_playing());
+            });
+        }
+        let (window, target) = self.state.read(cx).tasks_source(&item);
+        let (offer, offered) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tell.send_blocking(platform::now_playing());
+            let _ = offer.send_blocking(platform::app_tasks(window, target.as_deref()));
         });
         cx.spawn(async move |this, cx| {
             let late = cx.background_executor().timer(MEDIA_WAIT);
+            let tasks_late = cx.background_executor().timer(TASKS_WAIT);
             let playing = match futures::future::select(told.recv().boxed(), late).await {
                 Either::Left((playing, _)) => playing.ok().flatten(),
                 Either::Right(_) => None,
             };
+            let tasks = match futures::future::select(offered.recv().boxed(), tasks_late).await {
+                Either::Left((tasks, _)) => tasks.unwrap_or_default(),
+                Either::Right(_) => Vec::new(),
+            };
             let _ = this.update(cx, |this, cx| {
                 let exe = this.state.read(cx).program_of(&item).map(|(exe, _)| exe);
                 let playing = playing.filter(|p| p.is_from(&item.name, exe.as_deref()));
-                this.show_context_menu(item, playing, &event, cx)
+                this.show_context_menu(item, playing, tasks, &event, cx)
             });
         })
         .detach();
@@ -1082,6 +1093,7 @@ impl DockView {
         &mut self,
         item: DockItem,
         playing: Option<paw_core::NowPlaying>,
+        tasks: Vec<platform::AppTask>,
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
@@ -1097,7 +1109,9 @@ impl DockView {
             Focus(paw_core::WindowId),
             Media(MediaCommand),
             Press(paw_core::WindowId, u32),
+            Task(platform::AppTask),
             Open,
+            OpenElevated,
             TogglePin,
             Hide,
             Quit,
@@ -1187,20 +1201,40 @@ impl DockView {
             }
         }
         items.append(&mut own);
-        if item.pin.is_some() {
-            let label = if item.windows.is_empty() {
-                "Open"
-            } else {
-                "New Window"
-            };
-            add(&mut items, label.into(), Action::Open);
-        }
-        let label = if item.pin.is_some() {
-            "Remove from Dock"
+        let open_label = if item.windows.is_empty() {
+            "Open"
         } else {
-            "Keep in Dock"
+            "New Window"
         };
-        add(&mut items, label.into(), Action::TogglePin);
+        // What the app itself offers to do, but for what the row below does.
+        let same = |task: &platform::AppTask| {
+            item.pin.is_some() && task.title.eq_ignore_ascii_case(open_label)
+        };
+        let tasks: Vec<_> = tasks.into_iter().filter(|t| !same(t)).collect();
+        let any = !tasks.is_empty();
+        for task in tasks {
+            add(&mut items, task.title.clone(), Action::Task(task));
+        }
+        if any {
+            items.push(MenuItem::separator());
+        }
+        if let Some(pin) = item.pin {
+            add(&mut items, open_label.into(), Action::Open);
+            // While Alt is held.
+            if state.read(cx).can_elevate(pin) {
+                let mut row = Vec::new();
+                let label = format!("{open_label} as Administrator");
+                add(&mut row, label, Action::OpenElevated);
+                if let (Some(open), Some(elevated)) = (items.pop(), row.pop()) {
+                    items.push(open.alternate(elevated));
+                }
+            }
+        }
+        if item.pin.is_some() {
+            add(&mut items, "Remove from Dock".into(), Action::TogglePin);
+        } else if state.read(cx).may_pin(&item) {
+            add(&mut items, "Keep in Dock".into(), Action::TogglePin);
+        }
         // As on the Mac: Options ▸ Open at Login; and, the shell's own,
         // never at login, whatever the system says.
         let program = state.read(cx).program_of(&item);
@@ -1261,6 +1295,12 @@ impl DockView {
                     Action::Open => {
                         if let Some(i) = item.pin {
                             s.launch_pin(i)
+                        }
+                    }
+                    Action::Task(task) => platform::run_app_task(task),
+                    Action::OpenElevated => {
+                        if let Some(i) = item.pin {
+                            s.launch_pin_elevated(i)
                         }
                     }
                     Action::TogglePin => s.toggle_pin(&item, cx),

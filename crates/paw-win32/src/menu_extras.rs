@@ -15,6 +15,7 @@ use std::sync::Mutex;
 
 use paw_core::{AppInfo, MenuExtras, MenuItem, MenuItemKind};
 use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, WPARAM};
+use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, IPersistStream, IStream, STREAM_SEEK_CUR, STREAM_SEEK_SET,
@@ -57,15 +58,16 @@ static TASKS: Mutex<Vec<Link>> = Mutex::new(Vec::new());
 
 /// A shortcut from a jump list.
 #[derive(Clone, Debug)]
-struct Link {
-    title: String,
+pub struct Link {
+    pub title: String,
+    /// A program, or a Store app's id.
     path: PathBuf,
     arguments: String,
     directory: String,
 }
 
 pub fn extras(window: HWND, exe: Option<&Path>) -> MenuExtras {
-    let (tasks, recent) = exe.map(jump_list).unwrap_or_default();
+    let (tasks, recent) = (exe.map(|exe| jump_list(window, exe))).unwrap_or_default();
     MenuExtras {
         window_commands: system_commands(window),
         tasks,
@@ -133,44 +135,12 @@ fn retag(items: &mut [MenuItem], tag: u64) {
 
 // --- The jump list ---------------------------------------------------------
 
-/// Tasks and categories of the jump list whose links start `exe`.
-fn jump_list(exe: &Path) -> (Vec<MenuItem>, Vec<MenuItem>) {
-    let Some(folder) = std::env::var_os("APPDATA")
-        .map(|a| PathBuf::from(a).join("Microsoft\\Windows\\Recent\\CustomDestinations"))
-    else {
-        return Default::default();
-    };
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
-    let mut categories: Vec<(Option<String>, Vec<Link>)> = Vec::new();
-    // Several lists may start the same program (Chrome has one per
-    // profile): the one written last is the one in use.
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
-    files.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    for (_, file) in files {
-        let Ok(data) = std::fs::read(&file) else {
-            continue;
-        };
-        let parsed = parse_custom_destinations(&data);
-        if parsed
-            .iter()
-            .flat_map(|(_, links)| links)
-            .any(|link| same_file(&link.path, exe))
-        {
-            categories = parsed;
-            break;
-        }
-    }
+/// Tasks and categories of an app's jump list.
+fn jump_list(window: HWND, exe: &Path) -> (Vec<MenuItem>, Vec<MenuItem>) {
     let mut all = Vec::new();
     let mut tasks = Vec::new();
     let mut recent = Vec::new();
-    for (name, links) in categories {
+    for (name, links) in categories(Some(window), Some(exe)) {
         let items: Vec<MenuItem> = links
             .into_iter()
             .map(|link| {
@@ -190,6 +160,89 @@ fn jump_list(exe: &Path) -> (Vec<MenuItem>, Vec<MenuItem>) {
         *slot = all;
     }
     (tasks, recent)
+}
+
+/// What an app offers to do from its icon: the tasks of its jump list, no
+/// recent items. `target`: a program or an Apps folder entry. Reads files
+/// and asks the shell: not for the UI thread.
+pub fn tasks(window: Option<u64>, target: Option<&Path>) -> Vec<Link> {
+    /// As many as the taskbar shows.
+    const MOST: usize = 10;
+    let window = window.map(|w| HWND(w as *mut _));
+    (categories(window, target).into_iter())
+        .filter(|(name, _)| name.is_none())
+        .flat_map(|(_, links)| links)
+        .take(MOST)
+        .collect()
+}
+
+type Categories = Vec<(Option<String>, Vec<Link>)>;
+
+fn categories(window: Option<HWND>, target: Option<&Path>) -> Categories {
+    let Some(folder) = std::env::var_os("APPDATA")
+        .map(|a| PathBuf::from(a).join("Microsoft\\Windows\\Recent\\CustomDestinations"))
+    else {
+        return Vec::new();
+    };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let read = |id: &String| {
+        let file = folder.join(format!("{:x}.customDestinations-ms", id_hash(id)));
+        Some(parse_custom_destinations(&std::fs::read(file).ok()?))
+    };
+    // The app has an id: what is under others is not its.
+    let mut ids: Vec<String> = window.map(ids_of_window).unwrap_or_default();
+    ids.extend((target.and_then(crate::apps::folder_id)).map(str::to_string));
+    if !ids.is_empty() {
+        return ids.iter().find_map(read).unwrap_or_default();
+    }
+    let Some(exe) = target else {
+        return Vec::new();
+    };
+    if let Some(found) = crate::apps::ids_of_program(exe).iter().find_map(read) {
+        return found;
+    }
+    // By what its links start, unless there are several: Chrome has one for
+    // each profile, and which is meant is not known.
+    let mut found = (std::fs::read_dir(folder).into_iter().flatten().flatten())
+        .filter_map(|entry| {
+            Some(parse_custom_destinations(
+                &std::fs::read(entry.path()).ok()?,
+            ))
+        })
+        .filter(|list| {
+            let mut links = list.iter().flat_map(|(_, links)| links);
+            links.any(|link| same_file(&link.path, exe))
+        });
+    match (found.next(), found.next()) {
+        (Some(only), None) => only,
+        _ => Vec::new(),
+    }
+}
+
+/// The AppUserModelIDs of a window: its own, and its package's.
+fn ids_of_window(window: HWND) -> Vec<String> {
+    let own = crate::system::window_property(window, &PKEY_AppUserModel_ID);
+    let host = crate::process::window_pid(window);
+    let pid = crate::process::image_path(host).map_or(host, |path| {
+        crate::process::effective_pid(window, host, &path)
+    });
+    own.into_iter()
+        .chain(crate::process::app_user_model_id(pid))
+        .collect()
+}
+
+/// What Windows names an app's jump list after: a CRC-64 of its id in
+/// capitals.
+fn id_hash(id: &str) -> u64 {
+    const POLYNOMIAL: u64 = 0x92C6_4265_D321_39A4;
+    let bytes = id.to_uppercase();
+    (bytes.encode_utf16().flat_map(u16::to_le_bytes)).fold(u64::MAX, |crc, byte| {
+        (0..8).fold(crc ^ u64::from(byte), |crc, _| {
+            (crc >> 1) ^ if crc & 1 == 1 { POLYNOMIAL } else { 0 }
+        })
+    })
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -337,6 +390,12 @@ const PKEY_TITLE: PROPERTYKEY = PROPERTYKEY {
     pid: 2,
 };
 
+/// `System.Link.Arguments`
+const PKEY_LINK_ARGUMENTS: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x436f2667_14e2_4feb_b30a_146c53b5b674),
+    pid: 100,
+};
+
 unsafe fn read_link(link: &IShellLinkW) -> Option<Link> {
     unsafe {
         let mut path = [0u16; 1024];
@@ -346,32 +405,35 @@ unsafe fn read_link(link: &IShellLinkW) -> Option<Link> {
         let _ = link.GetArguments(&mut arguments);
         let mut directory = [0u16; 1024];
         let _ = link.GetWorkingDirectory(&mut directory);
-        let title = link
-            .cast::<IPropertyStore>()
-            .ok()
-            .and_then(|store| store.GetValue(&PKEY_TITLE).ok())
-            .and_then(|value| {
-                let text =
-                    windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc(
-                        &value,
-                    )
+        let mut arguments = crate::from_wide(&arguments);
+        let store = link.cast::<IPropertyStore>().ok();
+        let property = |key: &PROPERTYKEY| {
+            let value = store.as_ref()?.GetValue(key).ok()?;
+            let text =
+                windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc(&value)
                     .ok()?;
-                let string = text.to_string().ok();
-                CoTaskMemFree(Some(text.0 as *const _));
-                string
-            })
-            .filter(|t| !t.is_empty())
-            .map(|t| indirect(&t))
-            .or_else(|| {
-                let mut description = [0u16; 512];
-                link.GetDescription(&mut description).ok()?;
-                Some(crate::from_wide(&description)).filter(|d| !d.is_empty())
-            })?;
+            let string = text.to_string().ok();
+            CoTaskMemFree(Some(text.0 as *const _));
+            string.filter(|t| !t.is_empty())
+        };
+        // A Store app's: the path is made of its id, and leads nowhere.
+        let path = match property(&PKEY_AppUserModel_ID) {
+            Some(id) if path.file_name().is_some_and(|name| name == id.as_str()) => {
+                arguments = property(&PKEY_LINK_ARGUMENTS).unwrap_or(arguments);
+                id.into()
+            }
+            _ => path,
+        };
+        let title = property(&PKEY_TITLE).map(|t| indirect(&t)).or_else(|| {
+            let mut description = [0u16; 512];
+            link.GetDescription(&mut description).ok()?;
+            Some(crate::from_wide(&description)).filter(|d| !d.is_empty())
+        })?;
         // Separators are links without a target.
         (!path.as_os_str().is_empty()).then_some(Link {
             title,
             path,
-            arguments: crate::from_wide(&arguments),
+            arguments,
             directory: crate::from_wide(&directory),
         })
     }
@@ -389,7 +451,15 @@ fn indirect(text: &str) -> String {
     }
 }
 
-fn run(link: &Link) {
+/// Does what a task says. Not for the UI thread.
+pub fn run(link: &Link) {
+    let id = link.path.to_string_lossy();
+    if id.contains('!') && !link.path.is_absolute() {
+        if let Err(err) = crate::system::activate(&id, &link.arguments) {
+            log::warn!("jump list task {:?}: {err}", link.title);
+        }
+        return;
+    }
     use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, ShellExecuteExW};
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -474,4 +544,14 @@ pub fn app_info(exe: &Path) -> AppInfo {
         info.copyright = value("LegalCopyright");
     }
     info
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn names_jump_lists_as_windows_does() {
+        assert_eq!(super::id_hash("Chrome"), 0x5d69_6d52_1de2_38c3);
+        let store = "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App";
+        assert_eq!(super::id_hash(store), 0x16f2_f004_2ddb_e0e8);
+    }
 }

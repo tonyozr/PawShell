@@ -1486,6 +1486,48 @@ impl ShellState {
         platform::launch(&pin.command, &pin.args);
     }
 
+    /// Whether a pin can be started as administrator: Store apps cannot.
+    pub fn can_elevate(&self, index: usize) -> bool {
+        let pin = self.config.dock.pinned.get(index);
+        platform::ELEVATES
+            && pin.is_some_and(|pin| {
+                let command = pin.command.to_lowercase();
+                pin.widget.is_none()
+                    && !command.contains(r"\windowsapps\")
+                    && match platform::is_shell_target(&pin.command) {
+                        true => platform::program_of_app(std::path::Path::new(&pin.command)),
+                        false => platform::executable_path(&pin.command),
+                    }
+                    .is_some()
+            })
+    }
+
+    pub fn launch_pin_elevated(&self, index: usize) {
+        if let Some(mut pin) = self.config.dock.pinned.get(index).cloned() {
+            platform::follow_updates(std::slice::from_mut(&mut pin));
+            platform::launch_elevated(std::path::Path::new(&pin.command), &pin.args);
+        }
+    }
+
+    /// What a dock item offers to do is asked of: a window of it, and what
+    /// starts it.
+    pub fn tasks_source(&self, item: &DockItem) -> (Option<u64>, Option<PathBuf>) {
+        let window = (item.windows.iter()).find(|id| id.backend == BackendKind::Win32);
+        let entry = (item.pin.and_then(|i| self.config.dock.pinned.get(i)))
+            .filter(|pin| platform::is_shell_target(&pin.command))
+            .map(|pin| PathBuf::from(&pin.command));
+        let target = entry.or_else(|| self.program_of(item).map(|(exe, _)| exe));
+        (window.map(|id| id.raw), target)
+    }
+
+    /// Whether a running app may be kept in the dock.
+    pub fn may_pin(&self, item: &DockItem) -> bool {
+        !item
+            .windows
+            .iter()
+            .any(|id| platform::prevents_pinning(*id))
+    }
+
     /// The program a dock item starts, and its arguments: its pin's, else
     /// its first window's.
     pub fn program_of(&self, item: &DockItem) -> Option<(PathBuf, Vec<String>)> {
@@ -1661,6 +1703,9 @@ impl ShellState {
         index: usize,
         cx: &mut Context<Self>,
     ) -> Option<AppId> {
+        if !self.may_pin(item) {
+            return None;
+        }
         let pin = self.pin_for_item(item)?;
         Some(self.insert_pin(pin, index, cx))
     }
