@@ -93,6 +93,7 @@ pub(super) fn receive_at(
             if let Err(err) = result {
                 crate::notify::show(
                     paw_core::Notification {
+                        buttons: Vec::new(),
                         app: "Desktop Files".into(),
                         title: "Could not move all items".into(),
                         body: err.to_string(),

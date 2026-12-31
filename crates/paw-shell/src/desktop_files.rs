@@ -576,6 +576,7 @@ fn open_item(path: &std::path::Path, cx: &mut App) {
             cx.update(|cx| {
                 crate::notify::show(
                     paw_core::Notification {
+                        buttons: Vec::new(),
                         app: "Desktop Files".into(),
                         title: format!("Could not open {name}"),
                         body: err.to_string(),

@@ -1930,6 +1930,7 @@ impl Render for DesktopView {
                 // Said so: the icon only disappears once the app has quit.
                 crate::notify::show(
                     paw_core::Notification {
+                        buttons: Vec::new(),
                         app: "PawShell".into(),
                         title: format!("{app} won't open at login"),
                         body: "Moved to the Trash: it quits now. To let it start again, \

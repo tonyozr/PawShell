@@ -4686,6 +4686,7 @@ dependencies = [
  "paw-core",
  "paw-pointer",
  "paw-wallpaper",
+ "roxmltree",
  "windows 0.62.2",
  "windows-core 0.62.2",
  "windows-numerics 0.3.1",

@@ -13,7 +13,7 @@ use gpui::{
     WindowHandle, WindowOptions, div, img, point, prelude::FluentBuilder, px, size,
 };
 
-use crate::notify::{Entry, History};
+use crate::notify::{BUTTONS, Entry, History, button_row};
 use crate::platform::{self, ShellRole};
 use crate::theme::ui_font;
 
@@ -21,6 +21,8 @@ const WIDTH: f32 = 360.;
 const PAD: f32 = 10.;
 const HEADER: f32 = 40.;
 const CARD: f32 = 74.;
+/// More room for the text above a row of buttons.
+const ABOVE_BUTTONS: f32 = 8.;
 const CARD_GAP: f32 = 8.;
 const EMPTY: f32 = 90.;
 
@@ -31,12 +33,24 @@ thread_local! {
     static CLOSED_AT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-/// The panel's height for this many notifications, at most `max`.
-fn height_for(count: usize, max: f32) -> f32 {
-    let body = if count == 0 {
+/// The height of a card's text, and of all of it.
+fn card_heights(entry: &Entry) -> (f32, f32) {
+    match entry.buttons.is_empty() {
+        true => (CARD, CARD),
+        false => (CARD + ABOVE_BUTTONS, CARD + ABOVE_BUTTONS + BUTTONS),
+    }
+}
+
+/// The panel's height for these notifications, at most `max`.
+fn height_for(entries: &[Entry], max: f32) -> f32 {
+    let body = if entries.is_empty() {
         EMPTY
     } else {
-        count as f32 * (CARD + CARD_GAP) - CARD_GAP
+        entries
+            .iter()
+            .map(|e| card_heights(e).1 + CARD_GAP)
+            .sum::<f32>()
+            - CARD_GAP
     };
     (HEADER + body + PAD).min(max)
 }
@@ -74,7 +88,7 @@ pub fn toggle(anchor: Bounds<Pixels>, cx: &mut App) {
     let screen = display.bounds();
     let top = anchor.origin.y + anchor.size.height + px(3.);
     let max = f32::from(screen.origin.y + screen.size.height - top) - 90.;
-    let height = height_for(history.read(cx).entries.len(), max);
+    let height = height_for(&history.read(cx).entries, max);
     let right = screen.origin.x + screen.size.width - px(8.);
     let x = (anchor.origin.x + anchor.size.width - px(WIDTH)).min(right - px(WIDTH));
     let handle = cx.open_window(
@@ -131,8 +145,7 @@ impl NotificationCenter {
         .detach();
         // New ones arrive while open: they show, and count as seen.
         cx.observe_in(&history, window, |this, history, window, cx| {
-            let count = history.read(cx).entries.len();
-            let height = height_for(count, this.max_height);
+            let height = height_for(&history.read(cx).entries, this.max_height);
             window.resize(size(px(WIDTH), px(height)));
             history.update(cx, |h, cx| h.seen(cx));
             cx.notify();
@@ -254,80 +267,100 @@ impl Render for NotificationCenter {
             };
             let app = (!entry.title.is_empty()).then(|| entry.app.clone());
             let open_entry = entry.clone();
+            let (text_height, height) = card_heights(&entry);
             list = list.child(
                 div()
                     .id(("note", id as usize))
                     .relative()
-                    .h(px(CARD))
+                    .h(px(height))
                     .flex_none()
                     .rounded(px(12.))
                     .bg(card_bg)
                     .hover(|s| s.bg(c.separator.opacity(0.7)))
-                    .px(px(12.))
-                    .flex()
-                    .items_center()
-                    .gap(px(11.))
-                    .child(match &entry.icon {
-                        Some(icon) => img(icon.clone())
-                            .size(px(32.))
-                            .flex_none()
-                            .into_any_element(),
-                        None => img(paw_ui::paw(0, 32., window))
-                            .size(px(32.))
-                            .flex_none()
-                            .into_any_element(),
-                    })
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .h(px(text_height))
+                            .px(px(12.))
                             .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_baseline()
-                                    .gap(px(6.))
-                                    .text_size(px(13.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(title),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(px(11.))
-                                            .text_color(c.dim)
-                                            // Room for the × while hovered.
-                                            .mr(px(if hovered { 18. } else { 0. }))
-                                            .child(when_text(entry.when)),
-                                    ),
-                            )
-                            .when_some(app, |d, app| {
-                                d.child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(c.dim)
-                                        .truncate()
-                                        .child(app),
-                                )
+                            .items_center()
+                            .gap(px(11.))
+                            .child(match &entry.icon {
+                                Some(icon) => img(icon.clone())
+                                    .size(px(32.))
+                                    .flex_none()
+                                    .into_any_element(),
+                                None => img(paw_ui::paw(0, 32., window))
+                                    .size(px(32.))
+                                    .flex_none()
+                                    .into_any_element(),
                             })
                             .child(
                                 div()
-                                    .text_size(px(12.))
-                                    .line_height(px(16.))
-                                    .max_h(px(32.))
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .line_clamp(2)
-                                    .child(entry.body.clone()),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_baseline()
+                                            .gap(px(6.))
+                                            .text_size(px(13.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_size(px(11.))
+                                                    .text_color(c.dim)
+                                                    // Room for the × while hovered.
+                                                    .mr(px(if hovered { 18. } else { 0. }))
+                                                    .child(when_text(entry.when)),
+                                            ),
+                                    )
+                                    .when_some(app, |d, app| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(c.dim)
+                                                .truncate()
+                                                .child(app),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .line_height(px(16.))
+                                            .max_h(px(32.))
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .line_clamp(2)
+                                            .child(entry.body.clone()),
+                                    ),
                             ),
                     )
+                    .when(!entry.buttons.is_empty(), |d| {
+                        let center = cx.entity();
+                        d.child(button_row(
+                            &entry,
+                            c.separator,
+                            px(12.),
+                            move |link, window, cx| {
+                                platform::open_link(link);
+                                center.update(cx, |this, cx| {
+                                    this.history.update(cx, |h, cx| h.remove(id, cx));
+                                });
+                                window.remove_window();
+                            },
+                        ))
+                    })
                     .when(hovered, |d| {
                         d.child(
                             div()

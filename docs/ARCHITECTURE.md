@@ -622,6 +622,10 @@ dragged out of the panel.
   them, in shell mode only, from tray balloons (`NIF_INFO`; a click sends
   `NIN_BALLOONUSERCLICK`) and from the user's toasts, polled with
   `UserNotificationListener` (a click starts the app by its AppUserModelID).
+  The listener does not tell of buttons. Those that open a link are read from
+  `wpndatabase.db`, where Windows keeps the toasts (SQLite, undocumented, the
+  same ids; opened read-only with Windows' own `winsqlite3.dll`); if that
+  fails, the toast is shown without them. Links to files are left out.
   Unix: the freedesktop notification service, next.
 
 ## X11 specifics
@@ -1126,10 +1130,9 @@ Near term
 - [ ] Wayland session with our own compositor: runs; input methods and
       display settings are missing.
 - [x] Notification history (Notification Center behind the clock).
-- [ ] Notification actions and replies; history kept across restarts. On
-      Windows the listener does not tell of buttons: they are only in the
-      system's database (`wpndatabase.db`, undocumented). One opens a link, or
-      is answered through the app's `INotificationActivationCallback`.
+- [ ] Notification buttons that the app answers itself
+      (`INotificationActivationCallback`), and replies; those that open a link
+      are there, on Windows. History kept across restarts.
 - [x] Dock: names on hover, launch feedback, drag to reorder/pin, folders
       and Trash, file drops, hiding for full-screen apps, Force Quit.
 - [ ] Dock on Unix: the "—" rows of the platform table above (hang

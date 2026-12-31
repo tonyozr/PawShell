@@ -2466,6 +2466,11 @@ pub fn open_notification(target: &paw_core::NotificationTarget) {
     }
 }
 
+/// Opens a link with the app for its kind.
+pub fn open_link(link: &str) {
+    launch(link, &[]);
+}
+
 /// Radios, network and media for Control Center; blocks (background task).
 pub fn controls_state() -> paw_core::ControlsState {
     #[cfg(windows)]

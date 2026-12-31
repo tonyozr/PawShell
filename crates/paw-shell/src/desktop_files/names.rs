@@ -125,6 +125,7 @@ pub(super) fn set_hidden(path: &Path, hidden: bool, state: Entity<ShellState>, c
     if let Err(err) = set_hidden_flag(path, hidden) {
         crate::notify::show(
             paw_core::Notification {
+                buttons: Vec::new(),
                 app: "Desktop Files".into(),
                 title: if hidden {
                     "Could not hide item"

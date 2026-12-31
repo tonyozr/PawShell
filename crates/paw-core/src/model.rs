@@ -181,6 +181,15 @@ pub struct Notification {
     pub icon: Option<crate::IconData>,
     /// What a click on the banner does.
     pub target: NotificationTarget,
+    pub buttons: Vec<NotificationButton>,
+}
+
+/// A button of a notification that opens a link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotificationButton {
+    pub label: String,
+    /// With its scheme (`https:`, or one of the app's own).
+    pub link: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

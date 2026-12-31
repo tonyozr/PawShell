@@ -3,7 +3,11 @@
 //! (`UserNotificationListener`, allowed for desktop apps) and hand them to
 //! the shell, which shows its own banners, as on every platform.
 //!
+//! It does not tell of a toast's buttons: see [`buttons`].
+//!
 //! The listener's change event needs a packaged app, so the list is polled.
+
+mod buttons;
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -125,6 +129,7 @@ fn convert(item: &UserNotification) -> Option<Notification> {
         None => return None,
     };
     Some(Notification {
+        buttons: item.Id().map(buttons::of_toast).unwrap_or_default(),
         icon: app_id
             .as_deref()
             .and_then(|id| crate::icon::app_id_icon(id, ICON_SIZE)),

@@ -372,6 +372,7 @@ fn main() {
                         cx.update(|cx| {
                             notify::show(
                                 paw_core::Notification {
+                                    buttons: Vec::new(),
                                     app: "PawShell".into(),
                                     title: title.into(),
                                     body: body.into(),

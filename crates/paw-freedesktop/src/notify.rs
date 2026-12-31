@@ -64,6 +64,7 @@ impl Service {
             None => NotificationTarget::None,
         };
         let _ = self.events.try_send(ShellEvent::Notification(Notification {
+            buttons: Vec::new(),
             app,
             title: summary,
             body: strip_markup(&body),

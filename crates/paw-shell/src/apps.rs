@@ -1041,6 +1041,7 @@ fn uninstall(removal: Removal, cx: &mut App) {
                 log::warn!("uninstalling {name}: {err:#}");
                 crate::notify::show(
                     paw_core::Notification {
+                        buttons: Vec::new(),
                         app: "Apps".into(),
                         title: format!("“{name}” was not uninstalled"),
                         body: format!("{err}"),

@@ -394,6 +394,7 @@ impl Host {
                 let _ = self
                     .events
                     .send_blocking(ShellEvent::Notification(Notification {
+                        buttons: Vec::new(),
                         app: entry.app.clone(),
                         title: crate::from_wide(&data.info_title),
                         body,
