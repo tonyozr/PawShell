@@ -21,16 +21,19 @@ pub enum HostAction {
     Notifications,
     /// Lock the screen.
     Lock,
+    /// The platform's settings of the touchpad.
+    Touchpad,
 }
 
 impl HostAction {
-    pub const ALL: [HostAction; 3] = [Self::Apps, Self::Notifications, Self::Lock];
+    pub const ALL: [HostAction; 4] = [Self::Apps, Self::Notifications, Self::Lock, Self::Touchpad];
 
     pub fn atom(self) -> &'static str {
         match self {
             Self::Apps => "_PAW_ACTION_APPS",
             Self::Notifications => "_PAW_ACTION_NOTIFICATIONS",
             Self::Lock => "_PAW_ACTION_LOCK",
+            Self::Touchpad => "_PAW_ACTION_TOUCHPAD",
         }
     }
 }
@@ -144,6 +147,7 @@ pub(super) fn root_property(shared: &Shared, name: &str) -> Option<Property> {
             let mut state = shared.state();
             Some(list(windows.into_iter().map(|id| state.x_id(id))))
         }
+        super::gestures::ASSIGNED => super::gestures::assigned(shared),
         _ => None,
     }
 }
@@ -175,7 +179,7 @@ pub(crate) fn changed(shared: &Shared) {
     shared.send(out);
 }
 
-fn notify(shared: &Shared, state: &mut State, name: &str, out: &mut Outbox) {
+pub(super) fn notify(shared: &Shared, state: &mut State, name: &str, out: &mut Outbox) {
     let atom = state.atoms.intern(name);
     property_notify(state, ROOT, atom, 0, shared.time(), out);
 }

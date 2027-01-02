@@ -5,6 +5,7 @@
 //!
 //! All places are in the compositor's logical coordinates, across outputs.
 
+use paw_core::gestures::Swipe;
 use serde::{Deserialize, Serialize};
 
 /// The environment variable with the socket's path.
@@ -131,6 +132,9 @@ pub struct State {
     /// The keyboard layouts ("us", "ru") and the one in use.
     pub layouts: Vec<String>,
     pub layout: u32,
+    /// There is one, and its swipes are told ([`Event::Swipe`]).
+    #[serde(default)]
+    pub touchpad: bool,
 }
 
 impl State {
@@ -308,6 +312,7 @@ pub enum Inject {
         code: u32,
         down: bool,
     },
+    Swipe(Swipe),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -335,6 +340,8 @@ pub enum Event {
     Activity(paw_core::activity::Report),
     /// A button went down over what is not of the client with this pid.
     Pressed { over: Option<i32> },
+    /// Several fingers on the touchpad, wherever the pointer is.
+    Swipe(Swipe),
 }
 
 #[cfg(test)]

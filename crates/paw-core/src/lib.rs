@@ -13,11 +13,13 @@ pub mod catalog;
 pub mod config;
 #[cfg(any(target_os = "linux", test))]
 pub mod dot_hidden;
+pub mod gestures;
 pub mod icon;
 pub mod launch;
 pub mod media_keys;
 pub mod menu;
 pub mod model;
+pub mod power;
 pub mod shortcuts;
 pub mod tiles;
 pub mod tray;

@@ -20,19 +20,22 @@
 //! - [`usage`]: apps used most, finding files.
 //! - [`watch`]: who uses the portals, accessibility or virtual devices to
 //!   look at the screen or to type, for the activity monitor.
-//! - [`session`]: lock, sign out, restart, shut down (logind).
+//! - [`session`]: lock, sleep, sign out, restart, shut down (logind).
+//! - [`power`]: the battery (UPower). [`brightness`]: the backlight.
 
 #![cfg(unix)]
 
 pub mod appmenu;
 pub mod apps;
 pub mod audio;
+pub mod brightness;
 pub mod controls;
 pub mod dnd;
 pub mod home;
 pub mod icons;
 pub mod notify;
 pub mod openbox;
+pub mod power;
 pub mod session;
 pub mod tray;
 pub mod usage;

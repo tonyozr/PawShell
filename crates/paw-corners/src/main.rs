@@ -1,5 +1,6 @@
 //! Hot corners: the pointer in a corner of the screen shows all windows,
-//! the desktop, another virtual desktop. A plain X client: PawShell starts
+//! the desktop, another virtual desktop; a swipe of several fingers on the
+//! touchpad does such things too. A plain X client: PawShell starts
 //! it for its tile in Control Center (an XEmbed tray icon; a click turns
 //! the corners on and off, a right click has the settings), and what the
 //! corners do is asked of whoever has the display, the way pagers ask
@@ -12,6 +13,7 @@ mod corners;
 mod menu;
 mod overview;
 mod settings;
+mod swipes;
 mod x;
 
 use std::time::{Duration, Instant};
@@ -25,7 +27,9 @@ use album::Album;
 use corners::{Action, Area, Corner, Settings, Watch};
 use menu::{Item, Menu};
 use overview::{Choice, Overview};
+use paw_core::gestures::Direction;
 use settings::{Hit, Panel};
+use swipes::Swipes;
 use x::{Theme, X};
 
 /// How often the pointer is looked at: resting in a corner for two looks
@@ -42,6 +46,7 @@ const CHECK: Duration = Duration::from_secs(1);
 enum About {
     Tile,
     Corner(Corner, Vec<Action>),
+    Swipe(u32, Direction, Vec<Action>),
 }
 
 struct App {
@@ -49,6 +54,7 @@ struct App {
     settings: Settings,
     theme: Theme,
     watch: Watch,
+    swipes: Swipes,
     monitors: Vec<Area>,
     escape: Keycode,
     tray: Atom,
@@ -133,6 +139,7 @@ fn run() -> Result<()> {
         settings: Settings::load(),
         theme: x.theme(),
         watch: Watch::default(),
+        swipes: Swipes::default(),
         monitors: x.monitors()?,
         escape: x.escape().unwrap_or(9),
         tray: x.screen_atom("_NET_SYSTEM_TRAY_S")?,
@@ -146,6 +153,7 @@ fn run() -> Result<()> {
         x,
     };
     app.dock()?;
+    app.check_swipes()?;
     if let Some(action) = asked {
         app.act_here(action)?;
     }
@@ -300,10 +308,23 @@ impl App {
             if let Some(panel) = &mut self.panel
                 && panel.restyle(&self.x, theme)?
             {
-                panel.paint(&self.x, &self.settings)?;
+                panel.paint(&self.x, &self.settings, &self.swipes)?;
             }
         }
+        self.check_swipes()?;
         self.dock()
+    }
+
+    fn check_swipes(&mut self) -> Result<()> {
+        if self.swipes.check(&self.x)
+            && let Some(panel) = &self.panel
+        {
+            panel.paint(&self.x, &self.settings, &self.swipes)?;
+        }
+        if !self.once {
+            (self.swipes).listen(&self.x, &self.settings.touchpad)?;
+        }
+        Ok(())
     }
 
     /// The settings changed: kept, and shown.
@@ -316,7 +337,10 @@ impl App {
             self.paint_icon()?;
         }
         if let Some(panel) = &self.panel {
-            panel.paint(&self.x, &self.settings)?;
+            panel.paint(&self.x, &self.settings, &self.swipes)?;
+        }
+        if !self.once {
+            (self.swipes).listen(&self.x, &self.settings.touchpad)?;
         }
         Ok(())
     }
@@ -332,7 +356,7 @@ impl App {
         match &self.panel {
             Some(panel) => self.x.activate(panel.id),
             None => {
-                self.panel = Some(Panel::open(&self.x)?);
+                self.panel = Some(Panel::open(&self.x, self.swipes.there)?);
                 Ok(())
             }
         }
@@ -366,10 +390,34 @@ impl App {
         let Some(panel) = &self.panel else {
             return Ok(());
         };
+        let at = panel.menu_at(&self.x, panel.corner(corner))?;
         let now = self.settings.get(corner);
+        self.action_menu(at, now, |_| true, |all| About::Corner(corner, all))
+    }
+
+    /// The platform scrolls desktops by swipes, if that is to be: here they
+    /// are not for it.
+    fn swipe_menu(&mut self, fingers: u32, direction: Direction) -> Result<()> {
+        self.close_menu()?;
+        let Some(panel) = &self.panel else {
+            return Ok(());
+        };
+        let at = panel.menu_at(&self.x, panel.swipe(fingers, direction))?;
+        let now = self.settings.touchpad.get(fingers, direction);
+        let may = |a| !matches!(a, Action::PreviousDesktop | Action::NextDesktop);
+        self.action_menu(at, now, may, |all| About::Swipe(fingers, direction, all))
+    }
+
+    fn action_menu(
+        &mut self,
+        at: (i32, i32),
+        now: Action,
+        may: impl Fn(Action) -> bool,
+        about: impl FnOnce(Vec<Action>) -> About,
+    ) -> Result<()> {
         // Only what the desktop can do, and what is chosen already.
         let actions: Vec<Action> = (Action::ALL.into_iter())
-            .filter(|&a| a == now || self.x.supports(a))
+            .filter(|&a| a == now || may(a) && self.x.supports(a))
             .collect();
         let items = (actions.iter())
             .map(|&action| Item {
@@ -378,9 +426,8 @@ impl App {
                 apart: action == Action::None,
             })
             .collect();
-        let at = panel.menu_at(&self.x, corner)?;
         let menu = Menu::open(&self.x, at, Panel::menu_width(), items)?;
-        self.menu = Some((menu, About::Corner(corner, actions)));
+        self.menu = Some((menu, about(actions)));
         Ok(())
     }
 
@@ -395,6 +442,10 @@ impl App {
             (About::Tile, Some(1)) => self.toggle(),
             (About::Corner(corner, actions), Some(i)) => {
                 self.settings.set(corner, actions[i]);
+                self.changed()
+            }
+            (About::Swipe(fingers, direction, actions), Some(i)) => {
+                (self.settings.touchpad).set(fingers, direction, actions[i]);
                 self.changed()
             }
             _ => Ok(()),
@@ -412,7 +463,7 @@ impl App {
                 } else if let Some(panel) = &self.panel
                     && panel.id == e.window
                 {
-                    panel.paint(x, &self.settings)?;
+                    panel.paint(x, &self.settings, &self.swipes)?;
                 } else if let Some(view) = (self.overviews.iter_mut()).find(|v| v.id == e.window) {
                     view.paint(x)?;
                 } else if e.window == self.icon {
@@ -456,13 +507,32 @@ impl App {
                 } else if let Some(panel) = &self.panel
                     && panel.id == e.event
                 {
-                    match panel.hit(x, px, py) {
+                    match panel.hit(x, &self.settings, &self.swipes, (px, py)) {
                         Some(Hit::Corner(corner)) => self.corner_menu(corner)?,
                         Some(Hit::Switch) => self.toggle()?,
+                        Some(Hit::Own(own)) => {
+                            self.settings.touchpad.own = own;
+                            self.close_menu()?;
+                            self.changed()?;
+                        }
+                        Some(Hit::Swipe(fingers, direction)) => {
+                            self.swipe_menu(fingers, direction)?;
+                        }
+                        Some(Hit::Platform) => {
+                            let page = [x.a._PAW_ACTION_TOUCHPAD, 0, 0, 0, 0];
+                            x.ask(x.root, x.a._PAW_ACTION, page)?;
+                        }
                         None => {}
                     }
                 }
             }
+            Event::XinputGestureSwipeBegin(_) => self.swipes.begin(),
+            Event::XinputGestureSwipeUpdate(e) => {
+                if let Some(action) = self.swipes.update(&self.settings.touchpad, &e) {
+                    self.swiped(action)?;
+                }
+            }
+            Event::XinputGestureSwipeEnd(_) => self.swipes.end(),
             Event::KeyPress(e) if e.detail == self.escape => {
                 let mut dragged = false;
                 for view in &mut self.overviews {
@@ -564,6 +634,21 @@ impl App {
             self.act(self.settings.get(corner), self.monitors[monitor])?;
         }
         Ok(())
+    }
+
+    /// A swipe shows something, and the opposite one takes it away; neither
+    /// does both, as a corner does.
+    fn swiped(&mut self, action: Action) -> Result<()> {
+        let x = &self.x;
+        let viewing = !self.overviews.is_empty();
+        let bare = || x.first(x.root, x.a._NET_SHOWING_DESKTOP) == Some(1);
+        match action {
+            Action::Overview if viewing => Ok(()),
+            Action::Overview if bare() => x.ask(x.root, x.a._NET_SHOWING_DESKTOP, [0; 5]),
+            Action::Desktop if viewing => self.leave_overviews(),
+            Action::Desktop if bare() => Ok(()),
+            _ => self.act_here(action),
+        }
     }
 
     /// On the monitor with the pointer.

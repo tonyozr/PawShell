@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use paw_core::gestures::Swipe;
 use paw_wayland::Client;
 use paw_wayland::ipc::{self, Request, SurfaceOp};
 
@@ -307,6 +308,18 @@ impl Native for Wayland {
     }
     fn set_clipboard_text(&self, text: &str) {
         self.0.tell(&Request::SetClipboard(text.into()));
+    }
+
+    fn has_touchpad(&self) -> bool {
+        self.0.state().touchpad
+    }
+    fn watch_swipes(
+        &self,
+        swiped: Box<dyn Fn(Swipe) + Send + Sync>,
+        // The compositor gives swipes nothing to do.
+        _changed: Box<dyn Fn() + Send + Sync>,
+    ) {
+        self.0.watch_swipes(swiped);
     }
 
     fn look(&self) -> Look {

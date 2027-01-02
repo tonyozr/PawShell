@@ -11,6 +11,7 @@ mod activity;
 mod desktop;
 pub(crate) mod desktops;
 mod dockapp;
+mod gestures;
 mod glx;
 mod grabs;
 mod present;
@@ -307,7 +308,7 @@ struct ClientWindow {
     masks: HashMap<u32, u32>,
     /// XInput 2 event masks (bit n: event type n), per client and per
     /// device as selected (all, all master, one); first mask word only.
-    xi_masks: HashMap<u32, HashMap<u16, u32>>,
+    xi_masks: HashMap<u32, HashMap<u16, u64>>,
     /// Stacking among siblings: higher is above.
     order: u64,
     ops: Vec<Op>,
@@ -572,7 +573,7 @@ struct State {
     keyboard_grab: Option<(u32, u32)>,
     /// That grab is XIGrabDevice's: event mask, owner events. None: a core
     /// one.
-    xi_key_grab: Option<(u32, bool)>,
+    xi_key_grab: Option<(u64, bool)>,
     /// Passive grabs (GrabKey, GrabButton), and the key or buttons whose
     /// press made one active: the grab ends when they are let go.
     key_grabs: Vec<grabs::KeyGrab>,
@@ -588,7 +589,9 @@ struct State {
     /// GLX contexts (the clients render): their clients.
     glx_contexts: HashMap<u32, u32>,
     /// XInput 2 selections on the root: by client, by device.
-    root_xi: HashMap<u32, HashMap<u16, u32>>,
+    root_xi: HashMap<u32, HashMap<u16, u64>>,
+    /// Passive grabs of swipes on the touchpad, and the swipe going on.
+    swipes: gestures::Swipes,
     /// Where the pointer was last told to root listeners.
     root_pointer: Option<(i32, i32)>,
     active: Option<u32>,
@@ -607,7 +610,7 @@ struct State {
     xi_grab: Option<(u32, u32)>,
     /// XIGrabDevice of the pointer (menus): window, client, event mask,
     /// owner events. Ends with XIUngrabDevice or when the window goes.
-    xi_device_grab: Option<(u32, u32, u32, bool)>,
+    xi_device_grab: Option<(u32, u32, u64, bool)>,
     /// SYNC: counters (owner, value) and fences (owner, triggered).
     counters: HashMap<u32, (u32, i64)>,
     fences: HashMap<u32, (u32, bool)>,
@@ -1051,6 +1054,23 @@ impl Shared {
             }
             shared.send(out);
         }));
+    }
+
+    /// Swipes on the touchpad, and what the platform gives them.
+    pub(crate) fn watch_swipes(self: &Arc<Self>) {
+        let (swiped, changed) = (Arc::downgrade(self), Arc::downgrade(self));
+        self.native.watch_swipes(
+            Box::new(move |swipe| {
+                if let Some(shared) = swiped.upgrade() {
+                    gestures::swiped(&shared, swipe);
+                }
+            }),
+            Box::new(move || {
+                if let Some(shared) = changed.upgrade() {
+                    gestures::changed(&shared);
+                }
+            }),
+        );
     }
 
     /// Top-levels' places, where the platform tells them, not the windows.
@@ -2499,6 +2519,7 @@ fn disconnect(shared: &Shared, client: u32) {
         }
         state.glx_contexts.retain(|_, c| *c != client);
         state.root_xi.remove(&client);
+        state.swipes.forget(client);
         state.root_masks.remove(&client);
         state.gcs.retain(|_, gc| gc.owner != client);
         state.pixmaps.retain(|_, p| p.owner != client);
@@ -5359,7 +5380,11 @@ fn generated_atoms(shared: &Shared, target: &Target) -> Vec<u32> {
         .into_iter()
         .flatten()
         .collect(),
-        Target::Root => desktops::root_atoms(shared),
+        Target::Root => {
+            let mut names = desktops::root_atoms(shared);
+            names.extend(gestures::root_atom(shared));
+            names
+        }
         _ => Vec::new(),
     };
     let mut state = shared.state();

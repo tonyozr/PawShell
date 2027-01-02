@@ -189,6 +189,7 @@ pub fn start(native: Arc<dyn Native>) -> anyhow::Result<Server> {
         watched.watch_desktops(Box::new(move || server::desktops::changed(&shared)));
         watched.watch_places();
         watched.watch_clipboard();
+        watched.watch_swipes();
     }
     {
         // The pointer over everything, for clients following it (xeyes).

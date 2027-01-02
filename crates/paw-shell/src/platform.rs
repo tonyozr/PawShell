@@ -1415,6 +1415,7 @@ pub fn show_virtual_keyboard() {
 #[derive(Clone, Copy, Debug)]
 pub enum Power {
     Lock,
+    Sleep,
     SignOut,
     Restart,
     ShutDown,
@@ -1425,6 +1426,15 @@ pub fn power(action: Power) {
     {
         use paw_win32::session;
         let result = match action {
+            // Takes until the computer is awake again.
+            Power::Sleep => {
+                run_detached("paw-sleep", || {
+                    if let Err(err) = paw_win32::power::sleep() {
+                        log::error!("sleep failed: {err:#}");
+                    }
+                });
+                Ok(())
+            }
             Power::Lock => session::lock(),
             Power::SignOut => session::sign_out(),
             Power::Restart => session::restart(),
@@ -1444,6 +1454,7 @@ pub fn power(action: Power) {
             }
             Power::Lock if wayland().is_some() => session::lock_wayland(),
             Power::Lock => session::lock(),
+            Power::Sleep => session::sleep(),
             Power::SignOut => session::sign_out(),
             Power::Restart => session::restart(),
             Power::ShutDown => session::shut_down(),
@@ -1452,6 +1463,101 @@ pub fn power(action: Power) {
             log::error!("{action:?} failed: {err:#}");
         }
     });
+}
+
+static CAN_SLEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Finds out whether the computer can sleep, for [`can_sleep`].
+pub fn learn_sleep() {
+    run_detached("paw-can-sleep", || {
+        #[cfg(windows)]
+        let can = paw_win32::power::can_sleep();
+        #[cfg(not(windows))]
+        let can = paw_freedesktop::session::can_sleep();
+        let _ = CAN_SLEEP.set(can);
+    });
+}
+
+pub fn can_sleep() -> bool {
+    CAN_SLEEP.get().copied().unwrap_or(false)
+}
+
+/// Calls `changed` with the battery now and whenever it changes; `None`
+/// without one.
+pub fn watch_battery(changed: impl Fn(Option<paw_core::power::Battery>) + Send + 'static) {
+    #[cfg(windows)]
+    paw_win32::power::watch(changed);
+    #[cfg(not(windows))]
+    paw_freedesktop::power::watch(changed);
+}
+
+/// Is it on us to warn of an empty battery? Explorer and the desktops' power
+/// managers do it themselves. Not for the UI thread.
+pub fn warns_of_battery() -> bool {
+    #[cfg(windows)]
+    return !companion_mode();
+    #[cfg(not(windows))]
+    return !paw_freedesktop::power::manager_runs();
+}
+
+/// Opens the system's battery settings.
+pub fn battery_settings() {
+    #[cfg(windows)]
+    launch("ms-settings:powersleep", &[]);
+    #[cfg(not(windows))]
+    launch_first(
+        &[
+            ("gnome-control-center", &["power"]),
+            ("systemsettings", &["kcm_powerdevilprofilesconfig"]),
+            ("xfce4-power-manager-settings", &[]),
+            ("mate-power-preferences", &[]),
+        ],
+        "settings of the battery",
+    );
+}
+
+/// How bright a monitor is, 0.0 – 1.0; `None` if it does not say. Slow: not
+/// for the UI thread.
+pub fn brightness(monitor: u64) -> Option<f32> {
+    #[cfg(windows)]
+    return paw_win32::brightness::get(monitor);
+    #[cfg(not(windows))]
+    {
+        let _ = monitor;
+        paw_freedesktop::brightness::get()
+    }
+}
+
+/// Changes it off the UI thread; of a run of changes (a slider drag) the
+/// last one counts.
+pub fn set_brightness(monitor: u64, level: f32) {
+    use std::sync::mpsc::{Sender, channel};
+    use std::sync::{Mutex, OnceLock};
+    static WORKER: OnceLock<Mutex<Sender<(u64, f32)>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = channel::<(u64, f32)>();
+        run_detached("paw-brightness", move || {
+            while let Ok(mut change) = rx.recv() {
+                while let Ok(next) = rx.try_recv() {
+                    change = next;
+                }
+                let (monitor, level) = change;
+                #[cfg(windows)]
+                let result = paw_win32::brightness::set(monitor, level);
+                #[cfg(not(windows))]
+                let result = {
+                    let _ = monitor;
+                    paw_freedesktop::brightness::set(level)
+                };
+                if let Err(err) = result {
+                    log::warn!("changing the brightness: {err:#}");
+                }
+            }
+        });
+        Mutex::new(tx)
+    });
+    let worker = worker.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = worker.send((monitor, level));
 }
 
 /// The installed apps and what the system knows of them. Slow: not for the
@@ -1938,6 +2044,12 @@ pub fn open_sound_settings() {
     {
         launch("pavucontrol", &[]);
     }
+}
+
+/// Opens the system's settings of the touchpad.
+pub fn touchpad_settings() {
+    #[cfg(windows)]
+    launch("ms-settings:devices-touchpad", &[]);
 }
 
 /// Opens the system's desktop background settings.

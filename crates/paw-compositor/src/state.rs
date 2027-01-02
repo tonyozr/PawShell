@@ -906,6 +906,7 @@ impl Paw {
             glass: self.effects.glass.works(),
             layouts,
             layout,
+            touchpad: self.input.touchpads > 0,
         }
     }
 }

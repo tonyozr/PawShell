@@ -1,13 +1,15 @@
 //! XInput 2: pointer events as GPUI (and GTK 3, Qt 5+) take them, keys and
 //! the focus as GTK does. One master pointer and one master keyboard;
 //! events go to the first window up from the pointer's (the focus, for
-//! keys) where a client selected them, like core events.
+//! keys) where a client selected them, like core events. Swipes on the
+//! touchpad (2.4) are in `gestures`.
 
 use x11rb_protocol::protocol::xinput as wire;
 use x11rb_protocol::x11_utils::Serialize;
 
 use super::{
-    BAD_IMPLEMENTATION, ClientWindow, Ctx, In, ModState, Out, ROOT, State, XINPUT, reply, sized,
+    BAD_IMPLEMENTATION, ClientWindow, Ctx, In, ModState, Out, ROOT, State, XINPUT, gestures, reply,
+    sized,
 };
 
 pub(super) const MASTER_POINTER: u16 = 2;
@@ -32,10 +34,10 @@ pub(super) fn request(ctx: &mut Ctx, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
     let mut r = In { b: body, p: 0 };
     let seq = ctx.seq;
     match minor {
-        // GetExtensionVersion (XI 1): 2.2, present.
+        // GetExtensionVersion (XI 1): 2.4, present.
         1 => {
             let mut b = Out::default();
-            b.u16(2).u16(2).u8(1);
+            b.u16(2).u16(4).u8(1);
             Some(reply(seq, 1, b.0))
         }
         // XIQueryPointer: where the pointer is, for a window.
@@ -85,20 +87,24 @@ pub(super) fn request(ctx: &mut Ctx, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             let mut masks = Vec::new();
             for _ in 0..count {
                 let (device, len) = (r.u16(), r.u16());
-                let mut mask = 0u32;
-                for i in 0..len {
-                    let m = r.u32();
-                    if i == 0 {
-                        mask = m;
-                    }
-                }
-                masks.push((device, mask));
+                masks.push((device, event_mask(&mut r, len)));
             }
             log::debug!(
                 "XISelectEvents client {} window {window:#x}: {masks:x?}",
                 ctx.client
             );
             let mut state = ctx.shared.state();
+            let others = match state.windows.get(&window) {
+                Some(w) => &w.xi_masks,
+                None => &state.root_xi,
+            };
+            let wanted = masks.iter().map(|(_, mask)| *mask);
+            if let Err(code) =
+                { wanted }.try_for_each(|mask| gestures::check(others, ctx.client, mask))
+            {
+                drop(state);
+                return ctx.error(code, window, XINPUT, minor);
+            }
             if let Some(w) = state.windows.get_mut(&window) {
                 let selected = w.xi_masks.entry(ctx.client).or_default();
                 for (device, mask) in masks {
@@ -112,7 +118,8 @@ pub(super) fn request(ctx: &mut Ctx, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
                     w.xi_masks.remove(&ctx.client);
                 }
             } else if window == ROOT {
-                // The root: raw motion (xeyes), see `Shared::poll_pointer`.
+                // The root: raw motion (xeyes), see `Shared::poll_pointer`,
+                // and swipes.
                 let selected = state.root_xi.entry(ctx.client).or_default();
                 for (device, mask) in masks {
                     if mask == 0 {
@@ -129,13 +136,13 @@ pub(super) fn request(ctx: &mut Ctx, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             }
             None
         }
-        // XIQueryVersion: 2.2 (no gestures, no barriers).
+        // XIQueryVersion: 2.4 (with swipes).
         47 => {
             let (major, minor) = (r.u16(), r.u16());
-            let (major, minor) = if (major, minor) < (2, 2) {
+            let (major, minor) = if (major, minor) < (2, 4) {
                 (major, minor)
             } else {
-                (2, 2)
+                (2, 4)
             };
             let reply = wire::XIQueryVersionReply {
                 sequence: 0,
@@ -148,13 +155,25 @@ pub(super) fn request(ctx: &mut Ctx, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
         // XIQueryDevice: the two master devices.
         48 => {
             let wanted = r.u16();
+            // How clients know that there are swipes.
+            let gestures = wire::DeviceClass {
+                len: 2,
+                sourceid: MASTER_POINTER,
+                data: wire::DeviceClassData::Gesture(wire::DeviceClassDataGesture {
+                    num_touches: 5,
+                }),
+            };
+            let gestures = (ctx.shared.native.has_touchpad()).then_some(gestures);
             let device = |id: u16, type_, attachment, name: &[u8]| wire::XIDeviceInfo {
                 deviceid: id,
                 type_,
                 attachment,
                 enabled: true,
                 name: name.to_vec(),
-                classes: Vec::new(),
+                classes: (gestures.iter())
+                    .filter(|_| id == MASTER_POINTER)
+                    .cloned()
+                    .collect(),
             };
             let infos = [
                 device(
@@ -198,13 +217,7 @@ pub(super) fn request(ctx: &mut Ctx, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             let owner_events = r.u8() != 0;
             r.skip(1);
             let len = r.u16();
-            let mut mask = 0u32;
-            for i in 0..len {
-                let m = r.u32();
-                if i == 0 {
-                    mask = m;
-                }
-            }
+            let mask = event_mask(&mut r, len);
             let mut state = ctx.shared.state();
             if !state.viewable(window) {
                 // GrabNotViewable
@@ -242,8 +255,8 @@ pub(super) fn request(ctx: &mut Ctx, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
             }
             None
         }
-        // XIPassiveGrabDevice: no modifiers failed.
-        54 => Some(reply(seq, 0, vec![0; 24])),
+        54 => gestures::grab(ctx, &mut r),
+        55 => gestures::ungrab(ctx, &mut r),
         // XIListProperties: none.
         56 => Some(reply(seq, 0, vec![0; 24])),
         // XIGetProperty: no such property.
@@ -251,19 +264,24 @@ pub(super) fn request(ctx: &mut Ctx, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
         // XIGetSelectedEvents: the client's mask on the window.
         60 => {
             let window = r.u32();
-            let mut masks: Vec<(u16, u32)> = ctx
-                .shared
-                .state()
-                .windows
-                .get(&window)
-                .and_then(|w| w.xi_masks.get(&ctx.client))
-                .map(|m| m.iter().map(|(&d, &m)| (d, m)).collect())
-                .unwrap_or_default();
+            let mut masks: Vec<(u16, u64)> = {
+                let state = ctx.shared.state();
+                let all = match state.windows.get(&window) {
+                    Some(w) => Some(&w.xi_masks),
+                    None => (window == ROOT).then_some(&state.root_xi),
+                };
+                all.and_then(|all| all.get(&ctx.client))
+                    .map(|m| m.iter().map(|(&d, &m)| (d, m)).collect())
+                    .unwrap_or_default()
+            };
             masks.sort();
             let mut b = Out::default();
             b.u16(masks.len() as u16).zeros(22);
             for (device, mask) in masks {
-                b.u16(device).u16(1).u32(mask);
+                b.u16(device)
+                    .u16(2)
+                    .u32(mask as u32)
+                    .u32((mask >> 32) as u32);
             }
             Some(reply(seq, 0, b.0))
         }
@@ -272,7 +290,15 @@ pub(super) fn request(ctx: &mut Ctx, minor: u8, body: &[u8]) -> Option<Vec<u8>> 
     }
 }
 
-fn mods(mods: ModState) -> wire::ModifierInfo {
+/// A mask of events, in `words` words: the events there are fit in two.
+pub(super) fn event_mask(r: &mut In, words: u16) -> u64 {
+    (0..words).fold(0, |mask, i| {
+        let word = u64::from(r.u32());
+        if i < 2 { mask | word << (32 * i) } else { mask }
+    })
+}
+
+pub(super) fn mods(mods: ModState) -> wire::ModifierInfo {
     let m = (mods & 0xff) as u32;
     wire::ModifierInfo {
         base: m,
@@ -282,7 +308,7 @@ fn mods(mods: ModState) -> wire::ModifierInfo {
     }
 }
 
-fn group(group: u8) -> wire::GroupInfo {
+pub(super) fn group(group: u8) -> wire::GroupInfo {
     wire::GroupInfo {
         base: 0,
         latched: 0,
@@ -310,7 +336,7 @@ pub(super) fn target(state: &State, path: &[u32], event: u16) -> Option<(u32, u3
 
 /// What a client selected on a window, for our only (master) devices:
 /// all its masks apply.
-fn union(masks: &std::collections::HashMap<u16, u32>) -> u32 {
+pub(super) fn union(masks: &std::collections::HashMap<u16, u64>) -> u64 {
     masks.values().fold(0, |a, m| a | m)
 }
 

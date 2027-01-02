@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::render::{self, ConnectionExt as _, PictOp, Pictformat, Transform};
+use x11rb::protocol::xinput::ConnectionExt as _;
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -29,6 +30,7 @@ x11rb::atom_manager! {
         _PAW_ACTIONS, _PAW_ACTION, _PAW_REMOVE_DESKTOP, _PAW_ADD_DESKTOP,
         _PAW_CLIENT_LIST_ELSEWHERE, _PAW_DESKTOP_WINDOWS, _PAW_DOCK_WINDOWS,
         _PAW_ACTION_APPS, _PAW_ACTION_NOTIFICATIONS, _PAW_ACTION_LOCK,
+        _PAW_ACTION_TOUCHPAD, _PAW_TOUCHPAD_SWIPES,
     }
 }
 
@@ -94,6 +96,8 @@ pub struct X {
     /// RENDER's formats for those depths, where it is there.
     formats: Option<[Pictformat; 2]>,
     pub scale: f32,
+    /// It has XInput 2.4, with swipes.
+    pub gestures: bool,
 }
 
 /// The virtual desktops of a monitor.
@@ -181,6 +185,7 @@ impl X {
             c.free_pixmap(sample)?;
         }
         let formats = formats(&c);
+        let gestures = tells_gestures(&c).unwrap_or(false);
         let mut x = X {
             c,
             a,
@@ -192,6 +197,7 @@ impl X {
             fonts: RefCell::default(),
             formats,
             scale: 1.,
+            gestures,
         };
         let dpi = x.look().dpi.unwrap_or(96);
         x.scale = (dpi as f32 / 96.).clamp(1., 4.);
@@ -245,15 +251,15 @@ impl X {
         self.words(window, property).first().copied()
     }
 
+    /// A text property, where there is one.
+    pub fn property(&self, window: Window, property: Atom) -> Option<String> {
+        let all = (self.c).get_property(false, window, property, AtomEnum::ANY, 0, 1024);
+        let all = all.ok()?.reply().ok()?;
+        (all.format == 8).then(|| String::from_utf8_lossy(&all.value).into_owned())
+    }
+
     pub fn text(&self, window: Window, property: Atom) -> String {
-        let read = || -> Result<String> {
-            let r = self
-                .c
-                .get_property(false, window, property, AtomEnum::ANY, 0, 1024)?
-                .reply()?;
-            Ok(String::from_utf8_lossy(&r.value).into_owned())
-        };
-        read().unwrap_or_default()
+        self.property(window, property).unwrap_or_default()
     }
 
     /// The monitors; the whole screen where RandR does not tell.
@@ -314,6 +320,11 @@ impl X {
             Action::Notifications => hosted(a._PAW_ACTION_NOTIFICATIONS),
             Action::Lock => hosted(a._PAW_ACTION_LOCK),
         }
+    }
+
+    /// Whether the host opens the platform's settings of the touchpad.
+    pub fn has_touchpad_settings(&self) -> bool {
+        (self.words(self.root, self.a._PAW_ACTIONS)).contains(&self.a._PAW_ACTION_TOUCHPAD)
     }
 
     /// Whether desktops can be added, and whether any can be removed: by
@@ -947,6 +958,13 @@ impl Surface<'_> {
         self.x.c.flush()?;
         Ok(())
     }
+}
+
+/// Also says to the server that we know them: it must come first.
+fn tells_gestures(c: &RustConnection) -> Result<bool> {
+    anyhow::ensure!(c.query_extension(b"XInputExtension")?.reply()?.present);
+    let version = c.xinput_xi_query_version(2, 4)?.reply()?;
+    Ok((version.major_version, version.minor_version) >= (2, 4))
 }
 
 pub fn within(r: &Rectangle, x: i32, y: i32) -> bool {

@@ -26,7 +26,7 @@ use paw_core::tiles::{self, Place, Zone};
 use paw_core::{WallpaperFit, WallpaperMode};
 
 use crate::control::{DND_KEY, FILES_KEY};
-use crate::desktop::{KEYBOARD_KEY, VOLUME_KEY};
+use crate::desktop::{BATTERY_KEY, KEYBOARD_KEY, VOLUME_KEY};
 use crate::platform;
 use crate::scrollbar::Scrollbar;
 use crate::state::{GroupIcon, ShellState};
@@ -820,11 +820,13 @@ impl SettingsView {
         match list {
             Place::MenuBar => {
                 keys.extend(menubar.groups.iter().map(|g| g.id.clone()));
+                keys.extend(state.battery.is_some().then(|| BATTERY_KEY.into()));
                 keys.extend([VOLUME_KEY.into(), KEYBOARD_KEY.into()]);
                 keys.extend(menubar.status_order.iter().cloned());
                 keys.retain(|k| {
                     menubar.place(k) == Place::MenuBar
                         && (k.starts_with("tray:")
+                            || (k == BATTERY_KEY && state.battery.is_some())
                             || k == VOLUME_KEY
                             || k == KEYBOARD_KEY
                             || menubar.group(k).is_some())
@@ -834,7 +836,8 @@ impl SettingsView {
                 keys.extend([DND_KEY.into(), KEYBOARD_KEY.into(), FILES_KEY.into()]);
                 // Sound has its own place there, above the tiles.
                 let kept = menubar.control_center.iter();
-                keys.extend(kept.filter(|k| *k != VOLUME_KEY).cloned());
+                let there = |k: &&String| *k != BATTERY_KEY || state.battery.is_some();
+                keys.extend(kept.filter(|k| *k != VOLUME_KEY).filter(there).cloned());
             }
             Place::Group(id) => {
                 keys.extend(
@@ -910,6 +913,7 @@ impl SettingsView {
             Some(icon.into_any_element())
         };
         let own = match key {
+            BATTERY_KEY => Some(("Battery", "battery")),
             VOLUME_KEY => Some(("Sound", "volume-2")),
             KEYBOARD_KEY => Some(("Keyboard", "keyboard")),
             DND_KEY => Some(("Do Not Disturb", "moon")),

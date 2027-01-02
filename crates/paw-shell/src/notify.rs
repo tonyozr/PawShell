@@ -182,6 +182,15 @@ pub fn history(cx: &mut App) -> gpui::Entity<History> {
 
 /// Shows a banner for `notification`, and keeps it in the history.
 pub fn show(notification: Notification, cx: &mut App) {
+    present(notification, do_not_disturb(), cx);
+}
+
+/// The same, Do Not Disturb or not.
+pub fn show_anyway(notification: Notification, cx: &mut App) {
+    present(notification, false, cx);
+}
+
+fn present(notification: Notification, held_back: bool, cx: &mut App) {
     let entry = history(cx).update(cx, |h, cx| {
         let entry = Entry {
             id: h.next_id,
@@ -200,7 +209,7 @@ pub fn show(notification: Notification, cx: &mut App) {
         cx.notify();
         entry
     });
-    if do_not_disturb() {
+    if held_back {
         log::info!("notification from {} held back (Do Not Disturb)", entry.app);
         return;
     }

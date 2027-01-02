@@ -114,9 +114,12 @@ pub struct MenuBarConfig {
     pub global_menu: bool,
     /// Left-to-right order of the status items before the clock, by key
     /// (rearranged by dragging them in the menu bar). Built-in items are
-    /// `pawshell:volume` and `pawshell:keyboard`; app icons use their
+    /// `pawshell:battery` (computers that have one), `pawshell:volume` and
+    /// `pawshell:keyboard`; app icons use their
     /// executable, e.g. `everything.exe#1`. Items not listed go first.
     pub status_order: Vec<String>,
+    /// The battery's charge in percent beside its icon.
+    pub battery_percent: bool,
     /// Status items kept in Control Center instead of the menu bar (drag
     /// them onto its button, and back out of it).
     pub control_center: Vec<String>,
@@ -148,7 +151,12 @@ impl Default for MenuBarConfig {
             height: 28.0,
             clock_format: "%a %-d %b  %H:%M".into(),
             global_menu: true,
-            status_order: vec!["pawshell:volume".into(), "pawshell:keyboard".into()],
+            status_order: vec![
+                "pawshell:battery".into(),
+                "pawshell:volume".into(),
+                "pawshell:keyboard".into(),
+            ],
+            battery_percent: false,
             control_center: Vec::new(),
             tile_order: Vec::new(),
             tile_sizes: BTreeMap::new(),

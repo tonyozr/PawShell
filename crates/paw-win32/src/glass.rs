@@ -460,6 +460,7 @@ fn create_window(dock: isize) -> Result<HWND> {
             None,
         )?;
         SetWindowLongPtrW(window, GWLP_USERDATA, dock);
+        crate::shell_role::leave_out_of_desktops(window);
         Ok(window)
     }
 }

@@ -125,6 +125,9 @@ the selected X11 screen (Composite, Damage and XFixes required). Right-click
 an icon for its menu. Each host starts only if its role is free. Set
 `PAWSHELL_COMPANION=1` to leave both roles to another desktop.
 
+The battery comes from UPower, Sleep and the display's brightness from
+logind (or ConsoleKit2 for Sleep). What is missing there is not shown.
+
 On Linux (Fedora):
 
 ```sh
@@ -305,7 +308,10 @@ is written on first start. Edit it, then *🐾 → Reload Settings*.
 ```toml
 [menubar]
 # Status items, left to right (drag them in the menu bar to change this).
-status_order = ["pawshell:volume", "pawshell:keyboard"]
+# The battery is there on computers that have one.
+status_order = ["pawshell:battery", "pawshell:volume", "pawshell:keyboard"]
+# The charge in percent beside the battery (also in the battery's menu).
+battery_percent = false
 # Status items kept in Control Center as tiles (drag them onto its icon),
 # and the order of its small tiles (drag them around in it). A tray icon
 # moved in is also recorded as [[tray]] (how to start it again); the shell
@@ -448,7 +454,7 @@ does it by itself (i3, for one).
 | `paw-shell`       | the GPUI app: desktop + menu bar (GPUI-drawn menus), dock |
 | `paw-desktopfiles` | desktop directory and volume watcher, X11 previews |
 | `paw-xstage`      | `xstage`: the stage manager, from its own repository |
-| `paw-corners`     | hot corners: a tile, its settings and an overview of windows and virtual desktops (windows are dragged between them), an X client |
+| `paw-corners`     | hot corners and touchpad swipes: a tile, its settings and an overview of windows and virtual desktops (windows are dragged between them), an X client |
 | `paw-session`     | `pawsession`: session chooser started instead of Explorer, see docs/SESSION.md |
 | `xtask`           | `cargo xtask install` / `uninstall`: the project's tasks |
 

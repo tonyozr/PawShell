@@ -217,6 +217,11 @@ unsafe fn ordinary_window(
                     w!("PawShell.WindowBand"),
                     Some(windows::Win32::Foundation::HANDLE(band as usize as *mut _)),
                 );
+                // Desktops slide by in it: over all windows, which are in
+                // its pictures, but not over the docks, which are not.
+                if class_name(class) == "VirtualDesktopGestureSwitcher" {
+                    crate::shell_role::put_under_docks(hwnd.0 as usize as u64);
+                }
                 hwnd
             }
             Err(err) => {
@@ -298,13 +303,17 @@ unsafe extern "system" fn create_window_in_band_ex(
     }
 }
 
-fn log_fallback(band: u32, class: PCWSTR) {
+fn class_name(class: PCWSTR) -> String {
     // A class given as an atom is not a pointer.
-    let name = if (class.0 as usize) >> 16 == 0 {
+    if (class.0 as usize) >> 16 == 0 {
         format!("#{}", class.0 as usize)
     } else {
         unsafe { class.to_string() }.unwrap_or_default()
-    };
+    }
+}
+
+fn log_fallback(band: u32, class: PCWSTR) {
+    let name = class_name(class);
     let line =
         format!("window bands: band {band} refused for {name}; created as an ordinary window");
     crate::immersive::debug_line(&line);

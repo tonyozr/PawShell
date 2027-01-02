@@ -97,6 +97,7 @@ pub fn apply(state: &Entity<ShellState>, event: XHostEvent, cx: &mut App) {
             HostAction::Apps => crate::apps::toggle(cx),
             HostAction::Notifications => crate::desktop::toggle_center(cx),
             HostAction::Lock => crate::platform::power(crate::platform::Power::Lock),
+            HostAction::Touchpad => crate::platform::touchpad_settings(),
         },
         XHostEvent::Desktop(_) | XHostEvent::DesktopGone(_) => {
             let ids = SERVER

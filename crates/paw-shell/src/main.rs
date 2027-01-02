@@ -4,6 +4,7 @@
 mod about;
 mod apps;
 mod apps_cache;
+mod battery;
 mod center;
 mod companions;
 mod control;
@@ -344,6 +345,9 @@ fn main() {
                     state.update(cx, |state, cx| state.apply(event, cx));
                 }
             }
+
+            battery::start(state.clone(), cx);
+            platform::learn_sleep();
 
             // Backend events -> model.
             cx.spawn({

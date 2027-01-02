@@ -169,6 +169,12 @@ pub fn shut_down() -> anyhow::Result<()> {
 }
 
 fn power_off(how: windows::Win32::System::Shutdown::EXIT_WINDOWS_FLAGS) -> anyhow::Result<()> {
+    allow_shutdown()?;
+    unsafe { ExitWindowsEx(how, SHTDN_REASON_FLAG_PLANNED) }.context("ExitWindowsEx")
+}
+
+/// Shutting down and sleep need a privilege every user has, but disabled.
+pub(crate) fn allow_shutdown() -> anyhow::Result<()> {
     use windows::Win32::Foundation::{HANDLE, LUID};
     use windows::Win32::Security::{
         AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME,
@@ -176,7 +182,6 @@ fn power_off(how: windows::Win32::System::Shutdown::EXIT_WINDOWS_FLAGS) -> anyho
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     unsafe {
-        // Shutting down needs a privilege every user has, but disabled.
         let mut token = HANDLE::default();
         OpenProcessToken(
             GetCurrentProcess(),
@@ -195,7 +200,7 @@ fn power_off(how: windows::Win32::System::Shutdown::EXIT_WINDOWS_FLAGS) -> anyho
         AdjustTokenPrivileges(token, false, Some(&privileges), 0, None, None)
             .context("AdjustTokenPrivileges")?;
         let _ = windows::Win32::Foundation::CloseHandle(token);
-        ExitWindowsEx(how, SHTDN_REASON_FLAG_PLANNED).context("ExitWindowsEx")
+        Ok(())
     }
 }
 

@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
+use crate::swipes;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Corner {
     TopLeft,
@@ -82,6 +84,8 @@ pub struct Settings {
     pub top_right: Action,
     pub bottom_left: Action,
     pub bottom_right: Action,
+    /// Apart from the corners: `enabled` is not about it.
+    pub touchpad: swipes::Settings,
 }
 
 impl Default for Settings {
@@ -94,6 +98,7 @@ impl Default for Settings {
             top_right: Action::None,
             bottom_left: Action::Overview,
             bottom_right: Action::Desktop,
+            touchpad: swipes::Settings::default(),
         }
     }
 }
@@ -250,6 +255,7 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use paw_core::gestures::Direction;
 
     const WIDE: Area = Area {
         x: 0,
@@ -317,11 +323,16 @@ mod tests {
     fn settings_read_as_written_and_older_ones_too() {
         let mut s = Settings::default();
         s.set(Corner::TopRight, Action::NextDesktop);
+        s.touchpad.set(4, Direction::Left, Action::Apps);
         let text = toml::to_string_pretty(&s).unwrap();
         assert!(text.contains("top-right = \"next-desktop\""), "{text}");
         assert_eq!(toml::from_str::<Settings>(&text).unwrap(), s);
         let part: Settings = toml::from_str("enabled = true").unwrap();
         assert!(part.enabled);
         assert_eq!(part.bottom_left, Action::Overview);
+        assert_eq!(part.touchpad, swipes::Settings::default());
+        let part: Settings = toml::from_str("[touchpad.three]\nup = \"apps\"").unwrap();
+        assert_eq!(part.touchpad.three.up, Action::Apps);
+        assert_eq!(part.touchpad.three.down, Action::None, "set apart");
     }
 }

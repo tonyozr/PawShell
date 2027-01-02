@@ -6,9 +6,10 @@ use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use paw_core::gestures::{Assigned, Direction, Doer, Swipe};
 use paw_xserver::draw::Op;
 use paw_xserver::native::{Action, Desktops, Native, NativeWindow, OwnDesktops, Rect};
-use paw_xserver::{HostEvent, Pointer, Server};
+use paw_xserver::{HostAction, HostEvent, Pointer, Server};
 
 struct Platform {
     pointer: Mutex<(i32, i32)>,
@@ -25,6 +26,25 @@ struct Platform {
     /// How far window 1 was moved from its place.
     off: Mutex<i32>,
     own: Mutex<Option<OwnDesktops>>,
+    /// What its settings give swipes; with a touchpad.
+    assigned: Mutex<Option<Vec<Assigned>>>,
+    touchpad: bool,
+    swiped: Mutex<Option<Swiped>>,
+}
+
+type Swiped = Box<dyn Fn(Swipe) + Send + Sync>;
+
+impl Platform {
+    fn swipe(&self, fingers: u32, dx: f64, dy: f64) {
+        let swiped = self.swiped.lock().unwrap();
+        let tell = swiped.as_ref().unwrap();
+        tell(Swipe::Begin { fingers });
+        for _ in 0..50 {
+            tell(Swipe::Update { fingers, dx, dy });
+        }
+        let cancelled = false;
+        tell(Swipe::End { fingers, cancelled });
+    }
 }
 
 impl Default for Platform {
@@ -40,6 +60,9 @@ impl Default for Platform {
             two: false,
             off: Mutex::default(),
             own: Mutex::default(),
+            assigned: Mutex::default(),
+            touchpad: false,
+            swiped: Mutex::default(),
         }
     }
 }
@@ -155,6 +178,15 @@ impl Native for Platform {
     }
     fn show_desktop(&self, show: bool) {
         *self.bare.lock().unwrap() = show;
+    }
+    fn has_touchpad(&self) -> bool {
+        self.touchpad
+    }
+    fn assigned_swipes(&self) -> Option<Vec<Assigned>> {
+        self.assigned.lock().unwrap().clone()
+    }
+    fn watch_swipes(&self, swiped: Swiped, _: Box<dyn Fn() + Send + Sync>) {
+        *self.swiped.lock().unwrap() = Some(swiped);
     }
     fn focused(&self) -> Option<u64> {
         Some(2)
@@ -672,4 +704,116 @@ fn actions_are_asked_for() {
     std::thread::sleep(Duration::from_millis(500));
     assert!(start(&["--do", "app-windows"]).wait().unwrap().success());
     gone(view);
+}
+
+/// Swipes on the touchpad: as the platform's settings have them, then the
+/// user's own; the corners are off all the while.
+#[test]
+fn swipes_act() {
+    let it = |direction, by, label: &str| Assigned {
+        fingers: 3,
+        direction,
+        by,
+        label: label.into(),
+    };
+    let platform = Arc::new(Platform {
+        pointer: Mutex::new((500, 300)),
+        touchpad: true,
+        assigned: Mutex::new(Some(vec![
+            it(Direction::Up, Doer::Overview, "Task View"),
+            it(Direction::Down, Doer::Desktop, "Show the Desktop"),
+            it(Direction::Left, Doer::Platform, "Switch Apps"),
+        ])),
+        ..Platform::default()
+    });
+    let server = paw_xserver::start(platform.clone()).expect("server");
+    server.set_actions(&[HostAction::Apps, HostAction::Touchpad]);
+    let events = server.host_events();
+    let dir = config("swipes");
+    let file = dir.join("hot-corners.toml");
+    let _program = Program(
+        Command::new(env!("CARGO_BIN_EXE_paw-corners"))
+            .arg("--configure")
+            .env("DISPLAY", &server.env)
+            .env("XAUTHORITY", &server.xauthority)
+            .env("PAWSHELL_CONFIG", dir.join("config.toml"))
+            .spawn()
+            .unwrap(),
+    );
+    let mapped = |title: &str| {
+        until(title, || match events.try_recv() {
+            Ok(HostEvent::Mapped(id)) => (server.toplevel(id)?.title == title).then_some(id),
+            _ => None,
+        })
+    };
+    let asked = |action: HostAction| {
+        until("the host asked", || match events.try_recv() {
+            Ok(HostEvent::Action(a)) => (a == action).then_some(()),
+            _ => None,
+        });
+    };
+    let gone = |view| {
+        until("no overview", || {
+            server.toplevel(view).is_none().then_some(())
+        });
+    };
+    let bare = |want| {
+        until("the desktop, or not", || {
+            (*platform.bare.lock().unwrap() == want).then_some(())
+        });
+    };
+    let panel = mapped("Hot Corners");
+    until("what the platform does", || {
+        let text = shown(&server, panel).0;
+        (text.contains("Show the Desktop") && text.contains("Switch Apps")).then_some(())
+    });
+
+    // What the platform leaves to us, and no more.
+    platform.swipe(3, 0.5, -20.);
+    let view = mapped("Hot Corners overview");
+    std::thread::sleep(Duration::from_millis(500));
+    platform.swipe(3, 0., 20.);
+    gone(view);
+    assert!(!*platform.bare.lock().unwrap(), "only that");
+    platform.swipe(3, 0., 20.);
+    bare(true);
+    // Again changes nothing, the other way does.
+    platform.swipe(3, 0., 20.);
+    std::thread::sleep(Duration::from_millis(200));
+    bare(true);
+    platform.swipe(3, 0., -20.);
+    bare(false);
+    // Not far enough; not ours.
+    platform.swipe(3, 0., 4.);
+    platform.swipe(3, -20., 0.);
+    std::thread::sleep(Duration::from_millis(200));
+    bare(false);
+
+    // Own ones: three fingers left open Apps, which the platform has too.
+    click(&server, panel, 1, 510, 344);
+    until("own ones", || {
+        let text = shown(&server, panel).0;
+        (!text.contains("Switch Apps") && !text.contains("marked")).then_some(())
+    });
+    click(&server, panel, 1, 150, 400 + 2 * 36 + 15);
+    let menu = mapped("Hot Corners menu");
+    let text = until("the actions", || {
+        let (text, _) = shown(&server, menu);
+        text.contains("Show Desktop").then_some(text)
+    });
+    assert!(!text.contains("Next Desktop"), "the platform's business");
+    // The fourth: All Windows, App Windows, Show Desktop, Apps.
+    click(&server, menu, 1, 60, 5 + 3 * 26 + 10);
+    until("the choice kept", || {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        (text.contains("left = \"apps\"") && text.contains("own = true")).then_some(())
+    });
+    until("a warning", || {
+        shown(&server, panel).0.contains("marked").then_some(())
+    });
+    platform.swipe(3, -20., 0.);
+    asked(HostAction::Apps);
+    click(&server, panel, 1, 500, 570);
+    asked(HostAction::Touchpad);
+    let _ = std::fs::remove_dir_all(dir);
 }

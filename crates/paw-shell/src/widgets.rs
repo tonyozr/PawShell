@@ -235,7 +235,12 @@ pub fn start(host: Host, state: Entity<ShellState>, cx: &mut App) {
     match host {
         Host::Ours(server) => {
             crate::xtray::set_server(server.clone());
-            server.set_actions(&paw_xserver::HostAction::ALL);
+            let mut actions = paw_xserver::HostAction::ALL.to_vec();
+            // Only Windows has a page of its own for it.
+            if !cfg!(windows) {
+                actions.retain(|a| *a != paw_xserver::HostAction::Touchpad);
+            }
+            server.set_actions(&actions);
             crate::platform::tell_x_server_appearance();
             let state_tray = state.clone();
             paw_xserver::ui::attach(server, cx, dockapps, move |event, cx| {

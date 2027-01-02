@@ -4,10 +4,12 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use paw_core::gestures::Swipe;
 use paw_wayland::ipc::{Combo, Event as ShellEvent, Inject, Pointer};
 use smithay::backend::input::{
-    AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-    KeyState, KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+    AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent,
+    GestureEndEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent, KeyState, KeyboardKeyEvent,
+    Keycode, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
 };
 use smithay::desktop::WindowSurfaceType;
 use smithay::desktop::utils::under_from_surface_tree;
@@ -49,6 +51,10 @@ pub struct Input {
     armed: Option<(u64, Part)>,
     last_title: Option<(u64, Instant)>,
     buttons: u16,
+    /// How many there are.
+    pub touchpads: usize,
+    /// The fingers of the swipe going on.
+    swiping: u32,
     /// The layouts' short names, and the one in use.
     pub layouts: (Vec<String>, u32),
 }
@@ -160,7 +166,30 @@ impl Paw {
                 pointer.axis(self, frame);
                 pointer.frame(self);
             }
+            InputEvent::GestureSwipeBegin { event } => {
+                self.input.swiping = event.fingers();
+                self.on_swipe(Swipe::Begin {
+                    fingers: event.fingers(),
+                });
+            }
+            InputEvent::GestureSwipeUpdate { event } => self.on_swipe(Swipe::Update {
+                fingers: self.input.swiping,
+                dx: event.delta_x(),
+                dy: event.delta_y(),
+            }),
+            InputEvent::GestureSwipeEnd { event } => self.on_swipe(Swipe::End {
+                fingers: self.input.swiping,
+                cancelled: event.cancelled(),
+            }),
             _ => {}
+        }
+    }
+
+    /// The shell's, not the apps': its X server gives swipes to clients
+    /// that ask for them.
+    fn on_swipe(&mut self, swipe: Swipe) {
+        if !self.is_locked() {
+            self.hub.send(&ShellEvent::Swipe(swipe));
         }
     }
 
@@ -173,6 +202,13 @@ impl Paw {
         let time = self.now();
         match inject {
             Inject::Move { x, y } => self.on_motion((x, y).into(), time),
+            Inject::Swipe(swipe) => {
+                if self.input.touchpads == 0 {
+                    self.input.touchpads = 1;
+                    self.changed = true;
+                }
+                self.on_swipe(swipe);
+            }
             Inject::Button { button, down } => {
                 let state = if down {
                     ButtonState::Pressed

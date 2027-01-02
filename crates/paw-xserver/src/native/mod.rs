@@ -12,6 +12,8 @@ mod x11;
 
 use std::sync::Arc;
 
+use paw_core::gestures::{Assigned, Swipe};
+
 use crate::xsettings::Look;
 
 /// A rectangle in the platform's screen coordinates (pixels).
@@ -276,6 +278,26 @@ pub trait Native: Send + Sync {
     /// Calls `taken` (from any thread) when a program of the host's took
     /// the clipboard over.
     fn watch_clipboard(&self, _taken: Box<dyn Fn() + Send + Sync>) {}
+
+    /// Whether there is a touchpad that swipes are told of
+    /// ([`Native::watch_swipes`]).
+    fn has_touchpad(&self) -> bool {
+        false
+    }
+    /// What the platform's own settings give swipes on the touchpad; None
+    /// where there is no touchpad, or nothing that says.
+    fn assigned_swipes(&self) -> Option<Vec<Assigned>> {
+        None
+    }
+    /// Calls `swiped` (from any thread) with every step of a swipe of
+    /// several fingers, and `changed` when [`Native::assigned_swipes`] may
+    /// have.
+    fn watch_swipes(
+        &self,
+        _swiped: Box<dyn Fn(Swipe) + Send + Sync>,
+        _changed: Box<dyn Fn() + Send + Sync>,
+    ) {
+    }
 
     /// The look X clients are told of (XSETTINGS, `Xft.dpi`).
     fn look(&self) -> Look {

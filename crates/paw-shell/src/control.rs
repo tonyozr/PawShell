@@ -1,5 +1,5 @@
 //! Control Center: the panel behind the toggles icon of the menu bar, after
-//! macOS. Fixed modules: radios and network, sound, now playing. Small
+//! macOS. Fixed modules: radios and network, brightness, sound, now playing. Small
 //! tiles: Do Not Disturb, keyboard layout, and one per app icon moved in
 //! from the menu bar (drag it onto the toggles icon). The user's groups of
 //! status items open the same panel with their tiles only, under a name and
@@ -11,6 +11,7 @@
 //! go, an item goes back to the menu bar.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,10 +24,11 @@ use gpui::{
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions, div, hsla, img, point,
     prelude::FluentBuilder, px, rgb, size, svg,
 };
+use paw_core::power::Battery;
 use paw_core::tiles::{self, Place, TileSize, Zone};
 use paw_core::{AudioState, ControlsState, MediaCommand, RadioKind, TrayClick};
 
-use crate::desktop::{DragPreview, DraggedStatus, KEYBOARD_KEY, VOLUME_KEY};
+use crate::desktop::{BATTERY_KEY, DragPreview, DraggedStatus, KEYBOARD_KEY, VOLUME_KEY};
 use crate::platform::{self, AudioChange, ShellRole};
 use crate::state::{GROUP_ICONS, GroupIcon, ShellState};
 use crate::theme::ui_font;
@@ -40,6 +42,7 @@ const ROW: f32 = 26.;
 const RADIO_ROW: f32 = 40.;
 const NETWORK_HEIGHT: f32 = INNER * 2. + RADIO_ROW * 3.;
 const SOUND_HEADER: f32 = 20.;
+const BRIGHTNESS_HEIGHT: f32 = INNER * 2. + SOUND_HEADER + ROW;
 const NOW_PLAYING_HEIGHT: f32 = 64.;
 /// A cell of the tile grid. The network module takes two by two of them.
 const CELL_W: f32 = (WIDTH - 2. * PAD - 3. * GAP) / tiles::COLUMNS as f32;
@@ -59,7 +62,7 @@ const MENU_COMES_WITHIN: Duration = Duration::from_millis(1500);
 const MENU_SETTLES: Duration = Duration::from_millis(150);
 /// The hint shown at the bottom while dragging.
 const DROP_HINT: f32 = 30.;
-/// The volume slider's track, in window coordinates.
+/// The sliders' tracks, in window coordinates.
 const TRACK_X: f32 = PAD + INNER + 20. + 8.;
 const TRACK_W: f32 = WIDTH - PAD - INNER - TRACK_X;
 
@@ -76,6 +79,8 @@ fn cells(length: f32, cell: f32) -> u32 {
 thread_local! {
     static OPEN: RefCell<Option<(Place, WindowHandle<ControlCenter>)>> =
         const { RefCell::new(None) };
+    /// How bright the monitors were when last asked.
+    static BRIGHTNESS: RefCell<HashMap<u64, f32>> = RefCell::default();
 }
 
 /// What to begin with in a group's panel.
@@ -135,6 +140,7 @@ pub fn toggle(
     let origin = point(x, top);
     let room = f32::from(screen.origin.y + screen.size.height - top) - 8.;
     let opened = place.clone();
+    let monitor = display.monitor;
     let handle = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -157,7 +163,8 @@ pub fn toggle(
             platform::apply_role(platform::native_handle(window), ShellRole::Menu);
             window.activate_window();
             let view = cx.new(|cx| {
-                let mut view = ControlCenter::new(place, state, audio, keyboard, window, cx);
+                let mut view =
+                    ControlCenter::new(place, state, audio, keyboard, monitor, window, cx);
                 view.room = room;
                 match begin {
                     Begin::Look => {}
@@ -249,6 +256,7 @@ enum TileKind {
     },
     DoNotDisturb,
     Keyboard,
+    Battery(Battery),
     /// The volume, in a group (Control Center has its sound module).
     Volume,
     /// An app's status icon, moved in from the menu bar.
@@ -296,6 +304,9 @@ fn tiles(place: &Place, state: &Entity<ShellState>, cx: &App) -> Vec<Tile> {
         if here(KEYBOARD_KEY) {
             items.push((KEYBOARD_KEY.into(), TileKind::Keyboard));
         }
+    }
+    if let Some(battery) = read.battery.clone().filter(|_| here(BATTERY_KEY)) {
+        items.push((BATTERY_KEY.into(), TileKind::Battery(battery)));
     }
     items.extend(read.tray.iter().filter(|item| here(&item.key)).map(|item| {
         (
@@ -374,6 +385,10 @@ fn names(kind: &TileKind, view: &ControlCenter) -> (SharedString, SharedString) 
             "Keyboard".into(),
             view.keyboard.clone().unwrap_or_else(|| "—".into()),
         ),
+        TileKind::Battery(battery) => (
+            format!("Battery {}%", battery.percent()).into(),
+            battery.describe().into(),
+        ),
         TileKind::Volume => (
             "Sound".into(),
             match &view.audio {
@@ -429,6 +444,10 @@ pub struct ControlCenter {
     audio: Option<AudioState>,
     controls: ControlsState,
     keyboard: Option<SharedString>,
+    /// The monitor the panel is on, and how bright that is, if it says.
+    monitor: u64,
+    brightness: Option<f32>,
+    dragging_brightness: bool,
     dragging_volume: bool,
     /// The item being dragged, while the pointer is outside the panel: let
     /// go there, it goes back to the menu bar.
@@ -457,6 +476,7 @@ impl ControlCenter {
         state: Entity<ShellState>,
         audio: Option<AudioState>,
         keyboard: Option<SharedString>,
+        monitor: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -480,6 +500,22 @@ impl ControlCenter {
         .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // Asked once: it is slow. Until then as it was the last time.
+        let brightness = BRIGHTNESS.with_borrow(|all| all.get(&monitor).copied());
+        if place == Place::ControlCenter {
+            cx.spawn_in(window, async move |this, cx| {
+                let read = cx.background_spawn(async move { platform::brightness(monitor) });
+                let level = read.await;
+                let _ = this.update_in(cx, |view, window, cx| {
+                    if !view.dragging_brightness {
+                        view.show_brightness(level);
+                        view.fit(window, cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         // Keep up with changes made elsewhere while open.
         let poll = cx.spawn(async move |this, cx| {
             loop {
@@ -510,6 +546,9 @@ impl ControlCenter {
             audio,
             controls: ControlsState::default(),
             keyboard,
+            monitor,
+            brightness,
+            dragging_brightness: false,
             dragging_volume: false,
             drag_out: None,
             outputs_open: false,
@@ -574,6 +613,9 @@ impl ControlCenter {
                 height += self.choices_height() + GAP;
             }
             return height;
+        }
+        if self.brightness.is_some() {
+            height += GAP + BRIGHTNESS_HEIGHT;
         }
         if let Some(audio) = &self.audio {
             let listed = if self.outputs_open {
@@ -702,6 +744,21 @@ impl ControlCenter {
         cx.notify();
     }
 
+    fn show_brightness(&mut self, level: Option<f32>) {
+        self.brightness = level;
+        BRIGHTNESS.with_borrow_mut(|all| match level {
+            Some(level) => all.insert(self.monitor, level),
+            None => all.remove(&self.monitor),
+        });
+    }
+
+    fn set_brightness_at(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let level = ((f32::from(x) - TRACK_X) / TRACK_W).clamp(0., 1.);
+        self.show_brightness(Some(level));
+        platform::set_brightness(self.monitor, level);
+        cx.notify();
+    }
+
     fn set_volume_at(&mut self, x: Pixels, cx: &mut Context<Self>) {
         if let Some(audio) = self.audio.as_mut() {
             let volume = ((f32::from(x) - TRACK_X) / TRACK_W).clamp(0., 1.);
@@ -824,6 +881,31 @@ fn module(p: &Palette) -> gpui::Div {
 }
 
 /// A round button with an icon: accent-filled when `on`.
+/// A slider, filled up to `level`.
+fn track(id: &'static str, level: f32, p: &Palette) -> gpui::Stateful<gpui::Div> {
+    let fill = div()
+        .h_full()
+        .w(px(TRACK_W * level).max(px(18.)))
+        .rounded_full()
+        .bg(p.fill);
+    div()
+        .id(id)
+        .w(px(TRACK_W))
+        .h(px(ROW))
+        .relative()
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .w_full()
+                .h(px(18.))
+                .rounded_full()
+                .bg(p.off)
+                .overflow_hidden()
+                .child(fill),
+        )
+}
+
 fn round_icon(p: &Palette, icon: &'static str, on: bool, color: Option<Hsla>) -> gpui::Div {
     div()
         .size(px(28.))
@@ -987,6 +1069,7 @@ impl ControlCenter {
             TileKind::Keyboard => {
                 circle(None).child(glyph(paw_ui::status_icon("keyboard"), p.text))
             }
+            TileKind::Battery(battery) => circle(None).child(crate::battery::icon(battery, p.text)),
             TileKind::Volume => circle(None).child(glyph(self.volume_glyph(), p.text)),
             TileKind::Tray {
                 icon: Some(icon), ..
@@ -1021,6 +1104,7 @@ impl ControlCenter {
             TileKind::DoNotDisturb => DragPreview::Svg(paw_ui::status_icon("moon")),
             TileKind::DesktopFiles { .. } => DragPreview::Svg(paw_ui::status_icon("desktopfiles")),
             TileKind::Keyboard => DragPreview::Svg(paw_ui::status_icon("keyboard")),
+            TileKind::Battery(_) => DragPreview::Svg(paw_ui::status_icon("battery")),
             TileKind::Volume => DragPreview::Svg(self.volume_glyph()),
             TileKind::Tray { icon, .. } => DragPreview::Image(icon.clone()),
             TileKind::TrayPending { .. } => DragPreview::Svg(paw_ui::status_icon("control-center")),
@@ -1058,6 +1142,12 @@ impl ControlCenter {
                     platform::next_keyboard_layout();
                     view.keyboard = None;
                     cx.notify();
+                }
+            })),
+            TileKind::Battery(_) => element.on_click(cx.listener(|view, _, window, _| {
+                if view.resizing.is_none() {
+                    platform::battery_settings();
+                    window.remove_window();
                 }
             })),
             TileKind::Volume => element
@@ -1435,6 +1525,39 @@ impl ControlCenter {
             .into_any_element()
     }
 
+    fn display(&self, level: f32, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        module(p)
+            .child(
+                div()
+                    .h(px(SOUND_HEADER))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Display"),
+            )
+            .child(
+                div()
+                    .h(px(ROW))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        svg()
+                            .path(paw_ui::status_icon("sun"))
+                            .size(px(20.))
+                            .flex_none()
+                            .text_color(p.text),
+                    )
+                    .child(track("brightness", level, p).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                            view.dragging_brightness = true;
+                            view.set_brightness_at(event.position.x, cx);
+                        }),
+                    )),
+            )
+            .into_any_element()
+    }
+
     fn sound(
         &self,
         audio: &AudioState,
@@ -1443,7 +1566,6 @@ impl ControlCenter {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let volume = if audio.muted { 0. } else { audio.volume };
-        let fill = px(TRACK_W * volume);
         let open = self.outputs_open;
         let current = audio
             .outputs
@@ -1569,37 +1691,13 @@ impl ControlCenter {
                                 }
                             })),
                     )
-                    .child(
-                        div()
-                            .id("track")
-                            .w(px(TRACK_W))
-                            .h(px(ROW))
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(18.))
-                                    .rounded_full()
-                                    .bg(p.off)
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(fill.max(px(18.)))
-                                            .rounded_full()
-                                            .bg(p.fill),
-                                    ),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|view, event: &MouseDownEvent, _, cx| {
-                                    view.dragging_volume = true;
-                                    view.set_volume_at(event.position.x, cx);
-                                }),
-                            ),
-                    ),
+                    .child(track("track", volume, p).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                            view.dragging_volume = true;
+                            view.set_volume_at(event.position.x, cx);
+                        }),
+                    )),
             )
             .child(outputs)
             .into_any_element()
@@ -1699,6 +1797,9 @@ impl Render for ControlCenter {
         }
         parts.push(grid.into_any_element());
         if group.is_none() {
+            if let Some(level) = self.brightness {
+                parts.push(self.display(level, &p, cx));
+            }
             if let Some(audio) = self.audio.clone() {
                 parts.push(self.sound(&audio, &p, source, cx));
             }
@@ -1746,6 +1847,13 @@ impl Render for ControlCenter {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
+                if view.dragging_brightness {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        view.set_brightness_at(event.position.x, cx);
+                    } else {
+                        view.dragging_brightness = false;
+                    }
+                }
                 if view.dragging_volume {
                     if event.pressed_button == Some(MouseButton::Left) {
                         view.set_volume_at(event.position.x, cx);
@@ -1757,6 +1865,7 @@ impl Render for ControlCenter {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
+                    view.dragging_brightness = false;
                     view.dragging_volume = false;
                     view.drag_out = None;
                     view.drop_at = None;

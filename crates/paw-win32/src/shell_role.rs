@@ -146,6 +146,10 @@ pub fn apply(raw_hwnd: isize, role: ShellRole) {
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED;
         match role {
             ShellRole::Desktop => {
+                // What Explorer's has: the immersive shell takes the windows
+                // with it for the background of desktops that slide by.
+                let yes = windows::Win32::Foundation::HANDLE(std::ptr::dangling_mut());
+                let _ = SetPropW(window, w!("DesktopWindow"), Some(yes));
                 let _ = SetWindowPos(window, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
                 let _ = SetWindowPos(
                     window,
@@ -158,6 +162,7 @@ pub fn apply(raw_hwnd: isize, role: ShellRole) {
                 );
             }
             ShellRole::Dock | ShellRole::Menu | ShellRole::Banner => {
+                leave_out_of_desktops(window);
                 let _ = SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
             }
         }
@@ -192,8 +197,7 @@ fn apply_menu(window: HWND) {
     }
 }
 
-/// Turns off the accent policy (blur/acrylic set through the undocumented
-/// `SetWindowCompositionAttribute`).
+/// Turns off the accent policy (blur/acrylic).
 fn disable_accent(window: HWND) {
     #[repr(C)]
     struct AccentPolicy {
@@ -202,36 +206,45 @@ fn disable_accent(window: HWND) {
         gradient_color: u32,
         animation_id: u32,
     }
+    let accent = AccentPolicy {
+        state: 0, // ACCENT_DISABLED
+        flags: 0,
+        gradient_color: 0,
+        animation_id: 0,
+    };
+    set_composition(window, 0x13, accent); // WCA_ACCENT_POLICY
+}
+
+/// Leaves the window out of the pictures Windows makes of whole desktops:
+/// it stays where it is as they slide by, as Windows' own windows do.
+pub(crate) fn leave_out_of_desktops(window: HWND) {
+    set_composition(window, 0x0D, 1u32); // WCA_EXCLUDED_FROM_LIVEPREVIEW
+}
+
+/// Sets what the undocumented `SetWindowCompositionAttribute` can.
+fn set_composition<T>(window: HWND, attribute: u32, mut value: T) -> bool {
     #[repr(C)]
-    struct CompositionData {
+    struct CompositionData<T> {
         attribute: u32,
-        data: *mut AccentPolicy,
+        data: *mut T,
         size: usize,
     }
-    type SetAttribute = unsafe extern "system" fn(HWND, *mut CompositionData) -> i32;
+    type SetAttribute<T> = unsafe extern "system" fn(HWND, *mut CompositionData<T>) -> i32;
     // Undocumented, so not in the import library: look it up.
     let Some(set_attribute) = (unsafe {
         use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
         let user32 = GetModuleHandleW(w!("user32.dll")).ok();
         user32.and_then(|m| GetProcAddress(m, windows::core::s!("SetWindowCompositionAttribute")))
     }) else {
-        return;
+        return false;
     };
-    let set_attribute: SetAttribute = unsafe { std::mem::transmute(set_attribute) };
-    let mut accent = AccentPolicy {
-        state: 0, // ACCENT_DISABLED
-        flags: 0,
-        gradient_color: 0,
-        animation_id: 0,
-    };
+    let set_attribute: SetAttribute<T> = unsafe { std::mem::transmute(set_attribute) };
     let mut data = CompositionData {
-        attribute: 0x13, // WCA_ACCENT_POLICY
-        data: &mut accent,
-        size: std::mem::size_of::<AccentPolicy>(),
+        attribute,
+        data: &mut value,
+        size: std::mem::size_of::<T>(),
     };
-    unsafe {
-        set_attribute(window, &mut data);
-    }
+    unsafe { set_attribute(window, &mut data) != 0 }
 }
 
 /// Shows the window even if the process was started with a "hidden" show
@@ -444,3 +457,46 @@ pub(crate) fn is_marked_app_window(window: HWND) -> bool {
 }
 
 const APP_WINDOW_PROP: windows::core::PCWSTR = w!("PawShell.AppWindow");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window() -> HWND {
+        let style = (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WS_POPUP);
+        let (class, none) = (w!("STATIC"), w!(""));
+        unsafe {
+            CreateWindowExW(
+                style.0, class, none, style.1, 0, 0, 1, 1, None, None, None, None,
+            )
+        }
+        .unwrap()
+    }
+
+    /// What the immersive shell looks for as desktops slide by.
+    #[test]
+    fn ready_for_sliding_desktops() {
+        let (desktop, dock, sliding) = (window(), window(), window());
+        apply(desktop.0 as isize, ShellRole::Desktop);
+        apply(dock.0 as isize, ShellRole::Dock);
+        assert!(set_composition(dock, 0x0D, 1u32));
+        ensure_shown(dock.0 as isize);
+        put_under_docks(sliding.0 as usize as u64);
+        ensure_shown(sliding.0 as isize);
+        unsafe {
+            assert!(!GetPropW(desktop, w!("DesktopWindow")).is_invalid());
+            let style = GetWindowLongPtrW(sliding, GWL_EXSTYLE) as u32;
+            assert_ne!(style & WS_EX_TOPMOST.0, 0);
+            let mut above = GetWindow(sliding, GW_HWNDPREV);
+            while let Ok(window) = above
+                && window != dock
+            {
+                above = GetWindow(window, GW_HWNDPREV);
+            }
+            assert_eq!(above.ok(), Some(dock));
+            for window in [desktop, dock, sliding] {
+                let _ = DestroyWindow(window);
+            }
+        }
+    }
+}

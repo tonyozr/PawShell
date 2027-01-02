@@ -1,4 +1,4 @@
-//! The session: lock, sign out, restart, shut down. With systemd, through
+//! The session: lock, sleep, sign out, restart, shut down. With systemd, through
 //! logind (`loginctl`, `systemctl`), which lets the active local user do
 //! them. Without it (FreeBSD, Linux without systemd), through ConsoleKit2
 //! on the system bus, which asks polkit as logind does; failing that,
@@ -56,6 +56,38 @@ pub fn sign_out() -> anyhow::Result<()> {
         }
         _ => Ok(()),
     }
+}
+
+/// Would the system sleep if asked to? Blocks on the system bus.
+pub fn can_sleep() -> bool {
+    let Ok(bus) = zbus::blocking::Connection::system() else {
+        return false;
+    };
+    let ask = |name: &str, path: &str, interface: &str| -> Option<String> {
+        let reply = bus.call_method(Some(name), path, Some(interface), "CanSuspend", &());
+        reply.ok()?.body().deserialize().ok()
+    };
+    let can = ask(
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    )
+    .or_else(|| {
+        ask(
+            "org.freedesktop.ConsoleKit",
+            "/org/freedesktop/ConsoleKit/Manager",
+            "org.freedesktop.ConsoleKit.Manager",
+        )
+    });
+    // "challenge": after a password.
+    matches!(can.as_deref(), Some("yes" | "challenge"))
+}
+
+pub fn sleep() -> anyhow::Result<()> {
+    if crate::on_path("systemctl") {
+        return run("systemctl", &["suspend"]);
+    }
+    consolekit("Suspend")
 }
 
 pub fn restart() -> anyhow::Result<()> {

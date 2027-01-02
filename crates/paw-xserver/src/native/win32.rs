@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 
+use paw_core::gestures::{Assigned, Swipe};
 use paw_win32::desktops::{self, Place};
 use paw_win32::shell_role::{self, ShellRole};
 use windows::Win32::Foundation::WPARAM;
@@ -952,6 +953,24 @@ impl Native for Win32Windows {
 
     fn watch_look(&self, changed: Box<dyn Fn() + Send + Sync>) {
         look::watch(changed);
+    }
+
+    fn has_touchpad(&self) -> bool {
+        paw_win32::touchpad::present()
+    }
+
+    fn assigned_swipes(&self) -> Option<Vec<Assigned>> {
+        paw_win32::touchpad::assigned()
+    }
+
+    fn watch_swipes(
+        &self,
+        swiped: Box<dyn Fn(Swipe) + Send + Sync>,
+        changed: Box<dyn Fn() + Send + Sync>,
+    ) {
+        if let Err(err) = paw_win32::touchpad::watch(swiped, changed) {
+            log::warn!("not listening to the touchpad: {err}");
+        }
     }
 
     fn clipboard_text(&self) -> Option<String> {

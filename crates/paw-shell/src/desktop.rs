@@ -29,6 +29,7 @@ use crate::shortcuts::hint;
 use crate::state::{GroupIcon, ShellState};
 use crate::theme::{MenuBarColors, ui_font};
 use paw_core::WallpaperFit;
+use paw_core::power::Battery;
 use paw_ui::{PAW_FRAME_MS, PAW_FRAMES};
 
 pub struct DesktopView {
@@ -48,6 +49,7 @@ pub struct DesktopView {
     /// Sound output (polled), and where its menu bar item is.
     audio: Option<AudioState>,
     volume_bounds: Rc<Cell<Bounds<Pixels>>>,
+    battery_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Where the Control Center icon is.
     control_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Where the groups' icons are, by their ids.
@@ -205,6 +207,7 @@ impl DesktopView {
             hovered_tray: None,
             audio: None,
             volume_bounds: Rc::default(),
+            battery_bounds: Rc::default(),
             control_bounds: Rc::default(),
             group_bounds: Rc::default(),
             dragging_item: false,
@@ -260,6 +263,11 @@ impl DesktopView {
         if let Some(demo) = std::env::var_os("PAWSHELL_DEMO_MENU") {
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
+                // PAWSHELL_DEMO_MENU=battery: the menu of the battery instead.
+                if demo == "battery" {
+                    let _ = this.update_in(cx, |view, window, cx| view.battery_menu(window, cx));
+                    return;
+                }
                 let _ =
                     this.update_in(cx, |view, window, cx| view.show_menu(SLOT_LOGO, window, cx));
                 // PAWSHELL_DEMO_MENU=paw: the paw menu stays open.
@@ -274,6 +282,14 @@ impl DesktopView {
             .detach();
         }
         view
+    }
+
+    fn battery_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        menu::close_all(cx);
+        let b = self.battery_bounds.get();
+        let under = point(b.origin.x, b.origin.y + b.size.height + px(3.));
+        let at = window.bounds().origin + under;
+        crate::battery::open_menu(at, self.state.clone(), cx);
     }
 
     /// Plays `frames` frames of the paw animation after `delay`, then rests
@@ -573,6 +589,7 @@ const CMD_TASK_MANAGER: u64 = 8;
 const CMD_SETTINGS_FILE: u64 = 9;
 const CMD_DISCOVER: u64 = 14;
 const CMD_SPLIT_SCREEN: u64 = 15;
+const CMD_SLEEP: u64 = 16;
 
 /// The paw menu.
 fn shell_menu() -> Vec<MenuItem> {
@@ -601,6 +618,12 @@ fn shell_menu() -> Vec<MenuItem> {
         MenuItem::command("Discover PawShell…", CMD_DISCOVER),
         MenuItem::command("About PawShell", CMD_ABOUT),
     ];
+    if platform::can_sleep() {
+        let lock = paw_core::MenuItemKind::Command(CMD_LOCK);
+        let after = items.iter().position(|i| i.kind == lock);
+        let at = after.map_or(0, |i| i + 1);
+        items.insert(at, MenuItem::command("Sleep", CMD_SLEEP));
+    }
     if split_screen().is_some() {
         // A group of its own, after Reload Settings.
         let reload = paw_core::MenuItemKind::Command(CMD_RELOAD);
@@ -678,6 +701,7 @@ fn run_shell_command(id: u64, state: &Entity<ShellState>, cx: &mut App) {
             crate::desktop_files::start(state.clone(), cx);
         }
         CMD_LOCK => platform::power(platform::Power::Lock),
+        CMD_SLEEP => platform::power(platform::Power::Sleep),
         CMD_SIGN_OUT => platform::power(platform::Power::SignOut),
         CMD_RESTART => platform::power(platform::Power::Restart),
         CMD_SHUT_DOWN => platform::power(platform::Power::ShutDown),
@@ -1441,6 +1465,7 @@ impl Render for DesktopView {
         // drag one onto another to put it there.
         enum Status<'a> {
             Tray(&'a crate::state::TrayItem),
+            Battery(&'a Battery),
             Volume(&'a AudioState),
             Keyboard(SharedString),
             Group(&'a tiles::Group),
@@ -1450,6 +1475,9 @@ impl Render for DesktopView {
             .iter()
             .map(|item| (item.key.clone(), Status::Tray(item)))
             .collect();
+        if let Some(battery) = &state.battery {
+            status.push((BATTERY_KEY.into(), Status::Battery(battery)));
+        }
         if let Some(audio) = &self.audio {
             status.push((VOLUME_KEY.into(), Status::Volume(audio)));
         }
@@ -1565,6 +1593,34 @@ impl Render for DesktopView {
                             platform::tray_click(id, TrayClick::Secondary, window);
                         });
                     (element, DragPreview::Image(item.icon.clone()))
+                }
+                Status::Battery(battery) => {
+                    let bounds = self.battery_bounds.clone();
+                    let element = div()
+                        .id("battery")
+                        .h_full()
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .when(config.battery_percent, |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .child(format!("{}%", battery.percent())),
+                            )
+                        })
+                        .child(crate::battery::icon(battery, bar_colors.text))
+                        .child(
+                            canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                                .absolute()
+                                .size_full(),
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.battery_menu(window, cx);
+                        }));
+                    let preview = DragPreview::Svg(paw_ui::status_icon("battery"));
+                    (element, preview)
                 }
                 Status::Volume(audio) => {
                     let icon = paw_ui::volume_icon(audio.volume, audio.muted);
@@ -1952,6 +2008,7 @@ impl Render for DesktopView {
 }
 
 /// Keys of our own status items (see `MenuBarConfig::status_order`).
+pub(crate) const BATTERY_KEY: &str = "pawshell:battery";
 pub(crate) const VOLUME_KEY: &str = "pawshell:volume";
 pub(crate) const KEYBOARD_KEY: &str = "pawshell:keyboard";
 

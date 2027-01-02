@@ -434,6 +434,17 @@ dragged out of the panel.
 - **Sound** (`paw-win32/src/audio.rs`): Core Audio for volume and mute of the
   default output; the output is switched through `IPolicyConfig` (the
   undocumented interface Windows' own settings use).
+- **Battery** (`paw-shell/src/battery.rs`, `paw-core/src/power.rs`): the
+  shell's own status item, there only with a battery, followed through the
+  platform's notifications (no polling). Its banners come once at each level
+  until the computer is plugged in, and only where nobody else warns:
+  not next to Explorer, nor with a desktop's power manager running. The
+  last one is shown in Do Not Disturb too. `PAWSHELL_DEMO_BATTERY=25,12,4+`
+  pretends a battery at these levels one after another (plus: plugged in);
+  with `PAWSHELL_DEMO_MENU=battery` its menu opens.
+- **Brightness** (`paw-win32/src/brightness.rs`): a slider in Control
+  Center for the monitor the panel opens on, if that answers. Asked once
+  per opening, off the UI thread: DDC/CI takes its time.
 - **Control Center** (`paw-shell/src/control.rs`): radios (Wi-Fi,
   Bluetooth) through `Windows.Devices.Radios`, the network in use through
   `NetworkInformation`, now playing through the system media transport
@@ -549,6 +560,33 @@ dragged out of the panel.
   the window. They go to another monitor the same way: its overview draws
   the window too while it is over it, and asks for the window's new place
   and desktop when it is let go of.
+- **Touchpad swipes**: `paw-corners` does what swipes of three and four
+  fingers ask for, and knows no device: it grabs them on the root with
+  XInput 2.4 (`GestureSwipeBegin`, `Update`, `End`), on Xorg as on our
+  server. Another client that has them (a desktop's own) keeps them. Where
+  they come from is the platform's part of the server
+  (`Native::watch_swipes`): on Xorg and in our compositor libinput makes
+  them; Windows tells programs only of fingers over their own windows, so
+  `paw_win32::touchpad` reads the touchpad's reports (raw input) and
+  `paw_core::gestures::Recogniser` makes swipes of them. Windows acts on
+  them all the same.
+  What the platform's own settings give swipes is a property of our root,
+  `_PAW_TOUCHPAD_SWIPES`: on Windows the `PrecisionTouchPad` registry key,
+  which is only ever read. Hot Corners' window follows it, or has actions of
+  its own. Followed, it does only what the platform leaves undone: Task View
+  and Show Desktop are Explorer's. With own actions, those Windows acts on
+  too are marked, and a button opens its settings (`_PAW_ACTION_TOUCHPAD`).
+  Swiping from desktop to desktop stays the platform's: we neither do it
+  nor draw it.
+- **Desktops sliding by** (four fingers on Windows) are drawn by the
+  immersive shell in a window of its own, from pictures DWM makes of whole
+  desktops. It counts on three things Explorer has: the background is what
+  windows with the property `DesktopWindow` show, so our desktop has it; the
+  taskbar is left out of the pictures (`WCA_EXCLUDED_FROM_LIVEPREVIEW`), so
+  the docks are too, and stay where they are; and its window is in a band
+  above all others, which we may not use, so `window_bands` puts it right
+  under the docks instead. The background slides with its desktop: that is
+  how the immersive shell draws it, and it has no setting for that.
 - **Groups** (`[[menubar.group]]`): the user's own panels of status items,
   the same view as Control Center with the tiles only, under a name and an
   icon (one of the shell's, a picture, or a program's). Dropping an item on
@@ -1046,6 +1084,7 @@ differs is where the data comes from and how the shell talks to the system.
 | Task Manager in the paw menu | `taskmgr.exe` | first found: gnome-system-monitor, plasma-systemmonitor, xfce4-taskmanager, mate-system-monitor, lxtask, a terminal with `top` |
 | Ctrl+Shift+Esc opens Task Manager | low-level keyboard hook (shell mode: Explorer is not there to do it) | passive grab (`XGrabKey`) on the root window |
 | Shortcuts with Super | the same hook; keys for apps with `SendInput` | passive grabs (`XGrabKey`), keys for apps with XTEST (untested) |
+| Touchpad swipes | raw input of precision touchpads | XInput 2.4 gestures (Xorg 21.1 with libinput); our compositor: libinput (both untested) |
 | The launcher key opens Apps | Windows key, low-level keyboard hook | Super tapped alone, XInput 2 raw key events |
 | Apps window | `shell:AppsFolder`, plus the Start menu's shortcuts missing there (Explorer keeps that folder up to date, so new apps are not in it while PawShell is the shell) | desktop entries |
 | Pins' and apps' icons | `IShellItemImageFactory`; for Apps folder entries with a time limit (appresolver.dll sometimes hangs), then the program's own icon | icon theme, from the desktop entry |
@@ -1057,6 +1096,9 @@ differs is where the data comes from and how the shell talks to the system.
 | Background | `HKCU\Control Panel\Desktop`, `IDesktopWallpaper` | `org.gnome.desktop.background` (JPEG XL and SVG converted; HEIC as it is), Plasma's `appletsrc` |
 | Light/dark, accent | registry (`Personalize`, `DWM`) | `org.gnome.desktop.interface` |
 | Lock, sign out, restart, shut down | `LockWorkStation`, `ExitWindowsEx` | screen locker or logind, `systemctl`; without systemd (FreeBSD): ConsoleKit2, else shutdown(8) |
+| Sleep | `SetSuspendState`; Modern Standby: the display off | logind (`systemctl suspend`), ConsoleKit2; shown only if they say it can |
+| Battery | `GetSystemPowerStatus`, power setting notifications; the power plan's levels to warn at | UPower's display device and its `WarningLevel` (untested) |
+| Display brightness | WMI (`WmiMonitorBrightness`) for a laptop's own display, DDC/CI (dxva2) for others | `/sys/class/backlight`, set through logind (untested); no external displays |
 | Small icons on a plate | shell's 128 px "small icon in a frame" is detected and its frame cut off | — (icon themes give real sizes) |
 | Folders in the dock: list (stack), icons in it | `std::fs` + shell icons (`IShellItemImageFactory`) | `std::fs` + icon theme by type (from the extension) |
 | Add a folder to the dock | system folder dialog (`IFileOpenDialog`) | `zenity` or `kdialog`; — XDG Desktop Portal `FileChooser` |
@@ -1087,7 +1129,8 @@ Near term
 - [x] Volume and output device in the menu bar (Windows).
 - [x] Control Center: radios, network, Do Not Disturb, keyboard, sound, now
       playing; app icons as tiles, reorderable. Next: Wi-Fi network list,
-      Bluetooth devices, display brightness, album art.
+      Bluetooth devices, album art.
+- [x] Battery in the menu bar with warnings, Sleep, display brightness.
 - [x] Notification banners; Windows toasts and balloons as sources.
 - [x] Start UWP (CoreWindow) apps in shell mode (Settings, Calculator):
       `windows.immersive_shell` (on by default) hosts Windows' own immersive

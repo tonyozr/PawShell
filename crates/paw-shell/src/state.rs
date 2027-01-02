@@ -158,6 +158,8 @@ pub struct BarApp {
 }
 
 pub struct ShellState {
+    /// None: the computer has none.
+    pub battery: Option<paw_core::power::Battery>,
     pub config: Config,
     pub backends: Backends,
     pins: Vec<PinMatch>,
@@ -290,6 +292,7 @@ impl ShellState {
     ) -> Self {
         platform::follow_updates(&mut config.dock.pinned);
         let mut state = ShellState {
+            battery: None,
             pins: config.dock.pinned.iter().map(platform::pin_match).collect(),
             running: HashSet::new(),
             config,
@@ -916,6 +919,7 @@ impl ShellState {
         menubar.tile_sizes = now.tile_sizes.clone();
         menubar.stacks = now.stacks.clone();
         menubar.groups = now.groups.clone();
+        menubar.battery_percent = now.battery_percent;
         if let Err(err) = on_disk.save() {
             log::warn!("saving status items: {err:#}");
         }

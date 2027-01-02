@@ -12,10 +12,12 @@ mod own;
 
 use std::sync::Arc;
 
+use paw_core::gestures::Swipe;
 use x11rb::connection::{Connection, RequestConnection as _};
 use x11rb::protocol::Event;
 use x11rb::protocol::composite::ConnectionExt as _;
 use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigureWindowAux,
     ConnectionExt as _, EventMask, GetPropertyReply, ImageFormat, ImageOrder, MapState, PropMode,
@@ -159,6 +161,44 @@ fn watch(name: Option<String>, screen: usize, changed: Box<dyn Fn() + Send + Syn
                 return;
             }
         }
+    }
+}
+
+/// Hands on the swipes the display tells the root of: those over windows
+/// that do not take them themselves (XInput 2.4).
+fn watch_swipes(name: Option<&str>, screen: usize, swiped: &dyn Fn(Swipe)) -> anyhow::Result<()> {
+    let (conn, _) = x11rb::connect(name)?;
+    let there = conn.extension_information(xinput::X11_EXTENSION_NAME)?;
+    anyhow::ensure!(there.is_some(), "no XInput");
+    let version = conn.xinput_xi_query_version(2, 4)?.reply()?;
+    let version = (version.major_version, version.minor_version);
+    anyhow::ensure!(version >= (2, 4), "XInput {version:?} has no swipes");
+    let events = [
+        xinput::GESTURE_SWIPE_BEGIN_EVENT,
+        xinput::GESTURE_SWIPE_UPDATE_EVENT,
+        xinput::GESTURE_SWIPE_END_EVENT,
+    ];
+    let mask = events.iter().fold(0u64, |mask, event| mask | 1 << event);
+    let masters = xinput::EventMask {
+        deviceid: 1,
+        mask: vec![(mask as u32).into(), ((mask >> 32) as u32).into()],
+    };
+    let root = conn.setup().roots[screen].root;
+    conn.xinput_xi_select_events(root, &[masters])?.check()?;
+    loop {
+        swiped(match conn.wait_for_event()? {
+            Event::XinputGestureSwipeBegin(e) => Swipe::Begin { fingers: e.detail },
+            Event::XinputGestureSwipeUpdate(e) => Swipe::Update {
+                fingers: e.detail,
+                dx: f64::from(e.delta_unaccel_x) / 65536.,
+                dy: f64::from(e.delta_unaccel_y) / 65536.,
+            },
+            Event::XinputGestureSwipeEnd(e) => Swipe::End {
+                fingers: e.detail,
+                cancelled: e.flags == xinput::GestureSwipeEventFlags::GESTURE_SWIPE_CANCELLED,
+            },
+            _ => continue,
+        });
     }
 }
 
@@ -899,6 +939,38 @@ impl Native for X11Display {
             .spawn(move || watch(name, screen, changed));
         if let Err(err) = spawned {
             log::warn!("X display's look not followed: {err}");
+        }
+    }
+
+    fn has_touchpad(&self) -> bool {
+        // Classes of gestures are only told to who knows them.
+        let ask = || {
+            let there = (self.conn).extension_information(xinput::X11_EXTENSION_NAME);
+            there.ok().flatten()?;
+            let asked = self.conn.xinput_xi_query_version(2, 4).ok()?;
+            asked.reply().ok()?;
+            self.conn.xinput_xi_query_device(0u16).ok()?.reply().ok()
+        };
+        let devices = ask().map_or(Vec::new(), |r| r.infos);
+        let mut classes = devices.iter().flat_map(|d| &d.classes);
+        classes.any(|c| c.data.as_gesture().is_some())
+    }
+
+    fn watch_swipes(
+        &self,
+        swiped: Box<dyn Fn(Swipe) + Send + Sync>,
+        _changed: Box<dyn Fn() + Send + Sync>,
+    ) {
+        let (name, screen) = (self.name.clone(), self.screen);
+        let spawned = std::thread::Builder::new()
+            .name("paw-x display swipes".into())
+            .spawn(move || {
+                if let Err(err) = watch_swipes(name.as_deref(), screen, &swiped) {
+                    log::info!("X display's swipes not followed: {err}");
+                }
+            });
+        if let Err(err) = spawned {
+            log::warn!("X display's swipes not followed: {err}");
         }
     }
 

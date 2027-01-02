@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use paw_core::gestures::Swipe;
 use paw_core::shortcuts::{AppKind, Chord, Deed, Keymap, Pressed};
 
 use crate::ipc::{self, Action, Combo, Event, Pointer, Rect, Reply, Request, State, SurfaceOp};
@@ -12,6 +13,7 @@ use crate::keys;
 
 type Watcher = Arc<dyn Fn(&State, &State) + Send + Sync>;
 type Call = Arc<dyn Fn() + Send + Sync>;
+type Swiped = Arc<dyn Fn(Swipe) + Send + Sync>;
 
 #[derive(Default)]
 struct Shortcuts {
@@ -35,6 +37,7 @@ pub struct Client {
     state: Mutex<Arc<State>>,
     watchers: Mutex<Vec<Watcher>>,
     launcher: Mutex<Option<Call>>,
+    swiped: Mutex<Vec<Swiped>>,
     clicks: Mutex<Clicks>,
     shortcuts: Mutex<Shortcuts>,
 }
@@ -67,6 +70,7 @@ impl Client {
             state: Mutex::default(),
             watchers: Mutex::default(),
             launcher: Mutex::default(),
+            swiped: Mutex::default(),
             clicks: Mutex::default(),
             shortcuts: Mutex::default(),
         });
@@ -118,6 +122,12 @@ impl Client {
                 let calls: Vec<Call> = lock(&self.clicks).calls.values().cloned().collect();
                 for call in calls {
                     call();
+                }
+            }
+            Event::Swipe(swipe) => {
+                let calls = lock(&self.swiped).clone();
+                for call in calls {
+                    call(swipe);
                 }
             }
             Event::Combo { combo, repeated } => self.combo(combo, repeated),
@@ -197,6 +207,11 @@ impl Client {
     /// Calls `changed` with what was and what is, from a thread of ours.
     pub fn watch(&self, changed: impl Fn(&State, &State) + Send + Sync + 'static) {
         lock(&self.watchers).push(Arc::new(changed));
+    }
+
+    /// Calls `swiped` with every step of a swipe on the touchpad.
+    pub fn watch_swipes(&self, swiped: impl Fn(Swipe) + Send + Sync + 'static) {
+        lock(&self.swiped).push(Arc::new(swiped));
     }
 
     /// Calls `launcher` when Super is tapped alone, `task_manager` on

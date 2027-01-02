@@ -231,6 +231,20 @@ impl Paw {
     }
 
     fn know_device(&mut self, event: &mut InputEvent<LibinputInputBackend>) {
+        // A touchpad, as libinput has it: what makes gestures.
+        let gestures = |d: &InputDevice| d.has_capability(DeviceCapability::Gesture);
+        let touchpads = &mut self.input.touchpads;
+        match &*event {
+            InputEvent::DeviceAdded { device } if gestures(device) => {
+                *touchpads += 1;
+                self.changed = true;
+            }
+            InputEvent::DeviceRemoved { device } if gestures(device) => {
+                *touchpads = touchpads.saturating_sub(1);
+                self.changed = true;
+            }
+            _ => {}
+        }
         let leds = self.seat.get_keyboard().map(|k| k.led_state());
         let Some(Backend::Drm(drm)) = &mut self.backend else {
             return;
